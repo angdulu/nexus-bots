@@ -1,41 +1,59 @@
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAgent, useComposers, useRpc, useSubscription, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { useAgent, useComposers, useRpc, useSubscription, type PluginComposer, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { PET_ID_KEY, petChanges, petRpc, type Pet } from "../shared/pets";
-import { PetSettings } from "./settings";
+import { petChanges, petRpc, type Pet } from "../shared/pets";
+import { BotSettings } from "./settings";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 
 const COLUMN_GAP = 6;
 const MIN_TILE_WIDTH = 80;
 
-function PetAvatarWithStatus({ pet, hostId, theme, backdrop }: {
-  pet: Pet;
+function formatOpenError(code: string | undefined, bot: Pet): string {
+  const ch = bot.discordChannelName ? `#${bot.discordChannelName}` : "channel";
+  switch (code) {
+    case "CHANNEL_NOT_CONFIGURED":
+      return `Set a Discord channel in ${bot.name}'s settings first.`;
+    case "CHANNEL_NOT_FOUND":
+      return `No Paseo workspace found for ${ch}. Send a message in Discord first.`;
+    case "CHANNEL_NO_MAIN_TAB":
+      return `No active main chat in ${ch}. Send a message or run /new in Discord.`;
+    case "BOT_NOT_FOUND":
+      return "Bot not found.";
+    default:
+      return code || "Could not open bot chat.";
+  }
+}
+
+function BotAvatarWithStatus({ bot, hostId, theme, backdrop }: {
+  bot: Pet;
   hostId: string;
   theme: Theme;
   backdrop: string;
 }) {
-  const agentId = pet.agentId ?? "";
+  const agentId = bot.resolvedAgentId ?? "";
   const state = useAgent({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }, (agent) => ({
     status: agent.status,
     attentionReason: agent.attentionReason,
     requiresAttention: !agent.background && agent.requiresAttention,
   }));
-  const running = state?.status === "running" || state?.status === "initializing";
-  const badgeColor = state?.attentionReason === "permission"
-    ? theme.colors.statusWarning
-    : state?.requiresAttention && state.attentionReason === "error"
-      ? theme.colors.statusDanger
-      : running
-        ? theme.colors.accent
-        : state?.requiresAttention && state.attentionReason === "finished"
-          ? theme.colors.statusSuccess
-          : null;
+  const running = Boolean(agentId) && (state?.status === "running" || state?.status === "initializing");
+  const badgeColor = !agentId
+    ? null
+    : state?.attentionReason === "permission"
+      ? theme.colors.statusWarning
+      : state?.requiresAttention && state.attentionReason === "error"
+        ? theme.colors.statusDanger
+        : running
+          ? theme.colors.accent
+          : state?.requiresAttention && state.attentionReason === "finished"
+            ? theme.colors.statusSuccess
+            : null;
 
   return (
     <View>
-      <Portrait pet={pet} size={30} />
+      <Portrait pet={bot} size={30} />
       {badgeColor && (
         <View
           pointerEvents="none"
@@ -58,16 +76,18 @@ function PetAvatarWithStatus({ pet, hostId, theme, backdrop }: {
   );
 }
 
-function PetTile({ pet, hostId, theme, active, width, touchLayout, onOpen, onSettings }: {
-  pet: Pet;
+function BotTile({ bot, hostId, theme, focusedComposer, width, touchLayout, onOpen, onSettings }: {
+  bot: Pet;
   hostId: string;
   theme: Theme;
-  active: boolean;
+  focusedComposer?: PluginComposer;
   width: number | "100%";
   touchLayout: boolean;
   onOpen(): void;
   onSettings(): void;
 }) {
+  const [botComposer] = useComposers({ agentId: bot.resolvedAgentId ?? "" });
+  const active = Boolean(bot.resolvedAgentId && focusedComposer && botComposer === focusedComposer);
   const [hovered, setHovered] = useState(false);
   const bg = active || hovered ? theme.colors.surface1 : "transparent";
   const backdrop = bg === "transparent" ? theme.colors.surface0 : bg;
@@ -79,7 +99,7 @@ function PetTile({ pet, hostId, theme, active, width, touchLayout, onOpen, onSet
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={pet.name}
+        accessibilityLabel={bot.name}
         onPress={onOpen}
         style={({ pressed }) => ({
           minHeight: 52,
@@ -94,7 +114,7 @@ function PetTile({ pet, hostId, theme, active, width, touchLayout, onOpen, onSet
           backgroundColor: pressed ? theme.colors.surface2 : "transparent",
         })}
       >
-        <PetAvatarWithStatus pet={pet} hostId={hostId} theme={theme} backdrop={backdrop} />
+        <BotAvatarWithStatus bot={bot} hostId={hostId} theme={theme} backdrop={backdrop} />
         <Text
           numberOfLines={1}
           style={{
@@ -105,14 +125,14 @@ function PetTile({ pet, hostId, theme, active, width, touchLayout, onOpen, onSet
             fontWeight: active ? "600" : "400",
           }}
         >
-          {pet.name}
+          {bot.name}
         </Text>
       </Pressable>
       {(touchLayout || hovered) && (
         <View pointerEvents="box-none" style={{ position: "absolute", top: 0, right: 0 }}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`${pet.name} settings`}
+            accessibilityLabel={`${bot.name} settings`}
             hitSlop={8}
             onPress={onSettings}
             style={({ pressed }) => ({
@@ -132,13 +152,12 @@ function PetTile({ pet, hostId, theme, active, width, touchLayout, onOpen, onSet
   );
 }
 
-export function PetsSidebar({ theme, host, layout, openScreen }: PluginSidebarItemProps) {
+export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarItemProps) {
   const call = useRpc(petRpc);
   const queryClient = useQueryClient();
   const [focusedComposer] = useComposers({ focused: true });
-  const activePetId = focusedComposer?.agent.metadata[PET_ID_KEY];
   const [gridWidth, setGridWidth] = useState(0);
-  const [modal, setModal] = useState<{ pet?: Pet } | null>(null);
+  const [modal, setModal] = useState<{ bot?: Pet } | null>(null);
   const [error, setError] = useState("");
   const latestOpen = useRef(0);
 
@@ -155,27 +174,27 @@ export function PetsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
     void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list", host.id] });
   });
 
-  const pets = listQuery.data ?? [];
+  const bots = listQuery.data ?? [];
   const touchLayout = layout.compact || layout.platform !== "web";
   const columns = Math.max(1, Math.floor((gridWidth + COLUMN_GAP) / (MIN_TILE_WIDTH + COLUMN_GAP)));
   const tileWidth = gridWidth ? Math.floor((gridWidth - (columns - 1) * COLUMN_GAP) / columns) : "100%";
 
-  async function handleOpen(pet: Pet) {
+  async function handleOpen(bot: Pet) {
     const seq = ++latestOpen.current;
     setError("");
     try {
-      const res = await call({ op: "open", id: pet.id });
+      const res = await call({ op: "open", id: bot.id });
       if (seq !== latestOpen.current) return;
       if (res.error || !res.agent) {
-        setError(res.error ?? "Could not open pet chat.");
+        setError(formatOpenError(res.error, bot));
         return;
       }
       openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
-      if (res.agent.id !== pet.agentId) {
+      if (res.agent.id !== bot.resolvedAgentId) {
         void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list", host.id] });
       }
     } catch (err) {
-      if (seq === latestOpen.current) setError(err instanceof Error ? err.message : "Could not open pet chat.");
+      if (seq === latestOpen.current) setError(err instanceof Error ? err.message : "Could not open bot chat.");
     }
   }
 
@@ -183,10 +202,10 @@ export function PetsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
     <>
       <View style={{ marginTop: 8, paddingTop: 4, paddingBottom: 8, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
         <View style={{ ...row, justifyContent: "space-between", marginHorizontal: 8, minHeight: 34, paddingLeft: 8, paddingRight: 4, marginBottom: 4 }}>
-          <Label theme={theme} muted size="caption">Pets</Label>
+          <Label theme={theme} muted size="caption">Bots</Label>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Add pet"
+            accessibilityLabel="Add bot"
             hitSlop={8}
             onPress={() => setModal({})}
             style={({ pressed }) => ({
@@ -219,17 +238,17 @@ export function PetsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
           onLayout={({ nativeEvent }) => setGridWidth(nativeEvent.layout.width)}
           style={{ marginHorizontal: 8, flexDirection: "row", flexWrap: "wrap", columnGap: COLUMN_GAP, rowGap: 4 }}
         >
-          {pets.map((pet) => (
-            <PetTile
-              key={pet.id}
-              pet={pet}
+          {bots.map((bot) => (
+            <BotTile
+              key={bot.id}
+              bot={bot}
               hostId={host.id}
               theme={theme}
-              active={activePetId === pet.id}
+              focusedComposer={focusedComposer}
               width={tileWidth}
               touchLayout={touchLayout}
-              onOpen={() => void handleOpen(pet)}
-              onSettings={() => setModal({ pet })}
+              onOpen={() => void handleOpen(bot)}
+              onSettings={() => setModal({ bot })}
             />
           ))}
         </View>
@@ -238,15 +257,15 @@ export function PetsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
       {modal && (
         <Modal
           open
-          title={modal.pet ? modal.pet.name : "Add pet"}
-          icon={modal.pet ? <Portrait pet={modal.pet} size={22} /> : undefined}
+          title={modal.bot ? modal.bot.name : "Add bot"}
+          icon={modal.bot ? <Portrait pet={modal.bot} size={22} /> : undefined}
           onOpenChange={(open) => { if (!open) setModal(null); }}
         >
           <Modal.Content contentContainerStyle={{ paddingHorizontal: layout.compact ? 16 : 24, paddingVertical: 20 }}>
-            <PetSettings
-              key={modal.pet?.id ?? "new"}
+            <BotSettings
+              key={modal.bot?.id ?? "new"}
               theme={theme}
-              pet={modal.pet}
+              bot={modal.bot}
               onSaved={() => void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list", host.id] })}
               onClose={() => setModal(null)}
             />

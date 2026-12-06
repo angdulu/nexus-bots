@@ -3,6 +3,6 @@
   "requirements": {
     "paseo": ">=0.19.2"
   },
-  "name": "Paseo Pets",
-  "description": "Minimal sidebar pets that open or resume a chat with a pre-set model and working directory."
+  "name": "Bots",
+  "description": "Minimal sidebar bot shortcuts that open the current main chat of a linked Discord channel."
 }

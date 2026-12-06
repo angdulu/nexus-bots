@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { PetsSidebar } from "./client/sidebar";
+import { BotsSidebar } from "./client/sidebar";
 
 function OpenChat({ navigation, params }: PluginScreenProps) {
   const { agentId, serverId } = params;
@@ -19,13 +19,13 @@ export default function contribute(client: PluginClientContext) {
   function Sidebar(props: PluginSidebarItemProps) {
     return (
       <QueryClientProvider client={queryClient}>
-        <PetsSidebar key={props.host.id} {...props} />
+        <BotsSidebar key={props.host.id} {...props} />
       </QueryClientProvider>
     );
   }
 
-  const removeSidebar = client.addSidebarHeaderItem({ id: "pets", title: "Pets", Component: Sidebar });
-  const removeScreen = client.addScreen({ id: "open-chat", title: "Pets", Component: OpenChat });
+  const removeSidebar = client.addSidebarHeaderItem({ id: "pets", title: "Bots", Component: Sidebar });
+  const removeScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
 
   return () => {
     removeSidebar();
