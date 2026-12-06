@@ -1,13 +1,37 @@
-import type { PaseoAgentConfig, PaseoProviderActions } from "@getpaseo/client";
 import type { PetAgentConfig, PetAgentOptions } from "../shared/pets.ts";
 
-export type ProviderCatalog = Pick<PaseoProviderActions, "listAvailable" | "listModels" | "listModes">;
+export type ResolvedPetConfig = {
+  provider: string;
+  thinkingOptionId?: string;
+  modeId?: string;
+};
+
+type ModelEntry = {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+  isSelectable?: boolean;
+  aliases?: readonly string[];
+  thinkingOptions?: readonly { id: string; label: string; description?: string }[];
+};
+
+type ModeEntry = {
+  id: string;
+  label: string;
+  description?: string;
+};
+
+export type ProviderCatalog = {
+  listAvailable(): Promise<{ providers: readonly { provider: string; available: boolean }[]; error?: string | null }>;
+  listModels(provider: string, options?: { cwd?: string }): Promise<{ models?: readonly ModelEntry[]; error?: string | null }>;
+  listModes(provider: string, options?: { cwd?: string }): Promise<{ modes?: readonly ModeEntry[]; error?: string | null }>;
+};
 
 export async function resolvePetConfig(
   providers: ProviderCatalog,
   cwd: string,
   saved: PetAgentConfig,
-): Promise<PaseoAgentConfig> {
+): Promise<ResolvedPetConfig> {
   const catalog = await providers.listAvailable();
   if (catalog.error) throw new Error("PET_AGENT_UNAVAILABLE");
   if (!catalog.providers.some((item) => item.available && item.provider === saved.provider)) {
@@ -36,7 +60,7 @@ export async function resolvePetConfig(
   };
 }
 
-export async function selectDefaultConfig(providers: ProviderCatalog, cwd: string): Promise<PaseoAgentConfig> {
+export async function selectDefaultConfig(providers: ProviderCatalog, cwd: string): Promise<ResolvedPetConfig> {
   const catalog = await providers.listAvailable();
   if (!catalog.error) {
     for (const { provider, available } of catalog.providers) {
@@ -67,7 +91,14 @@ export async function listPetAgentOptions(
   ]);
   if (models.error || modes.error) throw new Error("PET_AGENT_UNAVAILABLE");
   return {
-    models: (models.models ?? []).filter((item) => item.isSelectable !== false),
-    modes: modes.modes ?? [],
+    models: (models.models ?? [])
+      .filter((item) => item.isSelectable !== false)
+      .map(({ id, label, isDefault, thinkingOptions }) => ({
+        id,
+        label,
+        ...(isDefault !== undefined ? { isDefault } : {}),
+        ...(thinkingOptions ? { thinkingOptions: [...thinkingOptions] } : {}),
+      })),
+    modes: [...(modes.modes ?? [])],
   };
 }
