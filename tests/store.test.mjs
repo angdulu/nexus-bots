@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createPetStore } from "../server/store.ts";
+import { buildDropdownChoices } from "../shared/pets.ts";
 
 test("store CRUD persists pets atomically and clears binding only when workingDirectory changes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-pets-store-"));
@@ -73,4 +74,40 @@ test("static safety: server code has zero fs delete calls, zero hooks, zero agen
       assert.equal(pattern.test(content), false, `${rel} must not match forbidden pattern ${pattern}`);
     }
   }
+});
+
+test("buildDropdownChoices avoids duplicate Default labels and disambiguates colliding labels", () => {
+  const modeChoices = buildDropdownChoices(
+    [
+      { id: "default", label: "Default" },
+      { id: "accept-edits", label: "Accept edits" },
+      { id: "full-access", label: "Full access" },
+    ],
+    "Provider default",
+  );
+  assert.deepEqual(modeChoices, [
+    { value: "", label: "Provider default" },
+    { value: "default", label: "Default" },
+    { value: "accept-edits", label: "Accept edits" },
+    { value: "full-access", label: "Full access" },
+  ]);
+
+  // Colliding fallback label + duplicate item labels are disambiguated cleanly
+  const colliding = buildDropdownChoices(
+    [
+      { id: "custom-default", label: "Provider default" },
+      { id: "fast-v1", label: "Fast" },
+      { id: "fast-v2", label: "Fast" },
+      { id: "fast-v2", label: "Fast" }, // duplicate id dropped
+    ],
+    "Provider default",
+  );
+  assert.deepEqual(colliding, [
+    { value: "", label: "Provider default" },
+    { value: "custom-default", label: "Provider default (custom-default)" },
+    { value: "fast-v1", label: "Fast (fast-v1)" },
+    { value: "fast-v2", label: "Fast (fast-v2)" },
+  ]);
+  const labels = colliding.map((c) => c.label.toLowerCase());
+  assert.equal(new Set(labels).size, labels.length);
 });

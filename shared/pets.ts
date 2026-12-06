@@ -122,3 +122,38 @@ export const petChanges = defineSubscription({
   input: z.object({}),
   event: z.object({ changed: z.literal(true) }),
 });
+
+export type DropdownOption = { value: string; label: string };
+
+export function buildDropdownChoices(
+  items: readonly { id: string; label?: string }[],
+  fallbackLabel: string,
+): DropdownOption[] {
+  const used = new Set<string>([fallbackLabel.trim().toLowerCase()]);
+  const seenValues = new Set<string>([""]);
+  const choices: DropdownOption[] = [{ value: "", label: fallbackLabel }];
+
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (!item.id || seenValues.has(item.id)) continue;
+    const key = (item.label?.trim() || item.id).toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  for (const item of items) {
+    if (!item.id || seenValues.has(item.id)) continue;
+    seenValues.add(item.id);
+    const rawLabel = item.label?.trim() || item.id;
+    const key = rawLabel.toLowerCase();
+    const needsId = used.has(key) || (counts.get(key) ?? 0) > 1;
+    let label = needsId && rawLabel.toLowerCase() !== item.id.toLowerCase()
+      ? `${rawLabel} (${item.id})`
+      : rawLabel;
+    if (used.has(label.toLowerCase())) {
+      label = `${rawLabel} (${item.id})`;
+    }
+    used.add(label.toLowerCase());
+    choices.push({ value: item.id, label });
+  }
+  return choices;
+}

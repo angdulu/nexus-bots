@@ -6,6 +6,7 @@ import { ActivityIndicator, Pressable, View } from "react-native";
 import {
   avatarPresetById,
   avatarSets,
+  buildDropdownChoices,
   defaultPetColor,
   petRpc,
   portraitChoices,
@@ -54,44 +55,83 @@ const errorMessages: Record<string, string> = {
   PET_MODE_UNAVAILABLE: "Selected permission mode is unavailable.",
 };
 
-function OptionRow({ theme, label, value, choices, onSelect, disabled }: {
+function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disabled }: {
   theme: Theme;
   label: string;
   value: string;
   choices: readonly { value: string; label: string }[];
+  open: boolean;
+  onToggle(): void;
   onSelect(value: string): void;
   disabled?: boolean;
 }) {
+  const current = choices.find((choice) => choice.value === value)?.label ?? (value || choices[0]?.label || "—");
+  const expanded = open && !disabled;
   return (
-    <View style={{ gap: 6 }}>
+    <View style={{ gap: 4 }}>
       <Label theme={theme} strong size="caption">{label}</Label>
-      <View style={{ ...wrapRow, gap: 6 }}>
-        {choices.map((choice) => {
-          const selected = choice.value === value;
-          return (
-            <Pressable
-              key={choice.value || "__default__"}
-              accessibilityRole="button"
-              accessibilityState={{ selected, disabled }}
-              disabled={disabled}
-              onPress={() => onSelect(choice.value)}
-              style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
-                minHeight: 30,
-                paddingHorizontal: 10,
-                paddingVertical: 4,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: selected ? theme.colors.accent : theme.colors.border,
-                backgroundColor: selected ? theme.colors.surface2 : hovered || pressed ? theme.colors.surface1 : theme.colors.surface0,
-                opacity: disabled ? 0.5 : 1,
-                justifyContent: "center",
-              })}
-            >
-              <Label theme={theme} size="caption" strong={selected} muted={!selected}>{choice.label}</Label>
-            </Pressable>
-          );
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ expanded, disabled }}
+        disabled={disabled}
+        onPress={onToggle}
+        style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
+          ...row,
+          justifyContent: "space-between",
+          minHeight: 34,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: expanded ? theme.colors.accent : theme.colors.border,
+          backgroundColor: hovered || pressed ? theme.colors.surface1 : theme.colors.surface0,
+          opacity: disabled ? 0.5 : 1,
         })}
-      </View>
+      >
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Label theme={theme} size="caption" numberOfLines={1}>{current}</Label>
+        </View>
+        <Icon name={expanded ? "ChevronUp" : "ChevronsUpDown"} size={14} color={theme.colors.foregroundMuted} />
+      </Pressable>
+      {expanded && (
+        <ScrollView
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+          style={{
+            maxHeight: 180,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          {choices.map((choice) => {
+            const selected = choice.value === value;
+            return (
+              <Pressable
+                key={choice.value || "__default__"}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                onPress={() => onSelect(choice.value)}
+                style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
+                  ...row,
+                  justifyContent: "space-between",
+                  minHeight: 34,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  backgroundColor: selected ? theme.colors.surface2 : hovered || pressed ? theme.colors.surface1 : "transparent",
+                })}
+              >
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Label theme={theme} size="caption" strong={selected} numberOfLines={1}>{choice.label}</Label>
+                </View>
+                {selected && <Icon name="Check" size={13} color={theme.colors.accent} />}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      )}
     </View>
   );
 }
@@ -110,6 +150,7 @@ export function PetSettings({ theme, pet, onSaved, onClose }: {
   const [avatarMode, setAvatarMode] = useState<"character" | "custom">(!pet || pet.avatar ? "character" : "custom");
   const [workingDirectory, setWorkingDirectory] = useState(pet?.workingDirectory ?? DEFAULT_WORKDIR);
   const [agentConfig, setAgentConfig] = useState<PetAgentConfig | null>(pet?.agentConfig ?? null);
+  const [openDropdown, setOpenDropdown] = useState<"provider" | "model" | "thinking" | "mode" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -370,43 +411,63 @@ export function PetSettings({ theme, pet, onSaved, onClose }: {
           <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
         ) : (
           <>
-            <OptionRow
+            <Dropdown
               theme={theme}
               label="Provider"
               value={agentConfig?.provider ?? ""}
               disabled={pending}
-              choices={[{ value: "", label: "Default" }, ...providers.map((p) => ({ value: p, label: p }))]}
-              onSelect={(provider) => setAgentConfig(provider ? { provider } : null)}
+              open={openDropdown === "provider"}
+              onToggle={() => setOpenDropdown((cur) => (cur === "provider" ? null : "provider"))}
+              choices={buildDropdownChoices(providers.map((p) => ({ id: p, label: p })), "Host default")}
+              onSelect={(provider) => {
+                setAgentConfig(provider ? { provider } : null);
+                setOpenDropdown(null);
+              }}
             />
             {agentConfig && optionsQuery.isPending && <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />}
             {agentConfig && models.length > 0 && (
-              <OptionRow
+              <Dropdown
                 theme={theme}
                 label="Model"
                 value={agentConfig.model ?? ""}
                 disabled={pending}
-                choices={[{ value: "", label: "Default" }, ...models.map((m) => ({ value: m.id, label: m.label }))]}
-                onSelect={(model) => setAgentConfig({ ...agentConfig, model: model || undefined, thinkingOptionId: undefined })}
+                open={openDropdown === "model"}
+                onToggle={() => setOpenDropdown((cur) => (cur === "model" ? null : "model"))}
+                choices={buildDropdownChoices(models, "Provider default")}
+                onSelect={(model) => {
+                  setAgentConfig({ ...agentConfig, model: model || undefined, thinkingOptionId: undefined });
+                  setOpenDropdown(null);
+                }}
               />
             )}
             {agentConfig && thinkingOptions.length > 0 && (
-              <OptionRow
+              <Dropdown
                 theme={theme}
                 label="Thinking"
                 value={agentConfig.thinkingOptionId ?? ""}
                 disabled={pending}
-                choices={[{ value: "", label: "Default" }, ...thinkingOptions.map((o) => ({ value: o.id, label: o.label }))]}
-                onSelect={(thinkingOptionId) => setAgentConfig({ ...agentConfig, thinkingOptionId: thinkingOptionId || undefined })}
+                open={openDropdown === "thinking"}
+                onToggle={() => setOpenDropdown((cur) => (cur === "thinking" ? null : "thinking"))}
+                choices={buildDropdownChoices(thinkingOptions, "Model default")}
+                onSelect={(thinkingOptionId) => {
+                  setAgentConfig({ ...agentConfig, thinkingOptionId: thinkingOptionId || undefined });
+                  setOpenDropdown(null);
+                }}
               />
             )}
             {agentConfig && modes.length > 0 && (
-              <OptionRow
+              <Dropdown
                 theme={theme}
                 label="Permissions"
                 value={agentConfig.modeId ?? ""}
                 disabled={pending}
-                choices={[{ value: "", label: "Default" }, ...modes.map((m) => ({ value: m.id, label: m.label }))]}
-                onSelect={(modeId) => setAgentConfig({ ...agentConfig, modeId: modeId || undefined })}
+                open={openDropdown === "mode"}
+                onToggle={() => setOpenDropdown((cur) => (cur === "mode" ? null : "mode"))}
+                choices={buildDropdownChoices(modes, "Provider default")}
+                onSelect={(modeId) => {
+                  setAgentConfig({ ...agentConfig, modeId: modeId || undefined });
+                  setOpenDropdown(null);
+                }}
               />
             )}
           </>
