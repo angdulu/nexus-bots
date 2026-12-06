@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { ActivityIndicator, Image, Pressable, Text, View, type PressableStateCallbackType, type TextInputProps } from "react-native";
+import { ActivityIndicator, Pressable, Text, View, type PressableStateCallbackType, type TextInputProps } from "react-native";
 import type { Pet } from "../shared/pets";
-import { avatarImageUris } from "./avatar-assets";
+import { avatarSvg } from "./avatar-svg";
 
 export type Theme = PluginHostProps["theme"];
 export const row = { flexDirection: "row" as const, gap: 8, alignItems: "center" as const };
@@ -25,12 +25,11 @@ const portraitGeometry: Record<Pet["portrait"], PortraitGeometry> = {
   pudding: { body: { width: 0.84, height: 0.71, top: 0.16, radius: 0.24, bottomRadius: 0.36 }, eyes: { x: 0.47, top: 0.46, width: 0.19, rightWidth: 0.23, height: 0.12 } },
 };
 
-export function Portrait({ pet, size = 34 }: { pet: Pick<Pet, "portrait" | "color" | "avatar">; size?: number }) {
-  const avatarUri = pet.avatar ? avatarImageUris[pet.avatar] : undefined;
-  if (avatarUri) {
+export function Portrait({ pet, size = 34 }: { pet: Pick<Pet, "portrait" | "color" | "avatar" | "avatarColor">; size?: number }) {
+  if (pet.avatar) {
     return (
-      <View accessible={false} style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }}>
-        <Image source={{ uri: avatarUri }} resizeMode="contain" accessible={false} style={{ width: size, height: size }} />
+      <View accessible={false} style={{ width: size, height: size }}>
+        <Icon icon={{ svg: avatarSvg(pet.avatar, pet.avatarColor) }} size={size} />
       </View>
     );
   }

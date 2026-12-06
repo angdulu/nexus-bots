@@ -12,6 +12,10 @@ import {
 
 export type StoredBot = Omit<Pet, "resolvedAgentId">;
 
+function isHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[0-9A-Fa-f]{6}$/.test(value);
+}
+
 function createSerialQueue() {
   let tail: Promise<unknown> = Promise.resolve();
   return <T>(work: () => Promise<T>): Promise<T> => {
@@ -34,7 +38,7 @@ export function createPetStore(root: string) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    const parsed = JSON.parse(raw) as Array<Partial<StoredBot> & { avatar?: unknown }>;
+    const parsed = JSON.parse(raw) as Array<Partial<StoredBot> & { avatar?: unknown; avatarColor?: unknown }>;
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((entry) => {
       if (!entry || typeof entry.id !== "string" || typeof entry.name !== "string" || !entry.name.trim()) return [];
@@ -44,6 +48,7 @@ export function createPetStore(root: string) {
         portrait: entry.portrait ?? "bean",
         color: entry.color ?? defaultPetColor,
         ...(isAvatarId(entry.avatar) ? { avatar: entry.avatar } : {}),
+        ...(isHexColor(entry.avatarColor) ? { avatarColor: entry.avatarColor } : {}),
         discordChannelName: normalizeChannelName(entry.discordChannelName ?? ""),
       }];
     });
@@ -74,6 +79,7 @@ export function createPetStore(root: string) {
         portrait: profile.portrait ?? "bean",
         color: profile.color ?? defaultPetColor,
         ...(profile.avatar ? { avatar: profile.avatar } : {}),
+        ...(profile.avatarColor ? { avatarColor: profile.avatarColor } : {}),
         discordChannelName: normalizeChannelName(profile.discordChannelName),
       };
       bots.push(bot);
@@ -89,6 +95,8 @@ export function createPetStore(root: string) {
       if (profile.color !== undefined) bot.color = profile.color;
       if (profile.avatar === null) delete bot.avatar;
       else if (profile.avatar !== undefined) bot.avatar = profile.avatar;
+      if (profile.avatarColor === null) delete bot.avatarColor;
+      else if (profile.avatarColor !== undefined) bot.avatarColor = profile.avatarColor;
       if (profile.discordChannelName !== undefined) {
         bot.discordChannelName = normalizeChannelName(profile.discordChannelName);
       }

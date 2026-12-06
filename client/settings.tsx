@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { Pressable, View } from "react-native";
 import {
   avatarPresetById,
@@ -8,12 +8,12 @@ import {
   defaultPetColor,
   normalizeChannelName,
   petRpc,
-  portraitChoices,
   type AvatarId,
   type AvatarSetId,
   type Pet,
   type PetProfileInput,
 } from "../shared/pets";
+import { defaultAvatarColor } from "./avatar-svg";
 import { ActionBar, Button, Field, Label, Portrait, StatusBanner, row, wrapRow, type Theme } from "./ui";
 
 const avatarSetLabels: Record<AvatarSetId, string> = {
@@ -57,10 +57,12 @@ export function BotSettings({ theme, bot, onSaved, onClose }: {
   const call = useRpc(petRpc);
   const [name, setName] = useState(bot?.name ?? "");
   const [channelName, setChannelName] = useState(bot?.discordChannelName ?? "");
-  const [portrait, setPortrait] = useState<Pet["portrait"]>(bot?.portrait ?? "bean");
-  const [color, setColor] = useState(bot?.color ?? defaultPetColor);
-  const [avatar, setAvatar] = useState<AvatarId | undefined>(bot?.avatar);
-  const [avatarMode, setAvatarMode] = useState<"character" | "custom">(!bot || bot.avatar ? "character" : "custom");
+  // New bots start on the first character; a legacy bot without one keeps its old portrait until a character is picked.
+  const [avatar, setAvatar] = useState<AvatarId | undefined>(bot ? bot.avatar : avatarSets[0].items[0].id);
+  const [avatarColor, setAvatarColor] = useState<string | undefined>(bot?.avatarColor);
+  const [activeSet, setActiveSet] = useState<AvatarSetId>(
+    (bot?.avatar && avatarPresetById.get(bot.avatar)?.set) || avatarSets[0].id,
+  );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -74,17 +76,15 @@ export function BotSettings({ theme, bot, onSaved, onClose }: {
     setPending(true);
     setError("");
     try {
-      const normalizedAvatar = avatarMode === "character" ? (avatar ?? null) : null;
       const profile: PetProfileInput = {
         name: name.trim(),
-        portrait,
-        color,
-        avatar: normalizedAvatar,
+        avatar: avatar ?? null,
+        avatarColor: avatarColor ?? null,
         discordChannelName: normalizedChannel,
       };
       const res = bot
         ? await call({ op: "update", id: bot.id, profile })
-        : await call({ op: "create", profile: { ...profile, ...(normalizedAvatar ? { avatar: normalizedAvatar } : { avatar: undefined }) } });
+        : await call({ op: "create", profile });
       if (res.error) {
         setError(errorMessages[res.error] ?? res.error);
         return;
@@ -154,137 +154,113 @@ export function BotSettings({ theme, bot, onSaved, onClose }: {
         </Label>
       </View>
 
-      <View style={{ gap: 8 }}>
+      <View style={{ gap: 10 }}>
         <View style={{ ...row, justifyContent: "space-between" }}>
           <Label theme={theme} strong size="caption">Avatar</Label>
-          {avatarMode === "character" && selectedAvatar && (
+          {selectedAvatar && (
             <Label theme={theme} muted size="caption">{`${avatarSetLabels[selectedAvatar.set]} · ${selectedAvatar.label}`}</Label>
           )}
         </View>
-        <View style={{ ...row, gap: 4 }}>
-          {(["character", "custom"] as const).map((mode) => {
-            const selected = avatarMode === mode;
+
+        <View style={{ ...row, gap: 14, alignItems: "center" }}>
+          <View style={{ width: 76, height: 76, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1, alignItems: "center", justifyContent: "center" }}>
+            {avatar
+              ? <Portrait pet={{ portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultPetColor, avatar, avatarColor }} size={64} />
+              : bot && <Portrait pet={bot} size={64} />}
+          </View>
+          <View style={{ flex: 1, gap: 6 }}>
+            <Label theme={theme} muted size="caption">Color</Label>
+            <View style={{ ...wrapRow, gap: 4 }}>
+              {[undefined, ...swatchColors].map((swatch) => {
+                const selected = swatch === undefined ? avatarColor === undefined : avatarColor?.toUpperCase() === swatch.toUpperCase();
+                const fill = swatch ?? (avatar ? defaultAvatarColor(avatar) : theme.colors.surface2);
+                return (
+                  <Pressable
+                    key={swatch ?? "original"}
+                    accessibilityRole="button"
+                    accessibilityLabel={swatch ? `Color ${swatch}` : "Original color"}
+                    accessibilityState={{ selected, disabled: pending || !avatar }}
+                    disabled={pending || !avatar}
+                    onPress={() => setAvatarColor(swatch)}
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 15,
+                      borderWidth: 2,
+                      borderColor: selected ? theme.colors.foreground : "transparent",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      opacity: avatar ? 1 : 0.4,
+                    }}
+                  >
+                    <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: fill, alignItems: "center", justifyContent: "center" }}>
+                      {swatch === undefined && <Icon name="RotateCcw" size={12} color="#FFFFFF" />}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+
+        <View style={{ ...wrapRow, gap: 4 }}>
+          {avatarSets.map((set) => {
+            const selected = activeSet === set.id;
             return (
               <Pressable
-                key={mode}
-                accessibilityRole="button"
+                key={set.id}
+                accessibilityRole="tab"
                 accessibilityState={{ selected }}
                 disabled={pending}
-                onPress={() => setAvatarMode(mode)}
+                onPress={() => setActiveSet(set.id)}
                 style={{
-                  minHeight: 30,
-                  paddingHorizontal: 12,
-                  borderRadius: 6,
+                  minHeight: 28,
+                  paddingHorizontal: 10,
+                  borderRadius: 14,
                   borderWidth: 1,
                   borderColor: selected ? theme.colors.accent : theme.colors.border,
                   backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
                   justifyContent: "center",
                 }}
               >
-                <Label theme={theme} size="caption" strong={selected} muted={!selected}>
-                  {mode === "character" ? "Character" : "Custom"}
-                </Label>
+                <Label theme={theme} size="caption" strong={selected} muted={!selected}>{avatarSetLabels[set.id]}</Label>
               </Pressable>
             );
           })}
         </View>
 
-        {avatarMode === "character" ? (
-          <ScrollView
-            nestedScrollEnabled
-            style={{ maxHeight: 220, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}
-            contentContainerStyle={{ padding: 8, gap: 10 }}
-          >
-            {avatarSets.map((set) => (
-              <View key={set.id} style={{ gap: 6 }}>
-                <Label theme={theme} muted strong size="caption">{avatarSetLabels[set.id]}</Label>
-                <View style={{ ...wrapRow, gap: 4 }}>
-                  {set.items.map((item) => {
-                    const selected = avatar === item.id;
-                    return (
-                      <Pressable
-                        key={item.id}
-                        accessibilityRole="button"
-                        accessibilityLabel={`${avatarSetLabels[set.id]}: ${item.label}`}
-                        disabled={pending}
-                        onPress={() => setAvatar(item.id)}
-                        style={{
-                          width: 46,
-                          height: 46,
-                          borderRadius: 8,
-                          borderWidth: 2,
-                          borderColor: selected ? theme.colors.accent : "transparent",
-                          backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
-                      >
-                        <Portrait pet={{ portrait, color, avatar: item.id }} size={32} />
-                        {selected && (
-                          <View style={{ position: "absolute", top: 2, right: 2, width: 13, height: 13, borderRadius: 7, backgroundColor: theme.colors.accent, alignItems: "center", justifyContent: "center" }}>
-                            <Icon name="Check" size={10} color={theme.colors.accentForeground} />
-                          </View>
-                        )}
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ))}
-          </ScrollView>
-        ) : (
-          <View style={{ gap: 10 }}>
-            <View style={{ ...wrapRow, gap: 4 }}>
-              {portraitChoices.map((choice) => {
-                const selected = choice === portrait;
-                return (
-                  <Pressable
-                    key={choice}
-                    accessibilityRole="button"
-                    disabled={pending}
-                    onPress={() => setPortrait(choice)}
-                    style={{
-                      width: 44,
-                      height: 44,
-                      borderRadius: 8,
-                      borderWidth: 2,
-                      borderColor: selected ? theme.colors.accent : "transparent",
-                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Portrait pet={{ portrait: choice, color }} size={30} />
-                  </Pressable>
-                );
-              })}
-            </View>
-            <View style={{ ...wrapRow, gap: 6 }}>
-              {swatchColors.map((swatch) => {
-                const selected = color.toUpperCase() === swatch.toUpperCase();
-                return (
-                  <Pressable
-                    key={swatch}
-                    accessibilityRole="button"
-                    disabled={pending}
-                    onPress={() => setColor(swatch)}
-                    style={{
-                      width: 28,
-                      height: 28,
-                      borderRadius: 14,
-                      borderWidth: 2,
-                      borderColor: selected ? theme.colors.foreground : "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <View style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: swatch }} />
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        )}
+        <View style={{ ...wrapRow, gap: 6, padding: 8, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface0 }}>
+          {(avatarSets.find((set) => set.id === activeSet) ?? avatarSets[0]).items.map((item) => {
+            const selected = avatar === item.id;
+            return (
+              <Pressable
+                key={item.id}
+                accessibilityRole="button"
+                accessibilityLabel={`${avatarSetLabels[item.set]}: ${item.label}`}
+                accessibilityState={{ selected }}
+                disabled={pending}
+                onPress={() => setAvatar(item.id)}
+                style={{
+                  width: 58,
+                  height: 58,
+                  borderRadius: 10,
+                  borderWidth: 2,
+                  borderColor: selected ? theme.colors.accent : "transparent",
+                  backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Portrait pet={{ portrait: "bean", color: defaultPetColor, avatar: item.id, avatarColor }} size={44} />
+                {selected && (
+                  <View style={{ position: "absolute", top: 3, right: 3, width: 14, height: 14, borderRadius: 7, backgroundColor: theme.colors.accent, alignItems: "center", justifyContent: "center" }}>
+                    <Icon name="Check" size={10} color={theme.colors.accentForeground} />
+                  </View>
+                )}
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
 
       <StatusBanner theme={theme} text={error} />

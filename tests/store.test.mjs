@@ -46,6 +46,13 @@ test("store CRUD normalizes discordChannelName and tolerates legacy standalone p
     assert.equal(list[0].discordChannelName, "claude");
     assert.equal(list[1].discordChannelName, "gemini");
 
+    // avatarColor: set, persisted, cleared with null
+    const recolored = await reloaded.update(created.id, { avatarColor: "#2C9678" });
+    assert.equal(recolored.avatarColor, "#2C9678");
+    assert.equal((await createPetStore(dir).get(created.id)).avatarColor, "#2C9678");
+    const reset = await reloaded.update(created.id, { avatarColor: null });
+    assert.equal("avatarColor" in reset, false);
+
     await reloaded.remove(created.id);
     assert.equal((await reloaded.list()).length, 1);
   } finally {

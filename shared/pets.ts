@@ -48,6 +48,8 @@ export const petProfile = z.object({
   portrait: portrait.optional(),
   color: color.optional(),
   avatar: avatar.nullable().optional(),
+  // Main color of the character; null/absent keeps the character's own color.
+  avatarColor: color.nullable().optional(),
   discordChannelName: channelNameInput,
 });
 export type PetProfileInput = z.infer<typeof petProfile>;
@@ -61,6 +63,7 @@ export const petSchema = z.object({
   portrait,
   color,
   avatar: avatar.optional(),
+  avatarColor: color.optional(),
   discordChannelName: storedChannelName,
   resolvedAgentId: shortId.nullable().optional(),
 });
