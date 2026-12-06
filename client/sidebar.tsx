@@ -185,6 +185,10 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
     try {
       const res = await call({ op: "open", id: bot.id });
       if (seq !== latestOpen.current) return;
+      if (!res.error && !res.agent && res.workspace) {
+        openScreen({ screenId: "open-chat", params: { workspaceId: res.workspace.id, serverId: res.workspace.hostId } });
+        return;
+      }
       if (res.error || !res.agent) {
         setError(formatOpenError(res.error, bot));
         return;

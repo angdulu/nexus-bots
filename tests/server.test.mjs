@@ -212,7 +212,10 @@ test("missing channel or no active main tab returns readable errors with zero si
       profile: { name: "Neon", discordChannelName: "gemini" },
     }, mock.paseo)).pet;
     const noMainRes = await service.handleRpc({ op: "open", id: noMainBot.id }, mock.paseo);
-    assert.equal(noMainRes.error, "CHANNEL_NO_MAIN_TAB");
+    // No main tab: falls back to opening the channel workspace itself.
+    assert.equal(noMainRes.error, undefined);
+    assert.equal(noMainRes.agent, undefined);
+    assert.equal(noMainRes.workspace.id, geminiWs.id);
 
     // list still succeeds cleanly with resolvedAgentId: null
     const listRes = await service.handleRpc({ op: "list" }, mock.paseo);

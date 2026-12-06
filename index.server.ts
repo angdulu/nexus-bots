@@ -16,6 +16,14 @@ const readableErrors = new Set([
   "CHANNEL_NO_MAIN_TAB",
 ]);
 
+class NoMainTabError extends Error {
+  readonly workspace: WorkspaceEntry;
+  constructor(workspace: WorkspaceEntry) {
+    super("CHANNEL_NO_MAIN_TAB");
+    this.workspace = workspace;
+  }
+}
+
 function recencyKey(item: { updatedAt?: string | null; createdAt?: string | null }): string {
   return item.updatedAt ?? item.createdAt ?? "";
 }
@@ -84,7 +92,7 @@ export function findChannelMainAgent(
     })
     .sort((a, b) => recencyKey(b).localeCompare(recencyKey(a)));
 
-  if (!mainTabs.length) throw new Error("CHANNEL_NO_MAIN_TAB");
+  if (!mainTabs.length) throw new NoMainTabError(workspace);
   return { workspace, agent: mainTabs[0] };
 }
 
@@ -136,7 +144,18 @@ export function createPetService(dataPath: Promise<string>) {
       listActiveWorkspaces(paseo),
       listActiveAgents(paseo),
     ]);
-    const { agent } = findChannelMainAgent(bot.discordChannelName, workspaces, agents);
+    let found: ReturnType<typeof findChannelMainAgent>;
+    try {
+      found = findChannelMainAgent(bot.discordChannelName, workspaces, agents);
+    } catch (error) {
+      if (!(error instanceof NoMainTabError)) throw error;
+      // No main chat yet (all tabs closed): open the channel workspace itself.
+      return {
+        workspace: { id: error.workspace.id, hostId },
+        pet: { ...bot, resolvedAgentId: null },
+      };
+    }
+    const { agent } = found;
     return {
       agent: { kind: "agent" as const, id: agent.id, hostId, key: JSON.stringify([hostId, agent.id]) },
       pet: { ...bot, resolvedAgentId: agent.id },

@@ -4,12 +4,12 @@ import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } f
 import { BotsSidebar } from "./client/sidebar";
 
 function OpenChat({ navigation, params }: PluginScreenProps) {
-  const { agentId, serverId } = params;
+  const { agentId, workspaceId, serverId } = params;
   useEffect(() => {
-    if (navigation && agentId && serverId) {
-      navigation.openAgent({ agentId, serverId });
-    }
-  }, [navigation, agentId, serverId]);
+    if (!navigation || !serverId) return;
+    if (agentId) navigation.openAgent({ agentId, serverId });
+    else if (workspaceId) navigation.openWorkspace({ workspaceId, serverId });
+  }, [navigation, agentId, workspaceId, serverId]);
   return null;
 }
 

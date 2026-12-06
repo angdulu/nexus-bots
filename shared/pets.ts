@@ -73,6 +73,11 @@ const agentRef = z.object({
   key: z.string(),
 });
 
+const workspaceRef = z.object({
+  id: shortId,
+  hostId: shortId,
+});
+
 export const petRpc = defineRpc({
   name: "pets",
   input: z.discriminatedUnion("op", [
@@ -86,6 +91,7 @@ export const petRpc = defineRpc({
     pets: z.array(petSchema).optional(),
     pet: petSchema.optional(),
     agent: agentRef.optional(),
+    workspace: workspaceRef.optional(),
     error: z.string().optional(),
   }),
 });
