@@ -52,9 +52,23 @@ export function createInboxStore(root: string, options?: { now?: () => number })
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    const parsed = JSON.parse(raw) as Array<Partial<Briefing>>;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      const backup = join(root, `inbox.json.corrupt-${now()}`);
+      try {
+        await rename(file, backup);
+      } catch (renameError) {
+        console.error("Bots inbox rename corrupt:", renameError instanceof Error ? renameError.message : renameError);
+      }
+      console.error(
+        `Bots inbox corrupt (${error instanceof Error ? error.message : error}); quarantined to ${backup}`,
+      );
+      return [];
+    }
     if (!Array.isArray(parsed)) return [];
-    return parsed.flatMap((entry) => {
+    return (parsed as Array<Partial<Briefing>>).flatMap((entry) => {
       if (
         !entry ||
         typeof entry.id !== "string" || !entry.id ||

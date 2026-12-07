@@ -240,7 +240,6 @@ export function createPetService(dataPath: Promise<string>, options?: { now?: ()
       notifyBriefings();
     } catch (error) {
       console.error("Bots inbox:", error instanceof Error ? error.message : error);
-      return { error: "NOTIFY_FAILED" };
     }
 
     const message: PluginNotificationSendInput = { title: input.title.trim(), body: pushBody(input.body) };

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -131,4 +131,27 @@ test("push body is trimmed to the limit with an ellipsis", () => {
   assert.equal(long.length, PUSH_BODY_MAX);
   assert.ok(long.endsWith("…"));
   assert.equal(pushBody("short"), "short");
+});
+
+test("notify still sends push if inbox append fails (no screen open, or agent open when channel resolves)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-notify-fail-"));
+  const blocker = join(dir, "not-a-dir");
+  await writeFile(blocker, "x", "utf8");
+  const service = createPetService(Promise.resolve(blocker));
+  try {
+    const r = recorder();
+    const outNoChannel = await service.handleNotify({ title: "Alert", body: "disk full" }, mockPaseo(), r.notifications);
+    assert.deepEqual(outNoChannel, { status: "sent" });
+
+    const outWithChannel = await service.handleNotify({ title: "Bot alert", body: "hi", channel: "claude" }, mockPaseo(), r.notifications);
+    assert.deepEqual(outWithChannel, { status: "sent" });
+
+    assert.deepEqual(r.sent, [
+      { title: "Alert", body: "disk full" },
+      { title: "Bot alert", body: "hi", open: { type: "agent", agentId: "agt_main" } },
+    ]);
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

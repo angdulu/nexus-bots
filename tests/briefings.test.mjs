@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -114,4 +114,31 @@ test("formatBriefingTimeKst formats ISO timestamps in KST (UTC+9)", () => {
   assert.equal(formatBriefingTimeKst("2026-12-07T19:02:00.000Z"), "12-08 04:02");
   assert.equal(formatBriefingTimeKst("2026-12-07T00:05:00.000Z"), "12-07 09:05");
   assert.equal(formatBriefingTimeKst("not-a-date"), "");
+});
+
+test("corrupt inbox.json is renamed to inbox.json.corrupt-<timestamp> and inbox heals itself", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-inbox-corrupt-"));
+  try {
+    const clock = Date.parse("2026-12-08T01:02:03.000Z");
+    await writeFile(join(dir, "inbox.json"), "{not valid json", "utf8");
+    const store = createInboxStore(dir, { now: () => clock });
+
+    const listed = await store.list();
+    assert.deepEqual(listed, { items: [], unread: 0 });
+
+    const filesAfterRead = await readdir(dir);
+    assert.deepEqual(filesAfterRead, [`inbox.json.corrupt-${clock}`]);
+    assert.equal(await readFile(join(dir, `inbox.json.corrupt-${clock}`), "utf8"), "{not valid json");
+
+    // Subsequent append writes a fresh healthy inbox.json while keeping the backup.
+    const appended = await store.append({ title: "Recovered", body: "Fresh item" });
+    const afterAppend = await store.list();
+    assert.equal(afterAppend.unread, 1);
+    assert.equal(afterAppend.items.length, 1);
+    assert.equal(afterAppend.items[0].id, appended.id);
+    const filesAfterAppend = (await readdir(dir)).sort();
+    assert.deepEqual(filesAfterAppend, ["inbox.json", `inbox.json.corrupt-${clock}`]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
