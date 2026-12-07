@@ -62,7 +62,7 @@ test("store CRUD normalizes discordChannelName and tolerates legacy standalone p
 
 test("static safety: server is strictly read-only against Paseo and user directories (0 rm/hooks/tools/create/archive/mutate)", async () => {
   const root = new URL("..", import.meta.url).pathname;
-  const files = ["index.server.ts", "server/store.ts", "server/inbox.ts"];
+  const files = ["index.server.ts", "server/store.ts", "server/inbox.ts", "server/todos.ts"];
   const forbidden = [
     /\brm\s*\(/,
     /\brmSync\s*\(/,

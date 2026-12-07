@@ -5,8 +5,10 @@ import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { petChanges, petRpc, type Pet } from "../shared/pets";
+import { TODOS_SCREEN_ID, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSettings } from "./settings";
+import { todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 
 // Messenger-style list: one full-width row per bot, sized to outweigh plain sidebar rows.
@@ -100,11 +102,14 @@ function BotAvatar({ bot, size, theme, statusColor, backdrop }: {
   );
 }
 
-function BriefingsRow({ theme, compact, active, unread, onOpen }: {
+function UtilityRow({ theme, compact, active, count, icon, label, accessibilityCountLabel, onOpen }: {
   theme: Theme;
   compact: boolean;
   active: boolean;
-  unread: number;
+  count: number;
+  icon: string;
+  label: string;
+  accessibilityCountLabel: string;
   onOpen(): void;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -118,7 +123,7 @@ function BriefingsRow({ theme, compact, active, unread, onOpen }: {
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={unread > 0 ? `Briefings, ${unread} unread` : "Briefings"}
+        accessibilityLabel={count > 0 ? `${label}, ${count} ${accessibilityCountLabel}` : label}
         onPress={onOpen}
         style={({ pressed }) => ({
           ...row,
@@ -144,18 +149,18 @@ function BriefingsRow({ theme, compact, active, unread, onOpen }: {
           }}
         >
           <Icon
-            name="Inbox"
+            name={icon}
             size={Math.round(m.avatar * 0.48)}
-            color={unread > 0 || active ? theme.colors.accent : theme.colors.foreground}
+            color={count > 0 || active ? theme.colors.accent : theme.colors.foreground}
           />
         </View>
         <Text
           numberOfLines={1}
-          style={{ flex: 1, color: theme.colors.foreground, fontSize: m.nameSize, fontWeight: unread > 0 || active ? "700" : "600" }}
+          style={{ flex: 1, color: theme.colors.foreground, fontSize: m.nameSize, fontWeight: count > 0 || active ? "700" : "600" }}
         >
-          Briefings
+          {label}
         </Text>
-        {unread > 0 && (
+        {count > 0 && (
           <View
             accessible={false}
             style={{
@@ -169,7 +174,7 @@ function BriefingsRow({ theme, compact, active, unread, onOpen }: {
             }}
           >
             <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
-              {unread > 99 ? "99+" : String(unread)}
+              {count > 99 ? "99+" : String(count)}
             </Text>
           </View>
         )}
@@ -258,6 +263,7 @@ function BotRow({ bot, hostId, theme, compact, focusedComposer, touchLayout, onO
 export function BotsSidebar({ theme, host, layout, currentScreen, openScreen }: PluginSidebarItemProps) {
   const call = useRpc(petRpc);
   const callBriefings = useRpc(briefingsRpc);
+  const callTodos = useRpc(todosRpc);
   const queryClient = useQueryClient();
   const [focusedComposer] = useComposers({ focused: true });
   const [modal, setModal] = useState<{ bot?: Pet } | null>(null);
@@ -282,6 +288,20 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen }: 
     },
   });
 
+  const todosQuery = useQuery<TodosData>({
+    queryKey: todosQueryKey(host.id),
+    queryFn: async () => {
+      const res = await callTodos({ op: "list" });
+      if (res.error) throw new Error(res.error);
+      const todos = res.todos ?? [];
+      return {
+        todos,
+        done: res.done ?? [],
+        urgentCount: res.urgentCount ?? countUrgentTodos(todos),
+      };
+    },
+  });
+
   useSubscription(petChanges, {}, () => {
     void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list", host.id] });
   });
@@ -290,9 +310,15 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen }: 
     void queryClient.invalidateQueries({ queryKey: briefingsQueryKey(host.id) });
   });
 
+  useSubscription(todoChanges, {}, () => {
+    void queryClient.invalidateQueries({ queryKey: todosQueryKey(host.id) });
+  });
+
   const bots = listQuery.data ?? [];
   const unreadBriefings = briefingsQuery.data?.unread ?? 0;
+  const urgentTodos = todosQuery.data ? countUrgentTodos(todosQuery.data.todos) : 0;
   const briefingsActive = currentScreen?.screenId === BRIEFINGS_SCREEN_ID;
+  const todosActive = currentScreen?.screenId === TODOS_SCREEN_ID;
   const touchLayout = layout.compact || layout.platform !== "web";
 
   async function handleOpen(bot: Pet) {
@@ -355,12 +381,25 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen }: 
         )}
 
         <View style={{ marginHorizontal: 8, gap: 2 }}>
-          <BriefingsRow
+          <UtilityRow
             theme={theme}
             compact={layout.compact}
             active={briefingsActive}
-            unread={unreadBriefings}
+            count={unreadBriefings}
+            icon="Inbox"
+            label="Briefings"
+            accessibilityCountLabel="unread"
             onOpen={() => openScreen({ screenId: BRIEFINGS_SCREEN_ID })}
+          />
+          <UtilityRow
+            theme={theme}
+            compact={layout.compact}
+            active={todosActive}
+            count={urgentTodos}
+            icon="ListChecks"
+            label="To-dos"
+            accessibilityCountLabel="due today or overdue"
+            onOpen={() => openScreen({ screenId: TODOS_SCREEN_ID })}
           />
           {bots.map((bot) => (
             <BotRow

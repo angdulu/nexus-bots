@@ -4,8 +4,10 @@ import { join } from "node:path";
 import type { PluginNotifications, PluginNotificationSendInput, PluginServerContext } from "@getpaseo/plugin/server";
 import { createInboxStore } from "./server/inbox.ts";
 import { createPetStore, type StoredBot } from "./server/store.ts";
+import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import { normalizeChannelName, notifyRpc, petChanges, petRpc, pushBody, type Pet } from "./shared/pets.ts";
+import { todoChanges, todosRpc } from "./shared/todos.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type WorkspaceEntry = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][number];
@@ -17,6 +19,11 @@ const readableErrors = new Set([
   "CHANNEL_NOT_CONFIGURED",
   "CHANNEL_NOT_FOUND",
   "CHANNEL_NO_MAIN_TAB",
+  "TODO_NOT_FOUND",
+  "UNSUPPORTED_TODO_VERSION",
+  "INVALID_TODO_STORE",
+  "INVALID_TODO_INPUT",
+  "TODO_LOCK_TIMEOUT",
 ]);
 
 class NoMainTabError extends Error {
@@ -99,11 +106,24 @@ export function findChannelMainAgent(
   return { workspace, agent: mainTabs[0] };
 }
 
-export function createPetService(dataPath: Promise<string>, options?: { now?: () => number }) {
+export type PetServiceOptions = {
+  now?: () => number;
+  todoFile?: string;
+  todoLock?: TodoLockOptions;
+  todoWatchPollMs?: number;
+};
+
+export function createPetService(dataPath: Promise<string>, options?: PetServiceOptions) {
   const storeReady = dataPath.then((path) => createPetStore(path));
   const inboxReady = dataPath.then((path) => createInboxStore(path, options));
+  const todoStore = createTodoStore(options?.todoFile ?? resolveTodoFilePath(), {
+    now: options?.now,
+    lock: options?.todoLock,
+  });
   const listeners = new Set<() => Promise<void>>();
   const briefingListeners = new Set<() => Promise<void>>();
+  const todoListeners = new Set<() => Promise<void>>();
+  let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
 
   function notify() {
@@ -112,6 +132,10 @@ export function createPetService(dataPath: Promise<string>, options?: { now?: ()
 
   function notifyBriefings() {
     for (const listener of briefingListeners) void listener().catch(() => undefined);
+  }
+
+  function notifyTodos() {
+    for (const listener of todoListeners) void listener().catch(() => undefined);
   }
 
   function currentHostId(paseo: Paseo): Promise<string> {
@@ -223,6 +247,45 @@ export function createPetService(dataPath: Promise<string>, options?: { now?: ()
     }
   }
 
+  async function handleTodos(input: typeof todosRpc.input._output) {
+    try {
+      switch (input.op) {
+        case "list":
+          return await todoStore.list();
+        case "add": {
+          const result = await todoStore.add({
+            title: input.title,
+            due: input.due,
+            note: input.note,
+          });
+          notifyTodos();
+          return result;
+        }
+        case "done": {
+          const result = await todoStore.done(input.id);
+          notifyTodos();
+          return result;
+        }
+        case "undo": {
+          const { todo, urgentCount, changed } = await todoStore.undo(input.id);
+          if (changed) notifyTodos();
+          return { todo, urgentCount };
+        }
+        case "update": {
+          const result = await todoStore.update(input.id, {
+            title: input.title,
+            due: input.due,
+            note: input.note,
+          });
+          notifyTodos();
+          return result;
+        }
+      }
+    } catch (error) {
+      return { error: errorCode(error) };
+    }
+  }
+
   async function handleNotify(
     input: typeof notifyRpc.input._output,
     paseo: Paseo,
@@ -270,6 +333,7 @@ export function createPetService(dataPath: Promise<string>, options?: { now?: ()
   return {
     handleRpc,
     handleBriefings,
+    handleTodos,
     handleNotify,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
@@ -279,9 +343,27 @@ export function createPetService(dataPath: Promise<string>, options?: { now?: ()
       briefingListeners.add(listener);
       return () => { briefingListeners.delete(listener); };
     },
+    subscribeTodos(listener: () => Promise<void>) {
+      todoListeners.add(listener);
+      if (!stopTodoWatch) {
+        stopTodoWatch = todoStore.watch(() => notifyTodos(), { pollMs: options?.todoWatchPollMs });
+      }
+      return () => {
+        todoListeners.delete(listener);
+        if (todoListeners.size === 0 && stopTodoWatch) {
+          stopTodoWatch();
+          stopTodoWatch = null;
+        }
+      };
+    },
     dispose() {
       listeners.clear();
       briefingListeners.clear();
+      todoListeners.clear();
+      if (stopTodoWatch) {
+        stopTodoWatch();
+        stopTodoWatch = null;
+      }
     },
   };
 }
@@ -294,6 +376,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(petRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
+  server.handle(todosRpc, (input) => service.handleTodos(input));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(petChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribe(() => push({ changed: true }));
@@ -301,6 +384,10 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(briefingChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeBriefings(() => push({ changed: true }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
+  server.handle(todoChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeTodos(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
 
