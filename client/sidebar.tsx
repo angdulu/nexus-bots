@@ -7,8 +7,12 @@ import { petChanges, petRpc, type Pet } from "../shared/pets";
 import { BotSettings } from "./settings";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 
-const COLUMN_GAP = 6;
-const MIN_TILE_WIDTH = 80;
+// Messenger-style list: one full-width row per bot, sized to outweigh plain sidebar rows.
+function rowMetrics(compact: boolean) {
+  return compact
+    ? { avatar: 44, minHeight: 60, nameSize: 16, settings: 32 }
+    : { avatar: 38, minHeight: 52, nameSize: 14, settings: 28 };
+}
 
 function formatOpenError(code: string | undefined, bot: Pet): string {
   const ch = bot.discordChannelName ? `#${bot.discordChannelName}` : "channel";
@@ -26,128 +30,147 @@ function formatOpenError(code: string | undefined, bot: Pet): string {
   }
 }
 
-function BotAvatarWithStatus({ bot, hostId, theme, backdrop }: {
-  bot: Pet;
-  hostId: string;
-  theme: Theme;
-  backdrop: string;
-}) {
+type BotState = { statusColor: string | null; unread: boolean };
+
+// Paseo's own "finished, not yet viewed" attention flag doubles as the unread signal.
+// It is a boolean (no message count); Paseo clears it when the chat is opened.
+function useBotState(bot: Pet, hostId: string, theme: Theme): BotState {
   const agentId = bot.resolvedAgentId ?? "";
   const state = useAgent({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }, (agent) => ({
     status: agent.status,
     attentionReason: agent.attentionReason,
     requiresAttention: !agent.background && agent.requiresAttention,
   }));
-  const running = Boolean(agentId) && (state?.status === "running" || state?.status === "initializing");
-  const badgeColor = !agentId
-    ? null
-    : state?.attentionReason === "permission"
-      ? theme.colors.statusWarning
-      : state?.requiresAttention && state.attentionReason === "error"
-        ? theme.colors.statusDanger
-        : running
-          ? theme.colors.accent
-          : state?.requiresAttention && state.attentionReason === "finished"
-            ? theme.colors.statusSuccess
-            : null;
+  if (!agentId) return { statusColor: null, unread: false };
+  const running = state?.status === "running" || state?.status === "initializing";
+  const statusColor = state?.attentionReason === "permission"
+    ? theme.colors.statusWarning
+    : state?.requiresAttention && state.attentionReason === "error"
+      ? theme.colors.statusDanger
+      : running
+        ? theme.colors.accent
+        : null;
+  const unread = Boolean(state?.requiresAttention && state.attentionReason === "finished");
+  return { statusColor, unread };
+}
 
+function BotAvatar({ bot, size, theme, statusColor, backdrop }: {
+  bot: Pet;
+  size: number;
+  theme: Theme;
+  statusColor: string | null;
+  backdrop: string;
+}) {
+  const dot = Math.round(size * 0.3);
   return (
-    <View>
-      <Portrait pet={bot} size={30} />
-      {badgeColor && (
+    <View style={{ width: size, height: size }}>
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          backgroundColor: theme.colors.surface2,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Portrait pet={bot} size={Math.round(size * 0.8)} />
+      </View>
+      {statusColor && (
         <View
           pointerEvents="none"
           style={{
             position: "absolute",
-            right: 0,
-            bottom: 1,
-            width: 9,
-            height: 9,
-            borderRadius: 5,
+            right: -1,
+            bottom: -1,
+            width: dot,
+            height: dot,
+            borderRadius: dot / 2,
             backgroundColor: backdrop,
             alignItems: "center",
             justifyContent: "center",
           }}
         >
-          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: badgeColor }} />
+          <View style={{ width: dot - 4, height: dot - 4, borderRadius: (dot - 4) / 2, backgroundColor: statusColor }} />
         </View>
       )}
     </View>
   );
 }
 
-function BotTile({ bot, hostId, theme, focusedComposer, width, touchLayout, onOpen, onSettings }: {
+function BotRow({ bot, hostId, theme, compact, focusedComposer, touchLayout, onOpen, onSettings }: {
   bot: Pet;
   hostId: string;
   theme: Theme;
+  compact: boolean;
   focusedComposer?: PluginComposer;
-  width: number | "100%";
   touchLayout: boolean;
   onOpen(): void;
   onSettings(): void;
 }) {
   const [botComposer] = useComposers({ agentId: bot.resolvedAgentId ?? "" });
   const active = Boolean(bot.resolvedAgentId && focusedComposer && botComposer === focusedComposer);
+  const { statusColor, unread: rawUnread } = useBotState(bot, hostId, theme);
+  const unread = rawUnread && !active;
   const [hovered, setHovered] = useState(false);
+  const m = rowMetrics(compact);
   const bg = active || hovered ? theme.colors.surface1 : "transparent";
   const backdrop = bg === "transparent" ? theme.colors.surface0 : bg;
   return (
     <View
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
-      style={{ width, borderRadius: 8, backgroundColor: bg }}
+      style={{ ...row, gap: 4, borderRadius: 10, backgroundColor: bg, paddingRight: 4 }}
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={bot.name}
+        accessibilityLabel={unread ? `${bot.name}, new reply` : bot.name}
         onPress={onOpen}
         style={({ pressed }) => ({
-          minHeight: 52,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: active ? theme.colors.border : "transparent",
-          paddingHorizontal: 4,
-          paddingVertical: 4,
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 2,
+          ...row,
+          flex: 1,
+          gap: 12,
+          minHeight: m.minHeight,
+          paddingLeft: 8,
+          paddingVertical: 6,
+          borderRadius: 10,
           backgroundColor: pressed ? theme.colors.surface2 : "transparent",
         })}
       >
-        <BotAvatarWithStatus bot={bot} hostId={hostId} theme={theme} backdrop={backdrop} />
+        <BotAvatar bot={bot} size={m.avatar} theme={theme} statusColor={statusColor} backdrop={backdrop} />
         <Text
           numberOfLines={1}
-          style={{
-            alignSelf: "stretch",
-            textAlign: "center",
-            color: theme.colors.foreground,
-            fontSize: 12,
-            fontWeight: active ? "600" : "400",
-          }}
+          style={{ flex: 1, color: theme.colors.foreground, fontSize: m.nameSize, fontWeight: unread || active ? "700" : "600" }}
         >
           {bot.name}
         </Text>
+        {unread && (
+          <View
+            accessible={false}
+            style={{ width: 10, height: 10, borderRadius: 5, marginRight: 4, backgroundColor: theme.colors.accent }}
+          />
+        )}
       </Pressable>
-      {(touchLayout || hovered) && (
-        <View pointerEvents="box-none" style={{ position: "absolute", top: 0, right: 0 }}>
+      <View style={{ width: m.settings, height: m.settings }}>
+        {(touchLayout || hovered) && (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${bot.name} settings`}
-            hitSlop={8}
+            hitSlop={6}
             onPress={onSettings}
             style={({ pressed }) => ({
-              width: 24,
-              height: 24,
-              borderRadius: 6,
+              width: m.settings,
+              height: m.settings,
+              borderRadius: 8,
               alignItems: "center",
               justifyContent: "center",
               backgroundColor: pressed ? theme.colors.surface2 : "transparent",
             })}
           >
-            <Icon name="Settings2" size={13} color={theme.colors.foregroundMuted} />
+            <Icon name="Settings2" size={16} color={theme.colors.foregroundMuted} />
           </Pressable>
-        </View>
-      )}
+        )}
+      </View>
     </View>
   );
 }
@@ -156,7 +179,6 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
   const call = useRpc(petRpc);
   const queryClient = useQueryClient();
   const [focusedComposer] = useComposers({ focused: true });
-  const [gridWidth, setGridWidth] = useState(0);
   const [modal, setModal] = useState<{ bot?: Pet } | null>(null);
   const [error, setError] = useState("");
   const latestOpen = useRef(0);
@@ -176,8 +198,6 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
 
   const bots = listQuery.data ?? [];
   const touchLayout = layout.compact || layout.platform !== "web";
-  const columns = Math.max(1, Math.floor((gridWidth + COLUMN_GAP) / (MIN_TILE_WIDTH + COLUMN_GAP)));
-  const tileWidth = gridWidth ? Math.floor((gridWidth - (columns - 1) * COLUMN_GAP) / columns) : "100%";
 
   async function handleOpen(bot: Pet) {
     const seq = ++latestOpen.current;
@@ -204,8 +224,8 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
 
   return (
     <>
-      <View style={{ marginTop: 8, paddingTop: 4, paddingBottom: 8, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
-        <View style={{ ...row, justifyContent: "space-between", marginHorizontal: 8, minHeight: 34, paddingLeft: 8, paddingRight: 4, marginBottom: 4 }}>
+      <View style={{ marginTop: 8, paddingTop: 4, paddingBottom: 10, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+        <View style={{ ...row, justifyContent: "space-between", marginHorizontal: 8, minHeight: 34, paddingLeft: 8, paddingRight: 4, marginBottom: 2 }}>
           <Label theme={theme} muted size="caption">Bots</Label>
           <Pressable
             accessibilityRole="button"
@@ -238,18 +258,15 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
           </View>
         )}
 
-        <View
-          onLayout={({ nativeEvent }) => setGridWidth(nativeEvent.layout.width)}
-          style={{ marginHorizontal: 8, flexDirection: "row", flexWrap: "wrap", columnGap: COLUMN_GAP, rowGap: 4 }}
-        >
+        <View style={{ marginHorizontal: 8, gap: 2 }}>
           {bots.map((bot) => (
-            <BotTile
+            <BotRow
               key={bot.id}
               bot={bot}
               hostId={host.id}
               theme={theme}
+              compact={layout.compact}
               focusedComposer={focusedComposer}
-              width={tileWidth}
               touchLayout={touchLayout}
               onOpen={() => void handleOpen(bot)}
               onSettings={() => setModal({ bot })}
