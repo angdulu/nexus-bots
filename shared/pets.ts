@@ -29,7 +29,8 @@ export const PET_ID_KEY = "paseo-pets.pet-id";
 export const PET_HOST_KEY = "paseo-pets.host-id";
 // Label key shared with discord-bots/src/paseo-export.js for native bot turn archival.
 export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
-export const ROLLOVER_TIMELINE_KIND = "paseo-pets.rollover";
+// Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
+export const ROLLOVER_TIMELINE_KIND = "rollover";
 export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
 export const defaultPetColor = "#83CBAC";

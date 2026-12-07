@@ -1031,3 +1031,118 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
     await rm(cwdDir, { recursive: true, force: true });
   }
 });
+
+test("rollover timeline kind satisfies Paseo PluginIdSchema (/^[a-z][a-z0-9-]*$/)", () => {
+  assert.match(ROLLOVER_TIMELINE_KIND, /^[a-z][a-z0-9-]*$/);
+  assert.equal(ROLLOVER_TIMELINE_KIND, "rollover");
+});
+
+test("handoff extraction & rollover handle agent-to-agent prompts (tool_call with agentMessage.event=message)", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-agmsg-data-"));
+  const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-agmsg-bots-"));
+  const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-agmsg-cwd-")));
+
+  // Exact timeline shape observed in live Paseo when turns arrive via send_agent_prompt
+  const liveAgentMessageEntries = [
+    {
+      seqStart: 1,
+      turnId: "acp:turn-1",
+      item: {
+        type: "tool_call",
+        callId: "paseo-agent-message:1",
+        name: "agent_message",
+        agentMessage: {
+          event: "message",
+          sender: { id: "orch-1", title: "Orchestrator" },
+          text: "What is our active thread check token?",
+        },
+      },
+    },
+    {
+      seqStart: 2,
+      turnId: "acp:turn-1",
+      item: { type: "assistant_message", text: "[MT] PINEAPPLE-42" },
+    },
+    {
+      seqStart: 4,
+      turnId: "acp:turn-2",
+      item: {
+        type: "tool_call",
+        callId: "paseo-agent-message:2",
+        name: "agent_message",
+        agentMessage: {
+          event: "message",
+          sender: { id: "orch-1" },
+          text: "Check your memory again: what is the token now?",
+        },
+      },
+    },
+    {
+      seqStart: 5,
+      turnId: "acp:turn-2",
+      item: { type: "assistant_message", text: "[MT] MANGO-99" },
+    },
+    // Non-message tool calls must be ignored
+    {
+      seqStart: 6,
+      turnId: "acp:turn-2",
+      item: { type: "tool_call", callId: "call_read", name: "read_file" },
+    },
+    // Synthetic rollover wrap-up must still be excluded
+    {
+      seqStart: 7,
+      turnId: "acp:system:rollover:wrapup:1",
+      item: {
+        type: "user_message",
+        text: "[Session Rollover Wrap-up]",
+        clientMessageId: `${ROLLOVER_WRAPUP_PREFIX}1`,
+      },
+    },
+    {
+      seqStart: 8,
+      turnId: "acp:system:rollover:wrapup:1",
+      item: { type: "assistant_message", text: "Saved." },
+    },
+  ];
+
+  const extracted = extractCompletedTurnsFromTimeline(liveAgentMessageEntries, 4);
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0].user, "[Orchestrator] What is our active thread check token?");
+  assert.equal(extracted[0].assistant, "[MT] PINEAPPLE-42");
+  assert.equal(extracted[1].user, "Check your memory again: what is the token now?");
+  assert.equal(extracted[1].assistant, "[MT] MANGO-99");
+
+  const { paseo, state } = createRolloverMockPaseo();
+  const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
+
+  try {
+    const bot = (await service.handleRpc({
+      op: "create",
+      profile: { name: "MemTest", mode: "native", cwd: cwdDir },
+    }, paseo)).pet;
+    const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
+    state.timelines[oldAgentId] = liveAgentMessageEntries;
+
+    const rolled = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
+    assert.equal(rolled.error, undefined);
+    const newAgentId = rolled.agent.id;
+
+    // handoffs/memtest.md MUST be written on disk and retained across opens for targetAgentId
+    const handoffRaw = await readFile(join(botsDir, "handoffs", "memtest.md"), "utf8");
+    const parsed = parseHandoffDocument(handoffRaw);
+    assert.equal(parsed.targetAgentId, newAgentId);
+    assert.match(parsed.body, /PINEAPPLE-42/);
+    assert.match(parsed.body, /MANGO-99/);
+    assert.doesNotMatch(parsed.body, /Session Rollover Wrap-up/);
+
+    // Divider appended with Paseo-valid kind "rollover" and handoffTurns: 2
+    const divider = state.appendedTimeline.find((e) => e.agentId === newAgentId);
+    assert.equal(divider.item.kind, "rollover");
+    assert.equal(divider.item.data.handoffTurns, 2);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(botsDir, { recursive: true, force: true });
+    await rm(cwdDir, { recursive: true, force: true });
+  }
+});

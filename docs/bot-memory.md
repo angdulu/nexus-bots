@@ -52,7 +52,7 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
 
 ## 3. Rollover Handoff File (`handoffs/<slug>.md`)
 
-- **Purpose:** carries over the last **4 completed** `(user, assistant)` turns across a rollover without wasting a model turn.
+- **Purpose:** carries over the last **4 completed** turns (both human `user_message` prompts and `agent_message` / `send_agent_prompt` turns) across a rollover without wasting a model turn.
 - **Target-agent scoping header (line 1, mandatory):**
   ```markdown
   <!-- targetAgentId: <new-agent-uuid> -->
@@ -60,7 +60,7 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
 - `agent.open.before` parses this header and injects the handoff body **only** when `request.agentId === targetAgentId`. Any other agent (or missing/mismatched header) ignores the file completely.
 - **Size cap:** **6 KiB** (`6,144` UTF-8 bytes), packing from newest turn to oldest so recent turns are preserved first.
 - **Filtering:** turns whose user prompt `clientMessageId` or `messageId` starts with `system:rollover:` are excluded from handoffs (and skipped by `paseo-export.js`).
-- **Clearing:** a plain `"New session"` (`wrapUp: false`) clears `handoffs/<slug>.md` to an empty file (`""`).
+- **Retention & clearing:** `handoffs/<slug>.md` is retained on disk across resumes of `targetAgentId` (not deleted on first open) until overwritten by the next rollover or cleared to `""` by a plain `"New session"` (`wrapUp: false`). Because it is strictly gated by `targetAgentId`, no other agent ever reads it.
 
 ## 4. Memory Injection (`agent.open.before`)
 
@@ -110,7 +110,7 @@ Reads `agent.lastUsage.contextWindowUsedTokens` and `agent.lastUsage.contextWind
   1. Extract last <= 4 completed turns via `timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true })`.
   2. Pre-generate `newAgentId = randomUUID()` and write `handoffs/<slug>.md` with `<!-- targetAgentId: <newAgentId> -->`.
   3. Create fresh agent in the bot's workspace with `{ agentId: newAgentId }`, inheriting live provider/model/thinking/mode. `agent.open.before` injects memory + handoff automatically.
-  4. Append `paseo-pets.rollover` v1 timeline dividers on the new agent (`direction: "continued"`) and old agent (`direction: "archived"`, with `"Continue in new session"` button).
+  4. Append `rollover` v1 timeline dividers (namespaced by Paseo under `pluginId: "paseo-pets"`) on the new agent (`direction: "continued"`) and old agent (`direction: "archived"`, with `"Continue in new session"` button).
   5. Persist `agentId` and `rollover.lastRolledOverAt` in `bots.json`, emit `pet-changes`, then archive the old agent.
 
 ### Manual rollover

@@ -115,6 +115,15 @@ type RawTimelineEntry = {
     text?: string;
     messageId?: string;
     clientMessageId?: string;
+    callId?: string;
+    agentMessage?: {
+      event?: string;
+      text?: string;
+      sender?: {
+        id?: string;
+        title?: string | null;
+      } | null;
+    } | null;
   };
 };
 
@@ -125,8 +134,24 @@ function isSyntheticRolloverMessage(item: RawTimelineEntry["item"]): boolean {
   return clientId.startsWith(ROLLOVER_MESSAGE_ID_PREFIX) || msgId.startsWith(ROLLOVER_MESSAGE_ID_PREFIX);
 }
 
+function extractPromptText(item: RawTimelineEntry["item"]): { isPrompt: boolean; text: string } {
+  if (!item) return { isPrompt: false, text: "" };
+  if (item.type === "user_message") {
+    return { isPrompt: true, text: typeof item.text === "string" ? item.text.trim() : "" };
+  }
+  // Agent-to-agent prompts (send_agent_prompt) appear as tool_call items with agentMessage.event === "message".
+  if (item.type === "tool_call" && item.agentMessage?.event === "message") {
+    const raw = typeof item.agentMessage.text === "string" ? item.agentMessage.text.trim() : "";
+    if (!raw) return { isPrompt: true, text: "" };
+    const senderTitle = typeof item.agentMessage.sender?.title === "string" ? item.agentMessage.sender.title.trim() : "";
+    return { isPrompt: true, text: senderTitle ? `[${senderTitle}] ${raw}` : raw };
+  }
+  return { isPrompt: false, text: "" };
+}
+
 /**
- * Extracts the last `maxTurns` completed (user + assistant) turns from a Paseo timeline page,
+ * Extracts the last `maxTurns` completed (prompt + assistant) turns from a Paseo timeline page,
+ * supporting both human `user_message` turns and `agentMessage` (`send_agent_prompt`) turns while
  * strictly excluding synthetic `system:rollover:*` wrap-up turns.
  */
 export function extractCompletedTurnsFromTimeline(
@@ -160,8 +185,11 @@ export function extractCompletedTurnsFromTimeline(
 
   for (const entry of sorted) {
     const item = entry.item;
-    if (!item || (item.type !== "user_message" && item.type !== "assistant_message")) continue;
-    const text = typeof item.text === "string" ? item.text.trim() : "";
+    if (!item) continue;
+    const prompt = extractPromptText(item);
+    const isAssistant = item.type === "assistant_message";
+    if (!prompt.isPrompt && !isAssistant) continue;
+    const text = isAssistant ? (typeof item.text === "string" ? item.text.trim() : "") : prompt.text;
 
     if (entry.turnId) {
       if (ignoredTurnIds.has(entry.turnId)) continue;
@@ -171,12 +199,12 @@ export function extractCompletedTurnsFromTimeline(
         bucket = { order: orderSeq++, user: [], assistant: [] };
         byTurnId.set(entry.turnId, bucket);
       }
-      if (item.type === "user_message") bucket.user.push(text);
+      if (prompt.isPrompt) bucket.user.push(text);
       else bucket.assistant.push(text);
       continue;
     }
 
-    if (item.type === "user_message") {
+    if (prompt.isPrompt) {
       if (isSyntheticRolloverMessage(item)) {
         skipSequential = true;
         currentSequential = null;
@@ -186,7 +214,7 @@ export function extractCompletedTurnsFromTimeline(
       if (!text) continue;
       currentSequential = { order: orderSeq++, user: [text], assistant: [] };
       sequential.push(currentSequential);
-    } else if (item.type === "assistant_message") {
+    } else if (isAssistant) {
       if (skipSequential || !currentSequential || !text) continue;
       currentSequential.assistant.push(text);
     }
