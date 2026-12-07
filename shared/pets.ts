@@ -24,24 +24,60 @@ export {
   type AvatarSetId,
 };
 
-// Kept unchanged for compatibility with existing installs/filters.
+// Kept unchanged for compatibility with existing installs/filters (discord-bots paseo-frontend isolation).
 export const PET_ID_KEY = "paseo-pets.pet-id";
 export const PET_HOST_KEY = "paseo-pets.host-id";
+// Label key shared with discord-bots/src/paseo-export.js for native bot turn archival.
+export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
+export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
 export const defaultPetColor = "#83CBAC";
 export const portraitChoices = ["bean", "square", "cushion", "bun", "diamond", "arch", "riverStone", "pudding"] as const;
+export const botModes = ["discord", "native"] as const;
+export type BotMode = (typeof botModes)[number];
 
 export function normalizeChannelName(raw: unknown): string {
   return String(raw ?? "").trim().replace(/^#+/, "").trim().toLowerCase();
 }
 
+export function slugifyBotName(raw: string, fallbackId?: string): string {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (cleaned) return cleaned;
+  const suffix = String(fallbackId ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 8) || "bot";
+  return `bot-${suffix}`;
+}
+
 const portrait = z.enum(portraitChoices);
 const avatar = z.enum(avatarPresetIds);
+const botMode = z.enum(botModes);
 const botId = z.string().regex(/^[0-9a-f-]{36}$/);
 const shortId = z.string().min(1).max(160);
 const name = z.string().trim().min(1).max(80);
+const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/);
 const color = z.string().regex(/^#[0-9A-Fa-f]{6}$/);
 const channelNameInput = z.string().transform((value) => normalizeChannelName(value)).pipe(z.string().min(1).max(100));
+const optionalChannelNameInput = z.string().transform((value) => normalizeChannelName(value)).pipe(z.string().max(100));
 const storedChannelName = z.string().max(100);
+const workingDirectory = z.string().trim().min(1).max(4096);
+const rolePromptInput = z.string().trim().max(4000);
+
+export const petAgentConfig = z.object({
+  provider: shortId,
+  model: shortId.optional(),
+  thinkingOptionId: shortId.optional(),
+  modeId: shortId.optional(),
+});
+export type PetAgentConfig = z.infer<typeof petAgentConfig>;
+
+export const botRolloverSchema = z.object({
+  enabled: z.boolean(),
+  lastRolledOverAt: z.string().nullable().optional(),
+});
+export type BotRollover = z.infer<typeof botRolloverSchema>;
 
 export const petProfile = z.object({
   name,
@@ -50,7 +86,12 @@ export const petProfile = z.object({
   avatar: avatar.nullable().optional(),
   // Main color of the character; null/absent keeps the character's own color.
   avatarColor: color.nullable().optional(),
-  discordChannelName: channelNameInput,
+  mode: botMode.optional(),
+  discordChannelName: optionalChannelNameInput.optional(),
+  cwd: workingDirectory.optional(),
+  agentConfig: petAgentConfig.nullable().optional(),
+  rolePrompt: rolePromptInput.nullable().optional(),
+  rollover: botRolloverSchema.optional(),
 });
 export type PetProfileInput = z.infer<typeof petProfile>;
 
@@ -59,13 +100,24 @@ export type PetProfileUpdate = z.infer<typeof petProfileUpdate>;
 
 export const petSchema = z.object({
   id: botId,
+  slug,
   name,
   portrait,
   color,
   avatar: avatar.optional(),
   avatarColor: color.optional(),
+  mode: botMode,
   discordChannelName: storedChannelName,
+  cwd: workingDirectory,
+  workspaceId: shortId.nullable().optional(),
+  agentId: shortId.nullable().optional(),
+  agentConfig: petAgentConfig.nullable().optional(),
+  memoryFile: z.string().min(1).max(120),
+  rolePrompt: z.string().max(4000).optional(),
+  rollover: botRolloverSchema.optional(),
   resolvedAgentId: shortId.nullable().optional(),
+  // Live config inspected from the bot's currently active agent (used to pre-populate native mode switch).
+  liveAgentConfig: petAgentConfig.nullable().optional(),
 });
 export type Pet = z.infer<typeof petSchema>;
 
@@ -81,6 +133,22 @@ const workspaceRef = z.object({
   hostId: shortId,
 });
 
+const labeledOption = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+});
+
+const agentOptions = z.object({
+  providers: z.array(z.string()).optional(),
+  models: z.array(labeledOption.extend({
+    isDefault: z.boolean().optional(),
+    thinkingOptions: z.array(labeledOption).optional(),
+  })).optional(),
+  modes: z.array(labeledOption).optional(),
+});
+export type PetAgentOptions = z.infer<typeof agentOptions>;
+
 export const petRpc = defineRpc({
   name: "pets",
   input: z.discriminatedUnion("op", [
@@ -89,12 +157,24 @@ export const petRpc = defineRpc({
     z.object({ op: z.literal("update"), id: botId, profile: petProfileUpdate }),
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
+    z.object({
+      op: z.literal("newSession"),
+      id: botId.optional(),
+      agentId: shortId.optional(),
+      wrapUp: z.boolean().optional(),
+    }),
+    z.object({
+      op: z.literal("agent-options"),
+      cwd: workingDirectory.optional(),
+      config: petAgentConfig.optional(),
+    }),
   ]),
   output: z.object({
     pets: z.array(petSchema).optional(),
     pet: petSchema.optional(),
     agent: agentRef.optional(),
     workspace: workspaceRef.optional(),
+    agentOptions: agentOptions.optional(),
     error: z.string().optional(),
   }),
 });
@@ -115,7 +195,7 @@ export const notifyRpc = defineRpc({
     body: z.string().max(20000),
     // Same key within 60 s is dropped by Paseo as a duplicate.
     key: z.string().min(1).max(200).optional(),
-    // Optional bot channel (e.g. "claude"): tapping the push opens that bot's main chat.
+    // Optional bot channel / slug / name (e.g. "claude", "opus"): tapping the push opens that bot's main chat.
     channel: channelNameInput.optional(),
   }),
   output: z.object({
@@ -127,4 +207,39 @@ export const notifyRpc = defineRpc({
 export function pushBody(text: string): string {
   const trimmed = text.trim();
   return trimmed.length > PUSH_BODY_MAX ? trimmed.slice(0, PUSH_BODY_MAX - 1).trimEnd() + "…" : trimmed;
+}
+
+export type DropdownOption = { value: string; label: string };
+
+export function buildDropdownChoices(
+  items: readonly { id: string; label?: string }[],
+  fallbackLabel: string,
+): DropdownOption[] {
+  const used = new Set<string>([fallbackLabel.trim().toLowerCase()]);
+  const seenValues = new Set<string>([""]);
+  const choices: DropdownOption[] = [{ value: "", label: fallbackLabel }];
+
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (!item.id || seenValues.has(item.id)) continue;
+    const key = (item.label?.trim() || item.id).toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  for (const item of items) {
+    if (!item.id || seenValues.has(item.id)) continue;
+    seenValues.add(item.id);
+    const rawLabel = item.label?.trim() || item.id;
+    const key = rawLabel.toLowerCase();
+    const needsId = used.has(key) || (counts.get(key) ?? 0) > 1;
+    let label = needsId && rawLabel.toLowerCase() !== item.id.toLowerCase()
+      ? `${rawLabel} (${item.id})`
+      : rawLabel;
+    if (used.has(label.toLowerCase())) {
+      label = `${rawLabel} (${item.id})`;
+    }
+    used.add(label.toLowerCase());
+    choices.push({ value: item.id, label });
+  }
+  return choices;
 }

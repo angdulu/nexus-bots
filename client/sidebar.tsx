@@ -27,6 +27,20 @@ function formatOpenError(code: string | undefined, bot: Pet): string {
       return `No Paseo workspace found for ${ch}. Send a message in Discord first.`;
     case "CHANNEL_NO_MAIN_TAB":
       return `No active main chat in ${ch}. Send a message or run /new in Discord.`;
+    case "INVALID_WORKING_DIRECTORY":
+      return `Working directory for ${bot.name} is invalid. Check bot settings.`;
+    case "PET_AGENT_UNAVAILABLE":
+      return `No available provider/model found for ${bot.name}.`;
+    case "PET_PROVIDER_UNAVAILABLE":
+      return `Configured provider for ${bot.name} is unavailable.`;
+    case "PET_MODEL_UNAVAILABLE":
+      return `Configured model for ${bot.name} is unavailable.`;
+    case "PET_THINKING_UNAVAILABLE":
+      return `Configured thinking effort for ${bot.name} is unavailable.`;
+    case "PET_MODE_UNAVAILABLE":
+      return `Configured permission mode for ${bot.name} is unavailable.`;
+    case "NOT_NATIVE_BOT":
+      return `${bot.name} is not a Paseo-native bot.`;
     case "BOT_NOT_FOUND":
       return "Bot not found.";
     default:
@@ -428,8 +442,10 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen }: 
             <BotSettings
               key={modal.bot?.id ?? "new"}
               theme={theme}
+              hostId={host.id}
               bot={modal.bot}
               onSaved={() => void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list", host.id] })}
+              onOpenAgent={(agent) => openScreen({ screenId: "open-chat", params: { agentId: agent.id, serverId: agent.hostId } })}
               onClose={() => setModal(null)}
             />
           </Modal.Content>

@@ -1,8 +1,8 @@
 {
   "id": "paseo-pets",
   "requirements": {
-    "paseo": ">=0.19.2"
+    "paseo": ">=0.19.3"
   },
   "name": "Bots",
-  "description": "Minimal sidebar bot shortcuts that open the current main chat of a linked Discord channel."
+  "description": "Sidebar bot rooms supporting both Discord-linked channels and Paseo-native bots, plus Briefings and To-dos."
 }
