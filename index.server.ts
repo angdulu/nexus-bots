@@ -2,7 +2,9 @@ import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginNotifications, PluginNotificationSendInput, PluginServerContext } from "@getpaseo/plugin/server";
+import { createInboxStore } from "./server/inbox.ts";
 import { createPetStore, type StoredBot } from "./server/store.ts";
+import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import { normalizeChannelName, notifyRpc, petChanges, petRpc, pushBody, type Pet } from "./shared/pets.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
@@ -11,6 +13,7 @@ type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][numbe
 
 const readableErrors = new Set([
   "BOT_NOT_FOUND",
+  "BRIEFING_NOT_FOUND",
   "CHANNEL_NOT_CONFIGURED",
   "CHANNEL_NOT_FOUND",
   "CHANNEL_NO_MAIN_TAB",
@@ -96,13 +99,19 @@ export function findChannelMainAgent(
   return { workspace, agent: mainTabs[0] };
 }
 
-export function createPetService(dataPath: Promise<string>) {
+export function createPetService(dataPath: Promise<string>, options?: { now?: () => number }) {
   const storeReady = dataPath.then((path) => createPetStore(path));
+  const inboxReady = dataPath.then((path) => createInboxStore(path, options));
   const listeners = new Set<() => Promise<void>>();
+  const briefingListeners = new Set<() => Promise<void>>();
   let selfServerId: Promise<string> | undefined;
 
   function notify() {
     for (const listener of listeners) void listener().catch(() => undefined);
+  }
+
+  function notifyBriefings() {
+    for (const listener of briefingListeners) void listener().catch(() => undefined);
   }
 
   function currentHostId(paseo: Paseo): Promise<string> {
@@ -192,21 +201,64 @@ export function createPetService(dataPath: Promise<string>) {
     }
   }
 
+  async function handleBriefings(input: typeof briefingsRpc.input._output) {
+    try {
+      const inbox = await inboxReady;
+      switch (input.op) {
+        case "list":
+          return await inbox.list();
+        case "read": {
+          const { item, unread, changed } = await inbox.markRead(input.id);
+          if (changed) notifyBriefings();
+          return { item, unread };
+        }
+        case "readAll": {
+          const { unread, changed } = await inbox.markAllRead();
+          if (changed) notifyBriefings();
+          return { unread };
+        }
+      }
+    } catch (error) {
+      return { error: errorCode(error) };
+    }
+  }
+
   async function handleNotify(
     input: typeof notifyRpc.input._output,
     paseo: Paseo,
     notifications: PluginNotifications,
   ) {
-    const message: PluginNotificationSendInput = { title: input.title, body: pushBody(input.body) };
+    let itemId: string | undefined;
+    try {
+      const inbox = await inboxReady;
+      const item = await inbox.append({
+        title: input.title,
+        body: input.body,
+        channel: input.channel,
+      });
+      itemId = item.id;
+      notifyBriefings();
+    } catch (error) {
+      console.error("Bots inbox:", error instanceof Error ? error.message : error);
+      return { error: "NOTIFY_FAILED" };
+    }
+
+    const message: PluginNotificationSendInput = { title: input.title.trim(), body: pushBody(input.body) };
     if (input.key) message.key = input.key;
+    let openedAgent = false;
     if (input.channel) {
-      // Best effort: an unresolved channel still sends the push, just without a tap target.
+      // Best effort: when channel resolves, tapping the push opens that bot's main chat.
       try {
         const [workspaces, agents] = await Promise.all([listActiveWorkspaces(paseo), listActiveAgents(paseo)]);
         const { agent } = findChannelMainAgent(input.channel, workspaces, agents);
         message.open = { type: "agent", agentId: agent.id };
-      } catch { /* no tap target */ }
+        openedAgent = true;
+      } catch { /* fall back to briefings screen */ }
     }
+    if (!openedAgent && itemId) {
+      message.open = { type: "screen", screenId: BRIEFINGS_SCREEN_ID, params: { id: itemId } };
+    }
+
     try {
       const result = await notifications.send(message);
       return { status: result.status };
@@ -218,13 +270,19 @@ export function createPetService(dataPath: Promise<string>) {
 
   return {
     handleRpc,
+    handleBriefings,
     handleNotify,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
+    subscribeBriefings(listener: () => Promise<void>) {
+      briefingListeners.add(listener);
+      return () => { briefingListeners.delete(listener); };
+    },
     dispose() {
       listeners.clear();
+      briefingListeners.clear();
     },
   };
 }
@@ -236,9 +294,14 @@ export default function contribute(server: PluginServerContext) {
   const service = createPetService(dataPath);
 
   server.handle(petRpc, (input, { paseo }) => service.handleRpc(input, paseo));
+  server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(petChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribe(() => push({ changed: true }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
+  server.handle(briefingChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeBriefings(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
 

@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAgent, useComposers, useRpc, useSubscription, type PluginComposer, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { petChanges, petRpc, type Pet } from "../shared/pets";
+import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSettings } from "./settings";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 
@@ -98,6 +100,84 @@ function BotAvatar({ bot, size, theme, statusColor, backdrop }: {
   );
 }
 
+function BriefingsRow({ theme, compact, active, unread, onOpen }: {
+  theme: Theme;
+  compact: boolean;
+  active: boolean;
+  unread: number;
+  onOpen(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const m = rowMetrics(compact);
+  const bg = active || hovered ? theme.colors.surface1 : "transparent";
+  return (
+    <View
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      style={{ ...row, gap: 4, borderRadius: 10, backgroundColor: bg, paddingRight: 4 }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={unread > 0 ? `Briefings, ${unread} unread` : "Briefings"}
+        onPress={onOpen}
+        style={({ pressed }) => ({
+          ...row,
+          flex: 1,
+          gap: 12,
+          minHeight: m.minHeight,
+          paddingLeft: 8,
+          paddingRight: 8,
+          paddingVertical: 6,
+          borderRadius: 10,
+          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+        })}
+      >
+        <View
+          accessible={false}
+          style={{
+            width: m.avatar,
+            height: m.avatar,
+            borderRadius: m.avatar / 2,
+            backgroundColor: theme.colors.surface2,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon
+            name="Inbox"
+            size={Math.round(m.avatar * 0.48)}
+            color={unread > 0 || active ? theme.colors.accent : theme.colors.foreground}
+          />
+        </View>
+        <Text
+          numberOfLines={1}
+          style={{ flex: 1, color: theme.colors.foreground, fontSize: m.nameSize, fontWeight: unread > 0 || active ? "700" : "600" }}
+        >
+          Briefings
+        </Text>
+        {unread > 0 && (
+          <View
+            accessible={false}
+            style={{
+              minWidth: 22,
+              height: 22,
+              paddingHorizontal: 6,
+              borderRadius: 11,
+              backgroundColor: theme.colors.accent,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
+              {unread > 99 ? "99+" : String(unread)}
+            </Text>
+          </View>
+        )}
+      </Pressable>
+    </View>
+  );
+}
+
 function BotRow({ bot, hostId, theme, compact, focusedComposer, touchLayout, onOpen, onSettings }: {
   bot: Pet;
   hostId: string;
@@ -175,8 +255,9 @@ function BotRow({ bot, hostId, theme, compact, focusedComposer, touchLayout, onO
   );
 }
 
-export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarItemProps) {
+export function BotsSidebar({ theme, host, layout, currentScreen, openScreen }: PluginSidebarItemProps) {
   const call = useRpc(petRpc);
+  const callBriefings = useRpc(briefingsRpc);
   const queryClient = useQueryClient();
   const [focusedComposer] = useComposers({ focused: true });
   const [modal, setModal] = useState<{ bot?: Pet } | null>(null);
@@ -192,11 +273,26 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
     },
   });
 
+  const briefingsQuery = useQuery<BriefingsData>({
+    queryKey: briefingsQueryKey(host.id),
+    queryFn: async () => {
+      const res = await callBriefings({ op: "list" });
+      if (res.error) throw new Error(res.error);
+      return { items: res.items ?? [], unread: res.unread ?? 0 };
+    },
+  });
+
   useSubscription(petChanges, {}, () => {
     void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list", host.id] });
   });
 
+  useSubscription(briefingChanges, {}, () => {
+    void queryClient.invalidateQueries({ queryKey: briefingsQueryKey(host.id) });
+  });
+
   const bots = listQuery.data ?? [];
+  const unreadBriefings = briefingsQuery.data?.unread ?? 0;
+  const briefingsActive = currentScreen?.screenId === BRIEFINGS_SCREEN_ID;
   const touchLayout = layout.compact || layout.platform !== "web";
 
   async function handleOpen(bot: Pet) {
@@ -259,6 +355,13 @@ export function BotsSidebar({ theme, host, layout, openScreen }: PluginSidebarIt
         )}
 
         <View style={{ marginHorizontal: 8, gap: 2 }}>
+          <BriefingsRow
+            theme={theme}
+            compact={layout.compact}
+            active={briefingsActive}
+            unread={unreadBriefings}
+            onOpen={() => openScreen({ screenId: BRIEFINGS_SCREEN_ID })}
+          />
           {bots.map((bot) => (
             <BotRow
               key={bot.id}
