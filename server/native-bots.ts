@@ -1,4 +1,4 @@
-import { realpath, stat, writeFile } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -9,7 +9,8 @@ import {
   PET_ID_KEY,
   type PetAgentConfig,
 } from "../shared/pets.ts";
-import { resolvePetConfig, selectDefaultConfig, type ProviderCatalog } from "./agent-config.ts";
+import { resolvePetConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedPetConfig } from "./agent-config.ts";
+import { clearHandoffFile } from "./memory.ts";
 import type { StoredBot } from "./store.ts";
 
 export type PaseoClient = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
@@ -169,6 +170,70 @@ export async function ensureNativeWorkspace(
   });
 }
 
+export async function resolveNativeAgentConfig(
+  paseo: PaseoClient,
+  bot: Pick<StoredBot, "agentConfig">,
+  cwd: string,
+  inheritedConfig?: PetAgentConfig | null,
+): Promise<ResolvedPetConfig> {
+  const providers = paseo.providers as ProviderCatalog;
+  if (inheritedConfig) {
+    try {
+      return await resolvePetConfig(providers, cwd, inheritedConfig);
+    } catch {
+      // Fall back to saved bot config or provider default when inherited config is no longer selectable.
+    }
+  }
+  return bot.agentConfig
+    ? resolvePetConfig(providers, cwd, bot.agentConfig)
+    : selectDefaultConfig(providers, cwd);
+}
+
+export async function createNativeBotAgent(
+  paseo: PaseoClient,
+  bot: StoredBot,
+  options: {
+    hostId: string;
+    dataRoot: string;
+    agentId?: string;
+    inheritedConfig?: PetAgentConfig | null;
+    workspaceMode?: NativeWorkspaceMode;
+  },
+): Promise<{
+  workspaceId: string;
+  agentId: string;
+}> {
+  if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
+  const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
+  const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
+  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.inheritedConfig);
+  const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
+  const handle = await workspace.agents.create({
+    ...(options.agentId ? { agentId: options.agentId } : {}),
+    config,
+    title: bot.name,
+    metadata: buildNativeAgentMetadata(bot.id, options.hostId),
+    labels: buildNativeAgentLabels(bot),
+  });
+  return {
+    workspaceId: workspace.id,
+    agentId: handle.id,
+  };
+}
+
+export async function archiveNativeBotAgent(
+  paseo: PaseoClient,
+  bot: Pick<StoredBot, "id" | "mode">,
+  agentId: string,
+): Promise<string | null> {
+  if (bot.mode !== "native" || !agentId) return null;
+  const ref = paseo.agents.ref(agentId);
+  const snap = (await ref.refresh().catch(() => null))?.agent;
+  if (!snap || snap.archivedAt || !isOwnedNativeAgent(snap, bot)) return null;
+  await ref.archive();
+  return ref.id;
+}
+
 export async function openOrCreateNativeAgent(
   paseo: PaseoClient,
   bot: StoredBot,
@@ -208,36 +273,17 @@ export async function openOrCreateNativeAgent(
     }
   }
 
-  const providers = paseo.providers as ProviderCatalog;
-  const config = bot.agentConfig
-    ? await resolvePetConfig(providers, cwd, bot.agentConfig)
-    : await selectDefaultConfig(providers, cwd);
-  const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
-  const handle = await workspace.agents.create({
-    config,
-    title: bot.name,
-    metadata: buildNativeAgentMetadata(bot.id, options.hostId),
-    labels: buildNativeAgentLabels(bot),
+  const created = await createNativeBotAgent(paseo, bot, {
+    hostId: options.hostId,
+    dataRoot: options.dataRoot,
+    workspaceMode,
   });
   return {
-    workspaceId: workspace.id,
-    agentId: handle.id,
+    workspaceId: created.workspaceId,
+    agentId: created.agentId,
     created: true,
     liveAgentConfig: null,
   };
-}
-
-async function clearHandoffIfPresent(handoffsDir: string | undefined, slug: string): Promise<void> {
-  if (!handoffsDir) return;
-  const handoffPath = join(handoffsDir, `${slug}.md`);
-  try {
-    await stat(handoffPath);
-    await writeFile(handoffPath, "", { mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error("Bots handoff clear:", error instanceof Error ? error.message : error);
-    }
-  }
 }
 
 export async function rotateNativeBotSession(
@@ -255,8 +301,6 @@ export async function rotateNativeBotSession(
   archivedAgentId: string | null;
 }> {
   if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
-  const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
-  const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
 
   let inheritedConfig: PetAgentConfig | null = null;
   let archivedAgentId: string | null = null;
@@ -273,35 +317,18 @@ export async function rotateNativeBotSession(
     }
   }
 
-  await clearHandoffIfPresent(options.handoffsDir, bot.slug);
+  await clearHandoffFile(options.handoffsDir, bot.slug);
 
-  const providers = paseo.providers as ProviderCatalog;
-  let config;
-  if (inheritedConfig) {
-    try {
-      config = await resolvePetConfig(providers, cwd, inheritedConfig);
-    } catch {
-      config = bot.agentConfig
-        ? await resolvePetConfig(providers, cwd, bot.agentConfig)
-        : await selectDefaultConfig(providers, cwd);
-    }
-  } else {
-    config = bot.agentConfig
-      ? await resolvePetConfig(providers, cwd, bot.agentConfig)
-      : await selectDefaultConfig(providers, cwd);
-  }
-
-  const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
-  const handle = await workspace.agents.create({
-    config,
-    title: bot.name,
-    metadata: buildNativeAgentMetadata(bot.id, options.hostId),
-    labels: buildNativeAgentLabels(bot),
+  const created = await createNativeBotAgent(paseo, bot, {
+    hostId: options.hostId,
+    dataRoot: options.dataRoot,
+    inheritedConfig,
+    workspaceMode: options.workspaceMode,
   });
 
   return {
-    workspaceId: workspace.id,
-    agentId: handle.id,
+    workspaceId: created.workspaceId,
+    agentId: created.agentId,
     archivedAgentId,
   };
 }
@@ -313,11 +340,7 @@ export async function archiveNativeBotResources(
 ): Promise<void> {
   if (bot.mode !== "native") return;
   if (bot.agentId) {
-    const agent = paseo.agents.ref(bot.agentId);
-    const snap = (await agent.refresh().catch(() => null))?.agent;
-    if (snap && !snap.archivedAt && isOwnedNativeAgent(snap, bot)) {
-      await agent.archive().catch(() => undefined);
-    }
+    await archiveNativeBotAgent(paseo, bot, bot.agentId).catch(() => undefined);
   }
   if (workspaceMode === "background-per-bot" && bot.workspaceId) {
     const ws = paseo.workspaces.ref(bot.workspaceId);

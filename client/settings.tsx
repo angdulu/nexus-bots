@@ -47,17 +47,24 @@ const swatchColors = [
 ] as const;
 
 const errorMessages: Record<string, string> = {
+  AGENT_UNAVAILABLE: "Active bot session is unavailable.",
   BOT_NOT_FOUND: "Bot not found.",
   CHANNEL_NOT_CONFIGURED: "Enter a Discord channel name.",
   CHANNEL_NOT_FOUND: "Discord channel workspace not found.",
   CHANNEL_NO_MAIN_TAB: "No active main chat in that Discord channel.",
-  NOT_NATIVE_BOT: "New session is only available for Paseo-native bots.",
+  NOT_NATIVE_BOT: "Session rollover is only available for Paseo-native bots.",
   INVALID_WORKING_DIRECTORY: "Working directory must be an existing absolute directory outside plugin data.",
   PET_AGENT_UNAVAILABLE: "No available provider/model found for this directory.",
   PET_PROVIDER_UNAVAILABLE: "Selected provider is unavailable.",
   PET_MODEL_UNAVAILABLE: "Selected model is unavailable.",
   PET_THINKING_UNAVAILABLE: "Selected thinking effort is unavailable for this model.",
   PET_MODE_UNAVAILABLE: "Selected permission mode is unavailable.",
+  ROLLOVER_BUSY: "Wait for the current turn or queued messages to finish before rolling over.",
+  ROLLOVER_IN_PROGRESS: "A rollover is already running for this bot.",
+  ROLLOVER_PERMISSION_PENDING: "Resolve the pending permission request before rolling over.",
+  ROLLOVER_QUOTA_ERROR: "Provider quota or auth error during wrap-up. Current session was kept intact.",
+  ROLLOVER_SUBAGENTS_ACTIVE: "Wait for active subagents to finish before rolling over.",
+  ROLLOVER_WRAPUP_FAILED: "Wrap-up failed. Current session was kept intact.",
 };
 
 function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disabled }: {
@@ -156,6 +163,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
   const [cwd, setCwd] = useState(bot?.cwd ?? DEFAULT_BOT_CWD);
   const [agentConfig, setAgentConfig] = useState<PetAgentConfig | null>(bot?.agentConfig ?? null);
   const [rolePrompt, setRolePrompt] = useState(bot?.rolePrompt ?? "");
+  const [rolloverEnabled, setRolloverEnabled] = useState(bot?.rollover?.enabled ?? true);
   const [openDropdown, setOpenDropdown] = useState<"provider" | "model" | "thinking" | "mode" | null>(null);
   // New bots start on the first character; a legacy bot without one keeps its old portrait until a character is picked.
   const [avatar, setAvatar] = useState<AvatarId | undefined>(bot ? bot.avatar : avatarSets[0].items[0].id);
@@ -165,7 +173,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pending, setPending] = useState(false);
-  const [rotating, setRotating] = useState(false);
+  const [rotatingAction, setRotatingAction] = useState<"reset" | "rollover" | null>(null);
   const [error, setError] = useState("");
 
   const trimmedCwd = cwd.trim();
@@ -228,6 +236,14 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
         cwd: trimmedCwd || DEFAULT_BOT_CWD,
         agentConfig: mode === "native" ? agentConfig : undefined,
         rolePrompt: rolePrompt.trim() ? rolePrompt.trim() : null,
+        ...(mode === "native"
+          ? {
+            rollover: {
+              enabled: rolloverEnabled,
+              lastRolledOverAt: bot?.rollover?.lastRolledOverAt ?? null,
+            },
+          }
+          : {}),
       };
       const res = bot
         ? await call({ op: "update", id: bot.id, profile })
@@ -245,23 +261,23 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
     }
   }
 
-  async function handleNewSession() {
+  async function handleRotateSession(wrapUp: boolean) {
     if (!bot || bot.mode !== "native") return;
-    setRotating(true);
+    setRotatingAction(wrapUp ? "rollover" : "reset");
     setError("");
     try {
-      const res = await call({ op: "newSession", id: bot.id });
+      const res = await call({ op: "newSession", id: bot.id, ...(wrapUp ? { wrapUp: true } : {}) });
       if (res.error || !res.agent) {
-        setError(errorMessages[res.error ?? ""] ?? res.error ?? "Could not start a new session.");
+        setError(errorMessages[res.error ?? ""] ?? res.error ?? (wrapUp ? "Could not roll over session." : "Could not start a new session."));
         return;
       }
       onSaved();
       onClose();
       onOpenAgent?.({ id: res.agent.id, hostId: res.agent.hostId });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start a new session.");
+      setError(err instanceof Error ? err.message : (wrapUp ? "Could not roll over session." : "Could not start a new session."));
     } finally {
-      setRotating(false);
+      setRotatingAction(null);
     }
   }
 
@@ -284,6 +300,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
     }
   }
 
+  const rotating = rotatingAction !== null;
   const busy = pending || rotating;
 
   if (bot && confirmDelete) {
@@ -479,20 +496,70 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
             maxLength={4000}
           />
 
-          {bot && bot.mode === "native" && (
-            <View style={{ ...row, justifyContent: "space-between", padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>
-              <View style={{ flex: 1, gap: 2 }}>
-                <Label theme={theme} strong size="caption">Session</Label>
-                <Label theme={theme} muted size="caption">Archives the current chat and opens a fresh one.</Label>
-              </View>
-              <Button
+          <View style={{ ...row, justifyContent: "space-between", padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Label theme={theme} strong size="caption">Auto-rollover</Label>
+              <Label theme={theme} muted size="caption">
+                Saves memory and starts a fresh session when context nears the limit (78% / 200k tokens).
+              </Label>
+            </View>
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityLabel="Auto-rollover"
+              accessibilityState={{ checked: rolloverEnabled, disabled: busy }}
+              disabled={busy}
+              onPress={() => setRolloverEnabled((cur) => !cur)}
+              style={{
+                minWidth: 52,
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: 15,
+                borderWidth: 1,
+                borderColor: rolloverEnabled ? theme.colors.accent : theme.colors.border,
+                backgroundColor: rolloverEnabled ? theme.colors.accent : theme.colors.surface0,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.5 : 1,
+              }}
+            >
+              <Label
                 theme={theme}
-                label="New session"
-                icon="RotateCcw"
-                busy={rotating}
-                disabled={pending}
-                onPress={() => void handleNewSession()}
-              />
+                size="caption"
+                strong
+                color={rolloverEnabled ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+              >
+                {rolloverEnabled ? "On" : "Off"}
+              </Label>
+            </Pressable>
+          </View>
+
+          {bot && bot.mode === "native" && (
+            <View style={{ gap: 10, padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>
+              <View style={{ gap: 2 }}>
+                <Label theme={theme} strong size="caption">Session</Label>
+                <Label theme={theme} muted size="caption">
+                  Wrap up saves memory + recent turns before opening a fresh chat; New session resets immediately.
+                </Label>
+              </View>
+              <View style={{ ...wrapRow, gap: 8 }}>
+                <Button
+                  theme={theme}
+                  primary
+                  label="Wrap up & roll over"
+                  icon="ArrowRight"
+                  busy={rotatingAction === "rollover"}
+                  disabled={pending || rotatingAction === "reset"}
+                  onPress={() => void handleRotateSession(true)}
+                />
+                <Button
+                  theme={theme}
+                  label="New session"
+                  icon="RotateCcw"
+                  busy={rotatingAction === "reset"}
+                  disabled={pending || rotatingAction === "rollover"}
+                  onPress={() => void handleRotateSession(false)}
+                />
+              </View>
             </View>
           )}
         </View>

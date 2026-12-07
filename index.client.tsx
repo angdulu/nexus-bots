@@ -5,12 +5,22 @@ import type {
   PluginClientContext,
   PluginScreenProps,
   PluginSidebarItemProps,
+  PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { BriefingsScreen } from "./client/briefings";
+import { RolloverTimelineCard } from "./client/rollover-timeline";
 import { BotsSidebar } from "./client/sidebar";
 import { TodosScreen } from "./client/todos";
 import { BRIEFINGS_SCREEN_ID } from "./shared/briefings";
-import { BOT_ID_LABEL_KEY, PET_ID_KEY, petRpc } from "./shared/pets";
+import {
+  BOT_ID_LABEL_KEY,
+  PET_ID_KEY,
+  ROLLOVER_TIMELINE_KIND,
+  ROLLOVER_TIMELINE_VERSION,
+  petRpc,
+  rolloverTimelineDataSchema,
+  type RolloverTimelineData,
+} from "./shared/pets";
 import { TODOS_SCREEN_ID } from "./shared/todos";
 
 function OpenChat({ navigation, params }: PluginScreenProps) {
@@ -58,12 +68,28 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  async function triggerNewBotSession({ agent, rpc, openScreen }: PluginAgentCommandContext) {
+  function RolloverItem(props: PluginTimelineItemProps<RolloverTimelineData>) {
+    return (
+      <RolloverTimelineCard
+        {...props}
+        onOpenAgent={(agentId, serverId) => {
+          void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list"] });
+          client.openScreen({ screenId: "open-chat", params: { agentId, serverId } });
+        }}
+      />
+    );
+  }
+
+  async function triggerBotSessionRotation(
+    { agent, rpc, openScreen }: PluginAgentCommandContext,
+    wrapUp: boolean,
+  ) {
     const botId = resolveAgentBotId(agent);
     const res = await rpc(petRpc, {
       op: "newSession",
       ...(botId ? { id: botId } : {}),
       agentId: agent.id,
+      ...(wrapUp ? { wrapUp: true } : {}),
     });
     if (res.agent) {
       void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list"] });
@@ -75,13 +101,27 @@ export default function contribute(client: PluginClientContext) {
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
   const removeBriefingsScreen = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefings", Component: Briefings });
   const removeTodosScreen = client.addScreen({ id: TODOS_SCREEN_ID, title: "To-dos", Component: Todos });
+  const removeRolloverRenderer = client.addTimelineRenderer({
+    kind: ROLLOVER_TIMELINE_KIND,
+    version: ROLLOVER_TIMELINE_VERSION,
+    schema: rolloverTimelineDataSchema,
+    Component: RolloverItem,
+  });
   const removeNewSessionCommand = client.addCommandCenterItem({
     id: "new-bot-session",
     title: "New bot session",
     icon: "RotateCcw",
     keywords: ["new", "reset", "bot", "session", "clear"],
     context: "agent",
-    onSelect: triggerNewBotSession,
+    onSelect: (ctx) => triggerBotSessionRotation(ctx, false),
+  });
+  const removeRolloverCommand = client.addCommandCenterItem({
+    id: "wrap-up-rollover-bot-session",
+    title: "Wrap up & roll over bot session",
+    icon: "ArrowRight",
+    keywords: ["wrap", "rollover", "memory", "bot", "session"],
+    context: "agent",
+    onSelect: (ctx) => triggerBotSessionRotation(ctx, true),
   });
   // Verified against live Claude (82 cmds) & Antigravity (27 cmds) agent.commands(): neither defines /new.
   const removeNewSlash = client.addSlashCommand({
@@ -89,7 +129,14 @@ export default function contribute(client: PluginClientContext) {
     description: "Start a fresh session for this native bot",
     argumentHint: "",
     context: "agent",
-    onSubmit: triggerNewBotSession,
+    onSubmit: (ctx) => triggerBotSessionRotation(ctx, false),
+  });
+  const removeRolloverSlash = client.addSlashCommand({
+    name: "rollover",
+    description: "Save memory and roll over this native bot to a fresh session",
+    argumentHint: "",
+    context: "agent",
+    onSubmit: (ctx) => triggerBotSessionRotation(ctx, true),
   });
 
   return () => {
@@ -97,8 +144,11 @@ export default function contribute(client: PluginClientContext) {
     removeOpenChatScreen();
     removeBriefingsScreen();
     removeTodosScreen();
+    removeRolloverRenderer();
     removeNewSessionCommand();
+    removeRolloverCommand();
     removeNewSlash();
+    removeRolloverSlash();
     queryClient.clear();
   };
 }

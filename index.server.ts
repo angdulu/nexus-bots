@@ -1,9 +1,16 @@
 import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { PluginNotifications, PluginNotificationSendInput, PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  PluginHookEvents,
+  PluginNotifications,
+  PluginNotificationSendInput,
+  PluginServerContext,
+  PluginSessionOpenRequest,
+} from "@getpaseo/plugin/server";
 import { listPetAgentOptions, resolvePetConfig, type ProviderCatalog } from "./server/agent-config.ts";
 import { createInboxStore } from "./server/inbox.ts";
+import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
   archiveNativeBotResources,
   extractAgentConfigFromSnapshot,
@@ -12,6 +19,7 @@ import {
   validateWorkingDirectory,
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
+import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createPetStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
@@ -32,6 +40,7 @@ type WorkspaceEntry = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
 
 const readableErrors = new Set([
+  "AGENT_UNAVAILABLE",
   "BOT_NOT_FOUND",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
@@ -45,6 +54,12 @@ const readableErrors = new Set([
   "PET_MODEL_UNAVAILABLE",
   "PET_THINKING_UNAVAILABLE",
   "PET_MODE_UNAVAILABLE",
+  "ROLLOVER_BUSY",
+  "ROLLOVER_IN_PROGRESS",
+  "ROLLOVER_PERMISSION_PENDING",
+  "ROLLOVER_QUOTA_ERROR",
+  "ROLLOVER_SUBAGENTS_ACTIVE",
+  "ROLLOVER_WRAPUP_FAILED",
   "TODO_NOT_FOUND",
   "UNSUPPORTED_TODO_VERSION",
   "INVALID_TODO_STORE",
@@ -169,6 +184,7 @@ export type PetServiceOptions = {
   legacyPetsFile?: string | null;
   botLock?: BotLockOptions;
   workspaceMode?: NativeWorkspaceMode;
+  rollover?: RolloverControllerOptions;
   todoFile?: string;
   todoLock?: TodoLockOptions;
   todoWatchPollMs?: number;
@@ -207,6 +223,18 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     return selfServerId ??= paseo.hosts.list().then((dir) => dir.self.serverId)
       .catch((error) => { selfServerId = undefined; throw error; });
   }
+
+  const rollover = createRolloverController({
+    storeReady,
+    dataPath,
+    currentHostId,
+    notify,
+    options: {
+      now: options?.now,
+      workspaceMode: options?.workspaceMode,
+      ...options?.rollover,
+    },
+  });
 
   function errorCode(error: unknown): string {
     const code = error instanceof Error ? error.message : "";
@@ -291,7 +319,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     };
   }
 
-  async function newSession(paseo: Paseo, input: { id?: string; agentId?: string }) {
+  async function newSession(paseo: Paseo, input: { id?: string; agentId?: string; wrapUp?: boolean }) {
     const store = await storeReady;
     let bot: StoredBot | undefined;
     if (input.id) {
@@ -305,6 +333,15 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
 
     if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
     const hostId = await currentHostId(paseo);
+
+    if (input.wrapUp) {
+      const rolled = await rollover.manualRollover(paseo, bot.id);
+      return {
+        agent: { kind: "agent" as const, id: rolled.agentId, hostId, key: JSON.stringify([hostId, rolled.agentId]) },
+        pet: { ...rolled.pet, resolvedAgentId: rolled.agentId },
+      };
+    }
+
     const rotated = await rotateNativeBotSession(paseo, bot, {
       hostId,
       dataRoot: await dataPath,
@@ -320,6 +357,17 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
       agent: { kind: "agent" as const, id: rotated.agentId, hostId, key: JSON.stringify([hostId, rotated.agentId]) },
       pet: { ...updated, resolvedAgentId: rotated.agentId },
     };
+  }
+
+  async function handleReloadIdleBots(
+    input: { slugs?: readonly string[] } | undefined,
+    paseo: Paseo,
+  ) {
+    try {
+      return await rollover.reloadIdleBots(paseo, { slugs: input?.slugs });
+    } catch (error) {
+      return { reloaded: [] as string[], skipped: [] as string[], error: errorCode(error) };
+    }
   }
 
   async function handleRpc(input: typeof petRpc.input._output, paseo: Paseo) {
@@ -383,6 +431,8 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           return await openBot(paseo, input.id);
         case "newSession":
           return await newSession(paseo, input);
+        case "reloadIdleBots":
+          return await rollover.reloadIdleBots(paseo, { slugs: input.slugs });
         case "agent-options": {
           const cwd = await validateWorkingDirectory(input.cwd ?? DEFAULT_BOT_CWD, root);
           return {
@@ -515,11 +565,28 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     }
   }
 
+  async function handleAgentOpenBefore(request: PluginSessionOpenRequest) {
+    const store = await storeReady;
+    return applyNativeBotMemoryOnOpen(request, {
+      botsFile: store.paths.file,
+      memoryDir: store.paths.memoryDir,
+      handoffsDir: store.paths.handoffsDir,
+    });
+  }
+
+  async function handleAgentTurnAfter(event: PluginHookEvents["agent.turn.after"], paseo: Paseo) {
+    return rollover.handleAgentTurnAfter(event, paseo);
+  }
+
   return {
     handleRpc,
+    handleReloadIdleBots,
     handleBriefings,
     handleTodos,
     handleNotify,
+    handleAgentOpenBefore,
+    handleAgentTurnAfter,
+    rolloverState: rollover._state,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -542,6 +609,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
       };
     },
     dispose() {
+      rollover.dispose();
       listeners.clear();
       briefingListeners.clear();
       todoListeners.clear();
@@ -579,7 +647,13 @@ export default function contribute(server: PluginServerContext) {
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
 
+  // Only native bot agents receive memory injection and rollover monitoring.
+  const removeOpenHook = server.addHook("agent.open.before", ({ request }) => service.handleAgentOpenBefore(request));
+  const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo));
+
   return () => {
+    removeOpenHook();
+    removeTurnAfterHook();
     service.dispose();
   };
 }

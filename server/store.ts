@@ -243,6 +243,23 @@ function parseStoredEntries(
   return bots;
 }
 
+/**
+ * Lock-free atomic snapshot read of `bots.json` for fast read-only hooks (`agent.open.before`).
+ * Safe because writes are atomic `writeFile(tmp) + rename(tmp, bots.json)`.
+ */
+export async function readBotsSnapshot(botsFile: string): Promise<StoredBot[]> {
+  try {
+    const raw = await readFile(botsFile, "utf8");
+    return parseStoredEntries(JSON.parse(raw), { fromLegacy: false });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      console.error("Bots snapshot read:", error instanceof Error ? error.message : error);
+    }
+    return [];
+  }
+}
+
 async function backupLegacyFile(legacyFile: string): Promise<string | null> {
   const defaultBackup = `${legacyFile}.migrated.bak`;
   let target = defaultBackup;
@@ -404,7 +421,10 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
         else delete bot.rolePrompt;
       }
       if (profile.rollover !== undefined) {
-        bot.rollover = sanitizeRollover(profile.rollover);
+        bot.rollover = sanitizeRollover({
+          ...bot.rollover,
+          ...profile.rollover,
+        });
       }
       if (bot.mode === "discord" && !bot.discordChannelName) {
         throw new Error("CHANNEL_NOT_CONFIGURED");
@@ -413,11 +433,20 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
       return bot;
     }),
 
-    bind: (id: string, binding: { workspaceId?: string | null; agentId?: string | null }) => withStoreLock(async () => {
+    bind: (
+      id: string,
+      binding: { workspaceId?: string | null; agentId?: string | null; lastRolledOverAt?: string | null },
+    ) => withStoreLock(async () => {
       const bots = await readLocked();
       const bot = find(bots, id);
       if (binding.workspaceId !== undefined) bot.workspaceId = binding.workspaceId;
       if (binding.agentId !== undefined) bot.agentId = binding.agentId;
+      if (binding.lastRolledOverAt !== undefined) {
+        bot.rollover = sanitizeRollover({
+          enabled: bot.rollover?.enabled ?? true,
+          lastRolledOverAt: binding.lastRolledOverAt,
+        });
+      }
       await saveLocked(bots);
       return bot;
     }),

@@ -29,6 +29,8 @@ export const PET_ID_KEY = "paseo-pets.pet-id";
 export const PET_HOST_KEY = "paseo-pets.host-id";
 // Label key shared with discord-bots/src/paseo-export.js for native bot turn archival.
 export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
+export const ROLLOVER_TIMELINE_KIND = "paseo-pets.rollover";
+export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
 export const defaultPetColor = "#83CBAC";
 export const portraitChoices = ["bean", "square", "cushion", "bun", "diamond", "arch", "riverStone", "pudding"] as const;
@@ -78,6 +80,22 @@ export const botRolloverSchema = z.object({
   lastRolledOverAt: z.string().nullable().optional(),
 });
 export type BotRollover = z.infer<typeof botRolloverSchema>;
+
+export const rolloverTimelineDataSchema = z.object({
+  direction: z.enum(["continued", "archived"]),
+  botId: z.string(),
+  botName: z.string(),
+  reason: z.enum(["threshold", "manual", "overflow"]),
+  previousAgentId: z.string().nullable().optional(),
+  nextAgentId: z.string().nullable().optional(),
+  hostId: z.string(),
+  handoffTurns: z.number().int().min(0).default(0),
+  wrapUpSummary: z.string().nullable().optional(),
+  usageUsedTokens: z.number().nullable().optional(),
+  usageMaxTokens: z.number().nullable().optional(),
+  rolledOverAt: z.string(),
+});
+export type RolloverTimelineData = z.infer<typeof rolloverTimelineDataSchema>;
 
 export const petProfile = z.object({
   name,
@@ -164,6 +182,10 @@ export const petRpc = defineRpc({
       wrapUp: z.boolean().optional(),
     }),
     z.object({
+      op: z.literal("reloadIdleBots"),
+      slugs: z.array(slug).optional(),
+    }),
+    z.object({
       op: z.literal("agent-options"),
       cwd: workingDirectory.optional(),
       config: petAgentConfig.optional(),
@@ -175,9 +197,12 @@ export const petRpc = defineRpc({
     agent: agentRef.optional(),
     workspace: workspaceRef.optional(),
     agentOptions: agentOptions.optional(),
+    reloaded: z.array(z.string()).optional(),
+    skipped: z.array(z.string()).optional(),
     error: z.string().optional(),
   }),
 });
+
 
 export const petChanges = defineSubscription({
   name: "pet-changes",

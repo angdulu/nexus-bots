@@ -110,10 +110,15 @@ test("store CRUD normalizes discordChannelName and migrates legacy pets.json los
     const reset = await reloaded.update(nativeBot.id, { avatarColor: null });
     assert.equal("avatarColor" in reset, false);
 
-    // bind + findByAgentId
-    await reloaded.bind(nativeBot.id, { workspaceId: "wks_1", agentId: "agt_1" });
+    // bind + findByAgentId + lastRolledOverAt persistence
+    await reloaded.bind(nativeBot.id, {
+      workspaceId: "wks_1",
+      agentId: "agt_1",
+      lastRolledOverAt: "2026-12-07T18:00:00.000Z",
+    });
     const found = await reloaded.findByAgentId("agt_1");
     assert.equal(found?.id, nativeBot.id);
+    assert.equal(found?.rollover?.lastRolledOverAt, "2026-12-07T18:00:00.000Z");
 
     await reloaded.remove(duplicate.id);
     assert.equal((await reloaded.list()).length, 3);
@@ -128,7 +133,7 @@ test("resolveBotsDir respects NEXUS_BOTS_DIR and defaults to ~/.local/share/nexu
   assert.equal(resolveBotsDir({ NEXUS_BOTS_DIR: "  /tmp/custom-bots  " }), "/tmp/custom-bots");
 });
 
-test("static safety: server forbids destructive fs/hooks/tools/shell everywhere and isolates Paseo create/archive strictly to server/native-bots.ts", async () => {
+test("static safety: server forbids destructive fs/tools/shell everywhere and confines each Paseo mutation/hook strictly to its dedicated module", async () => {
   const root = new URL("..", import.meta.url).pathname;
   const serverEntries = (await readdir(join(root, "server")))
     .filter((name) => name.endsWith(".ts"))
@@ -136,8 +141,10 @@ test("static safety: server forbids destructive fs/hooks/tools/shell everywhere 
     .map((name) => `server/${name}`);
   const allServerFiles = ["index.server.ts", ...serverEntries];
   const nativeLifecycleModule = "server/native-bots.ts";
+  const rolloverModule = "server/rollover.ts";
+  const hookEntryModule = "index.server.ts";
 
-  // Strictly forbidden across EVERY server module (including server/native-bots.ts).
+  // Strictly forbidden across EVERY server module.
   const alwaysForbidden = [
     /\brm\s*\(/,
     /\brmSync\s*\(/,
@@ -145,7 +152,6 @@ test("static safety: server forbids destructive fs/hooks/tools/shell everywhere 
     /\brmdirSync\s*\(/,
     /\bunlink\s*\(/,
     /\bunlinkSync\s*\(/,
-    /\baddHook\s*\(/,
     /\bdefineAgentTool\s*\(/,
     /\bexecCommand\s*\(/,
     /\bspawnProcess\s*\(/,
@@ -162,6 +168,17 @@ test("static safety: server forbids destructive fs/hooks/tools/shell everywhere 
     /\.archive\s*\(/,
   ];
 
+  // Allowed ONLY in server/rollover.ts for native bot rollover wrap-up, timeline dividers, and idle reloads.
+  const rolloverOnlyCalls = [
+    /\.run\s*\(/,
+    /\.reload\s*\(/,
+    /timeline\.append\s*\(/,
+  ];
+
+  // Allowed ONLY in index.server.ts to register the two native-bot lifecycle hooks.
+  const hookRegistrationPattern = /\baddHook\s*\(/;
+  const allowedHooks = new Set(["agent.open.before", "agent.turn.after"]);
+
   for (const rel of allServerFiles) {
     const content = await readFile(join(root, rel), "utf8");
     for (const pattern of alwaysForbidden) {
@@ -170,6 +187,20 @@ test("static safety: server forbids destructive fs/hooks/tools/shell everywhere 
     if (rel !== nativeLifecycleModule) {
       for (const pattern of nativeOnlyMutations) {
         assert.equal(pattern.test(content), false, `${rel} must not mutate Paseo (${pattern}); only ${nativeLifecycleModule} may`);
+      }
+    }
+    if (rel !== rolloverModule) {
+      for (const pattern of rolloverOnlyCalls) {
+        assert.equal(pattern.test(content), false, `${rel} must not call ${pattern}; only ${rolloverModule} may`);
+      }
+    }
+    if (rel !== hookEntryModule) {
+      assert.equal(hookRegistrationPattern.test(content), false, `${rel} must not register hooks; only ${hookEntryModule} may`);
+    } else {
+      const hookMatches = [...content.matchAll(/addHook\s*\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
+      assert.ok(hookMatches.length > 0, "index.server.ts should register native bot hooks");
+      for (const hookName of hookMatches) {
+        assert.equal(allowedHooks.has(hookName), true, `unexpected hook registered in ${rel}: ${hookName}`);
       }
     }
   }
