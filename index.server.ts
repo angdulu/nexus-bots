@@ -1,9 +1,9 @@
 import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginNotifications, PluginNotificationSendInput, PluginServerContext } from "@getpaseo/plugin/server";
 import { createPetStore, type StoredBot } from "./server/store.ts";
-import { normalizeChannelName, petChanges, petRpc, type Pet } from "./shared/pets.ts";
+import { normalizeChannelName, notifyRpc, petChanges, petRpc, pushBody, type Pet } from "./shared/pets.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type WorkspaceEntry = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][number];
@@ -192,8 +192,33 @@ export function createPetService(dataPath: Promise<string>) {
     }
   }
 
+  async function handleNotify(
+    input: typeof notifyRpc.input._output,
+    paseo: Paseo,
+    notifications: PluginNotifications,
+  ) {
+    const message: PluginNotificationSendInput = { title: input.title, body: pushBody(input.body) };
+    if (input.key) message.key = input.key;
+    if (input.channel) {
+      // Best effort: an unresolved channel still sends the push, just without a tap target.
+      try {
+        const [workspaces, agents] = await Promise.all([listActiveWorkspaces(paseo), listActiveAgents(paseo)]);
+        const { agent } = findChannelMainAgent(input.channel, workspaces, agents);
+        message.open = { type: "agent", agentId: agent.id };
+      } catch { /* no tap target */ }
+    }
+    try {
+      const result = await notifications.send(message);
+      return { status: result.status };
+    } catch (error) {
+      console.error("Bots notify:", error instanceof Error ? error.message : error);
+      return { error: "NOTIFY_FAILED" };
+    }
+  }
+
   return {
     handleRpc,
+    handleNotify,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -211,6 +236,7 @@ export default function contribute(server: PluginServerContext) {
   const service = createPetService(dataPath);
 
   server.handle(petRpc, (input, { paseo }) => service.handleRpc(input, paseo));
+  server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(petChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribe(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });

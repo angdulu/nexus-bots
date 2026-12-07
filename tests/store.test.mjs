@@ -79,7 +79,8 @@ test("static safety: server is strictly read-only against Paseo and user directo
     /\.archive\s*\(/,
     /\.setMetadata\s*\(/,
     /\.setLabels\s*\(/,
-    /\.send\s*\(/,
+    // Push notifications are the one allowed send (never agent.send).
+    /(?<!notifications)\.send\s*\(/,
   ];
   for (const rel of files) {
     const content = await readFile(join(root, rel), "utf8");

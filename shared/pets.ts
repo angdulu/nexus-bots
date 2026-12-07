@@ -104,3 +104,27 @@ export const petChanges = defineSubscription({
   input: z.object({}),
   event: z.object({ changed: z.literal(true) }),
 });
+
+// Push to every Paseo client (phone via Expo). Called by VPS scripts (briefings, alerts)
+// through the daemon client: invokePluginRpc("paseo-pets", "notify", input).
+export const PUSH_BODY_MAX = 900;
+export const notifyRpc = defineRpc({
+  name: "notify",
+  input: z.object({
+    title: z.string().trim().min(1).max(120),
+    body: z.string().max(20000),
+    // Same key within 60 s is dropped by Paseo as a duplicate.
+    key: z.string().min(1).max(200).optional(),
+    // Optional bot channel (e.g. "claude"): tapping the push opens that bot's main chat.
+    channel: channelNameInput.optional(),
+  }),
+  output: z.object({
+    status: z.enum(["sent", "deduplicated", "rate_limited"]).optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export function pushBody(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > PUSH_BODY_MAX ? trimmed.slice(0, PUSH_BODY_MAX - 1).trimEnd() + "…" : trimmed;
+}
