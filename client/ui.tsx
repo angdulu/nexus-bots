@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View, type PressableStateCallbackType, type TextInputProps } from "react-native";
@@ -25,11 +25,25 @@ const portraitGeometry: Record<Pet["portrait"], PortraitGeometry> = {
   pudding: { body: { width: 0.84, height: 0.71, top: 0.16, radius: 0.24, bottomRadius: 0.36 }, eyes: { x: 0.47, top: 0.46, width: 0.19, rightWidth: 0.23, height: 0.12 } },
 };
 
-export function Portrait({ pet, size = 34 }: { pet: Pick<Pet, "portrait" | "color" | "avatar" | "avatarColor">; size?: number }) {
-  if (pet.avatar) {
+type PortraitProps = { pet: Pick<Pet, "portrait" | "color" | "avatar" | "avatarColor">; size?: number };
+
+// Memoized on the fields that affect the drawing so list re-renders never re-parse avatar SVGs.
+export const Portrait = memo(PortraitImpl, (a, b) =>
+  a.size === b.size &&
+  a.pet.avatar === b.pet.avatar &&
+  a.pet.avatarColor === b.pet.avatarColor &&
+  a.pet.portrait === b.pet.portrait &&
+  a.pet.color === b.pet.color);
+
+function PortraitImpl({ pet, size = 34 }: PortraitProps) {
+  const svgIcon = useMemo(
+    () => (pet.avatar ? { svg: avatarSvg(pet.avatar, pet.avatarColor) } : null),
+    [pet.avatar, pet.avatarColor],
+  );
+  if (svgIcon) {
     return (
       <View accessible={false} style={{ width: size, height: size }}>
-        <Icon icon={{ svg: avatarSvg(pet.avatar, pet.avatarColor) }} size={size} />
+        <Icon icon={svgIcon} size={size} />
       </View>
     );
   }
@@ -163,6 +177,160 @@ export function Button({ theme, label, onPress, icon, primary, danger, disabled,
       {busy ? <ActivityIndicator size={14} color={tint} /> : icon && <Icon name={icon} size={16} color={tint} />}
       {!iconOnly && <Text style={{ color: tint, fontSize: 13, fontWeight: primary ? "600" : "500" }}>{label}</Text>}
     </Pressable>
+  );
+}
+
+// ---- List-style primitives shared by the To-dos and Briefings screens ----
+
+/** Screen content metrics matching Paseo's own screens. */
+export function screenMetrics(compact: boolean) {
+  return {
+    padX: compact ? 16 : 24,
+    padTop: compact ? 8 : 16,
+    maxWidth: 720,
+    rowMinHeight: compact ? 48 : 44,
+    title: compact ? 16 : 14,
+    secondary: compact ? 14 : 13,
+  };
+}
+
+export function SectionHeader({ theme, label, count, color, first }: {
+  theme: Theme;
+  label: string;
+  count?: number;
+  color?: string;
+  first?: boolean;
+}) {
+  return (
+    <View style={{ ...row, gap: 6, paddingTop: first ? 8 : 20, paddingBottom: 6 }}>
+      <Text style={{ color: color ?? theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>{label}</Text>
+      {count !== undefined && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{count}</Text>}
+    </View>
+  );
+}
+
+export function Hairline({ theme, inset = 0 }: { theme: Theme; inset?: number }) {
+  return <View style={{ height: 1, marginLeft: inset, backgroundColor: theme.colors.border, opacity: 0.7 }} />;
+}
+
+export function EmptyState({ theme, icon, title, hint }: { theme: Theme; icon: string; title: string; hint?: string }) {
+  return (
+    <View style={{ alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 56, paddingHorizontal: 24 }}>
+      <Icon name={icon} size={28} color={theme.colors.foregroundMuted} />
+      <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600", marginTop: 6 }}>{title}</Text>
+      {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>{hint}</Text> : null}
+    </View>
+  );
+}
+
+export function LoadingState({ theme, label }: { theme: Theme; label: string }) {
+  return (
+    <View style={{ ...row, justifyContent: "center", paddingVertical: 48 }}>
+      <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{label}</Text>
+    </View>
+  );
+}
+
+/** Plain text action ("Mark all read", "Undo"): no border, accent colored. */
+export function TextAction({ theme, label, onPress, disabled, busy, color, icon }: {
+  theme: Theme;
+  label: string;
+  onPress(): void;
+  disabled?: boolean;
+  busy?: boolean;
+  color?: string;
+  icon?: string;
+}) {
+  const tint = color ?? theme.colors.accent;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: disabled || busy, busy }}
+      disabled={disabled || busy}
+      hitSlop={8}
+      onPress={onPress}
+      style={({ pressed }) => ({ ...row, gap: 4, paddingVertical: 4, paddingHorizontal: 2, opacity: disabled ? 0.4 : pressed ? 0.6 : 1 })}
+    >
+      {busy ? <ActivityIndicator size={12} color={tint} /> : icon ? <Icon name={icon} size={14} color={tint} /> : null}
+      <Text style={{ color: tint, fontSize: 13, fontWeight: "600" }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Small pill used for quick picks (due dates). */
+export function Chip({ theme, label, active, onPress, icon }: {
+  theme: Theme;
+  label: string;
+  active?: boolean;
+  onPress(): void;
+  icon?: string;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: Boolean(active) }}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        ...row,
+        gap: 4,
+        paddingHorizontal: 10,
+        height: 28,
+        borderRadius: 14,
+        backgroundColor: active ? theme.colors.accent : pressed ? theme.colors.surface2 : theme.colors.surface1,
+      })}
+    >
+      {icon ? <Icon name={icon} size={12} color={active ? theme.colors.accentForeground : theme.colors.foregroundMuted} /> : null}
+      <Text style={{ fontSize: 12, fontWeight: "500", color: active ? theme.colors.accentForeground : theme.colors.foreground }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Round Reminders-style checkbox. */
+export function RoundCheckbox({ theme, checked, onPress, label, disabled, danger }: {
+  theme: Theme;
+  checked: boolean;
+  onPress(): void;
+  label: string;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  const ring = checked ? theme.colors.accent : danger ? theme.colors.statusDanger : theme.colors.foregroundMuted;
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked, disabled }}
+      accessibilityLabel={label}
+      disabled={disabled}
+      hitSlop={10}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        width: 20,
+        height: 20,
+        borderRadius: 10,
+        borderWidth: 1.5,
+        borderColor: ring,
+        backgroundColor: checked ? theme.colors.accent : "transparent",
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: pressed ? 0.6 : 1,
+      })}
+    >
+      {checked ? <Icon name="Check" size={12} color={theme.colors.accentForeground} /> : null}
+    </Pressable>
+  );
+}
+
+/** Borderless inline input used inside list rows. */
+export function InlineInput(props: TextInputProps & { theme: Theme; size?: number }) {
+  const { theme, size = 15, style, ...rest } = props;
+  return (
+    <TextInput
+      {...rest}
+      placeholderTextColor={theme.colors.foregroundMuted}
+      style={[{ color: theme.colors.foreground, fontSize: size, paddingVertical: 4, paddingHorizontal: 0, minHeight: 28 }, style]}
+    />
   );
 }
 

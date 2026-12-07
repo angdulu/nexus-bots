@@ -42,7 +42,13 @@ function resolveAgentBotId(agent: PluginAgentCommandContext["agent"]): string | 
 }
 
 export default function contribute(client: PluginClientContext) {
-  const queryClient = new QueryClient();
+  // Plugin data is pushed through change subscriptions, so cached lists stay valid between
+  // events: no refetch on every sidebar mount/drawer open, no focus refetch, one retry.
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { staleTime: 60_000, gcTime: 10 * 60_000, refetchOnWindowFocus: false, refetchOnReconnect: true, retry: 1 },
+    },
+  });
 
   function Sidebar(props: PluginSidebarItemProps) {
     return (

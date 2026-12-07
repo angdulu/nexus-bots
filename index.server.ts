@@ -207,7 +207,12 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
 
+  // Several clients (sidebar on each device, screens) ask for the list at once after a change
+  // event; share one resolution per burst instead of walking Paseo's agents once per caller.
+  let listInFlight: Promise<Pet[]> | null = null;
+
   function notify() {
+    listInFlight = null;
     for (const listener of listeners) void listener().catch(() => undefined);
   }
 
@@ -243,12 +248,26 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     return "OPERATION_FAILED";
   }
 
+  // A change (notify) drops the shared promise so callers after a write never get pre-write data.
+  function listBotsCoalesced(paseo: Paseo, store: Awaited<typeof storeReady>): Promise<Pet[]> {
+    if (listInFlight) return listInFlight;
+    const pending: Promise<Pet[]> = (async () => resolveBotList(paseo, await store.list()))()
+      .finally(() => { if (listInFlight === pending) listInFlight = null; });
+    listInFlight = pending;
+    return pending;
+  }
+
   async function resolveBotList(paseo: Paseo, bots: StoredBot[]): Promise<Pet[]> {
     if (!bots.length) return [];
     let workspaces: WorkspaceEntry[] = [];
     let agents: ListedAgent[] = [];
+    // Workspaces are only needed to find Discord channel main tabs.
+    const needsWorkspaces = bots.some((bot) => bot.mode !== "native");
     try {
-      [workspaces, agents] = await Promise.all([listActiveWorkspaces(paseo), listActiveAgents(paseo)]);
+      [workspaces, agents] = await Promise.all([
+        needsWorkspaces ? listActiveWorkspaces(paseo) : Promise.resolve([]),
+        listActiveAgents(paseo),
+      ]);
     } catch {
       return bots.map((bot) => ({ ...bot, resolvedAgentId: null, liveAgentConfig: null }));
     }
@@ -376,7 +395,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
       const root = await dataPath;
       switch (input.op) {
         case "list":
-          return { pets: await resolveBotList(paseo, await store.list()) };
+          return { pets: await listBotsCoalesced(paseo, store) };
         case "create": {
           const mode = input.profile.mode ?? "discord";
           let validatedCwd: string | undefined;

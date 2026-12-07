@@ -90,6 +90,22 @@ export function formatDueChip(due: string): string {
   return `${due.slice(5, 7)}/${due.slice(8, 10)}`;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** Short, human due label relative to today (KST): "Today", "Tomorrow", "Yesterday", "Fri", "Dec 11", "Jan 3, 2028". */
+export function formatDueLabel(due: string, nowMs = Date.now()): string {
+  if (!isValidDateString(due)) return due;
+  const today = kstDateString(nowMs);
+  if (due === today) return "Today";
+  if (due === addDaysKst(today, 1)) return "Tomorrow";
+  if (due === addDaysKst(today, -1)) return "Yesterday";
+  const [y, m, d] = due.split("-").map(Number);
+  if (due > today && due <= addDaysKst(today, 6)) return WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  const base = `${MONTHS[m - 1]} ${d}`;
+  return String(y) === today.slice(0, 4) ? base : `${base}, ${y}`;
+}
+
 export function countUrgentTodos(todos: readonly Todo[], nowMs = Date.now()): number {
   const today = kstDateString(nowMs);
   let count = 0;
@@ -111,12 +127,12 @@ export const TODO_GROUP_ORDER: readonly TodoGroupKey[] = [
 ];
 
 export const TODO_GROUP_LABELS: Record<TodoGroupKey, string> = {
-  overdue: "기한 지남",
-  today: "오늘",
-  tomorrow: "내일",
-  week: "이번 주",
-  later: "나중",
-  undated: "마감 미정",
+  overdue: "Overdue",
+  today: "Today",
+  tomorrow: "Tomorrow",
+  week: "This week",
+  later: "Later",
+  undated: "No date",
 };
 
 export type TodoGroup = {

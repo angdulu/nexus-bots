@@ -46,7 +46,7 @@ const swatchColors = [
   "#DAD4CB",
 ] as const;
 
-const errorMessages: Record<string, string> = {
+export const errorMessages: Record<string, string> = {
   AGENT_UNAVAILABLE: "Active bot session is unavailable.",
   BOT_NOT_FOUND: "Bot not found.",
   CHANNEL_NOT_CONFIGURED: "Enter a Discord channel name.",

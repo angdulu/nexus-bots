@@ -320,12 +320,12 @@ test("KST grouping, due chips, weekend helper, and date validation", () => {
   assert.deepEqual(
     groups.map((g) => [g.key, g.label, g.items.map((i) => i.id)]),
     [
-      ["overdue", "기한 지남", ["1"]],
-      ["today", "오늘", ["2"]],
-      ["tomorrow", "내일", ["3"]],
-      ["week", "이번 주", ["4"]],
-      ["later", "나중", ["5"]],
-      ["undated", "마감 미정", ["6"]],
+      ["overdue", "Overdue", ["1"]],
+      ["today", "Today", ["2"]],
+      ["tomorrow", "Tomorrow", ["3"]],
+      ["week", "This week", ["4"]],
+      ["later", "Later", ["5"]],
+      ["undated", "No date", ["6"]],
     ],
   );
   assert.equal(countUrgentTodos(sample, nowMs), 2);

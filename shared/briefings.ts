@@ -48,3 +48,60 @@ export function formatBriefingTimeKst(iso: string): string {
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${pad(kst.getUTCMonth() + 1)}-${pad(kst.getUTCDate())} ${pad(kst.getUTCHours())}:${pad(kst.getUTCMinutes())}`;
 }
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** KST calendar day of a timestamp, "YYYY-MM-DD"; "" when unparseable. */
+export function briefingDayKst(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return "";
+  return new Date(ms + KST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** Inbox section header for a KST day: "Today", "Yesterday", "Mon, Dec 5", "Mon, Dec 5, 2025". */
+export function formatBriefingDayLabel(day: string, nowMs = Date.now()): string {
+  if (!day) return "Earlier";
+  const today = new Date(nowMs + KST_OFFSET_MS).toISOString().slice(0, 10);
+  const yesterday = new Date(nowMs + KST_OFFSET_MS - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  if (day === today) return "Today";
+  if (day === yesterday) return "Yesterday";
+  const [y, m, d] = day.split("-").map(Number);
+  const weekday = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  const base = `${weekday}, ${MONTHS[m - 1]} ${d}`;
+  return day.slice(0, 4) === today.slice(0, 4) ? base : `${base}, ${y}`;
+}
+
+/** "HH:mm" in KST; "" when unparseable. */
+export function formatBriefingClockKst(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return "";
+  return new Date(ms + KST_OFFSET_MS).toISOString().slice(11, 16);
+}
+
+/** One plain-text line from a Markdown body, for list previews. */
+export function briefingPreview(body: string, max = 160): string {
+  const text = body
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, "")
+    .replace(/[*_`~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+export type BriefingSection = { day: string; label: string; items: Briefing[] };
+
+/** Groups newest-first briefings into KST day sections, preserving order. */
+export function groupBriefingsByDay(items: readonly Briefing[], nowMs = Date.now()): BriefingSection[] {
+  const sections: BriefingSection[] = [];
+  for (const item of items) {
+    const day = briefingDayKst(item.ts);
+    const last = sections[sections.length - 1];
+    if (last && last.day === day) last.items.push(item);
+    else sections.push({ day, label: formatBriefingDayLabel(day, nowMs), items: [item] });
+  }
+  return sections;
+}
