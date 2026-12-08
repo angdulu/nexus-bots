@@ -7,7 +7,7 @@ import {
   type PluginPopoverProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon, Modal, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { mergeBotOrder, petChanges, petRpc, type Pet } from "../shared/pets";
@@ -437,22 +437,15 @@ function orderBots(bots: readonly Pet[], order: readonly string[]): Pet[] {
   return mergeBotOrder(bots.map((bot) => bot.id), order).map((id) => byId.get(id)!);
 }
 
-// The host wraps popover content in 12pt padding (plugins/popover.tsx PluginPopoverContent).
-// A menu cancels it and uses Paseo's own menu page geometry instead: 4pt vertical and side insets.
-const HOST_POPOVER_PADDING = 12;
 const MENU_INSET = 4;
 
-function MenuItem({ theme, compact, icon, label, onPress, danger }: {
+function MenuItem({ theme, compact, icon, label, onPress }: {
   theme: Theme;
   compact: boolean;
   icon: string;
   label: string;
   onPress(): void;
-  danger?: boolean;
 }) {
-  const tint = danger ? theme.colors.statusDanger : theme.colors.foreground;
-  // Paseo's menu row (components/ui/menu/menu-item.tsx `item`): 28pt (44 touch) tall, inset 4,
-  // padding 8 + 1 border, radius 6, 14pt label on an 18pt line.
   return (
     <Pressable
       accessibilityRole="menuitem"
@@ -460,19 +453,17 @@ function MenuItem({ theme, compact, icon, label, onPress, danger }: {
       onPress={onPress}
       style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
         ...row,
-        gap: 8,
+        gap: compact ? 12 : 8,
         minHeight: compact ? 44 : 28,
-        marginHorizontal: MENU_INSET,
-        paddingHorizontal: 8,
-        paddingVertical: 4,
-        borderWidth: 1,
-        borderColor: "transparent",
-        borderRadius: 6,
+        marginHorizontal: compact ? 0 : MENU_INSET,
+        paddingHorizontal: compact ? 12 : 9,
+        paddingVertical: 5,
+        borderRadius: compact ? 10 : 6,
         backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
       })}
     >
-      <Icon name={icon} size={16} color={danger ? tint : theme.colors.foregroundMuted} />
-      <Text style={{ color: tint, fontSize: 14, lineHeight: 18 }}>{label}</Text>
+      <Icon name={icon} size={compact ? 18 : 16} color={theme.colors.foregroundMuted} />
+      <Text style={{ color: theme.colors.foreground, fontSize: compact ? 16 : 14 }}>{label}</Text>
     </Pressable>
   );
 }
@@ -482,11 +473,27 @@ type BotAction = "settings" | "newSession" | "rollover";
 function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) {
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
     const run = (action: BotAction) => { close(); onAction(bot, action); };
+    const compact = layout.compact;
     return (
-      <View style={{ margin: -HOST_POPOVER_PADDING, paddingVertical: MENU_INSET }}>
-        <View style={{ ...row, gap: 8, paddingHorizontal: MENU_INSET + 9, paddingTop: 6, paddingBottom: 4 }}>
-          <Portrait pet={bot} size={16} />
-          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{bot.name}</Text>
+      <View style={compact
+        ? { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 8 }
+        : { paddingVertical: MENU_INSET }}>
+        <View style={{
+          ...row,
+          gap: compact ? 10 : 8,
+          paddingHorizontal: compact ? 12 : MENU_INSET + 9,
+          paddingVertical: compact ? 8 : 5,
+          marginBottom: compact ? 4 : 0,
+          borderBottomWidth: compact ? 1 : 0,
+          borderBottomColor: theme.colors.border,
+        }}>
+          <Portrait pet={bot} size={compact ? 28 : 16} />
+          <Text numberOfLines={1} style={{
+            flex: 1,
+            color: compact ? theme.colors.foreground : theme.colors.foregroundMuted,
+            fontSize: compact ? 15 : 12,
+            fontWeight: compact ? "600" : "500",
+          }}>{bot.name}</Text>
         </View>
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
         <MenuItem theme={theme} compact={layout.compact} icon="RotateCcw" label="New session" onPress={() => run("newSession")} />
@@ -513,6 +520,24 @@ function CountBadge({ theme, count, tone }: { theme: Theme; count: number; tone:
     <Text accessible={false} style={{ color, fontSize: 12, fontWeight: tone === "muted" ? "400" : "600", paddingRight: 8, fontVariant: ["tabular-nums"] }}>
       {count > 99 ? "99+" : String(count)}
     </Text>
+  );
+}
+
+function BotSettingsBody(props: Parameters<typeof BotSettings>[0]) {
+  const settings = <BotSettings key={props.bot?.id ?? "new"} {...props} />;
+  if (!props.compact) return settings;
+
+  return (
+    <ScrollView
+      style={{ flex: 1, minHeight: 0 }}
+      contentContainerStyle={{ padding: 16 }}
+      automaticallyAdjustContentInsets={false}
+      contentInsetAdjustmentBehavior="never"
+      keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
+    >
+      {settings}
+    </ScrollView>
   );
 }
 
@@ -897,13 +922,13 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
           onOpenChange={(open) => { if (!open) setModal(null); }}
         >
           <Modal.Content
+            scrollable={!layout.compact}
             style={{ backgroundColor: theme.colors.surface0 }}
-            contentContainerStyle={{ paddingHorizontal: layout.compact ? 16 : 24, paddingVertical: 16 }}
+            contentContainerStyle={layout.compact ? { padding: 0 } : { paddingHorizontal: 24, paddingVertical: 16 }}
           >
-            <BotSettings
-              key={modal.bot?.id ?? "new"}
-              theme={theme}
+            <BotSettingsBody
               compact={layout.compact}
+              theme={theme}
               hostId={host.id}
               bot={modal.bot}
               onSaved={() => void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL)}

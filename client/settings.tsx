@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { Pressable, Switch, TextInput, View, type TextInputProps } from "react-native";
+import { Platform, Pressable, Switch, TextInput, View, type TextInputProps } from "react-native";
 import {
   avatarPresetById,
   avatarSets,
@@ -88,28 +88,68 @@ function Section({ theme, title, caption, children }: {
   );
 }
 
-function SettingsField({ theme, label, stacked, ...props }: TextInputProps & {
+function SettingsField({ theme, label, ...props }: TextInputProps & {
   theme: Theme;
   label: string;
-  stacked?: boolean;
 }) {
   return (
-    <View style={stacked
-      ? { gap: 4, paddingHorizontal: 14, paddingVertical: 10 }
-      : settingRow}>
+    <View style={settingRow}>
       <Label theme={theme}>{label}</Label>
       <TextInput
         {...props}
         accessibilityLabel={label}
         placeholderTextColor={theme.colors.foregroundMuted}
         style={{
+          flex: 1,
+          minWidth: 0,
           color: theme.colors.foreground,
           fontSize: 14,
           paddingVertical: 4,
-          ...(stacked ? {} : { flex: 1, minWidth: 0, textAlign: "right" }),
+          textAlign: "right",
         }}
       />
     </View>
+  );
+}
+
+function RolloverSwitch({ theme, value, disabled, onValueChange }: {
+  theme: Theme;
+  value: boolean;
+  disabled: boolean;
+  onValueChange(value: boolean): void;
+}) {
+  if (Platform.OS !== "ios") {
+    return (
+      <Switch
+        accessibilityLabel="Auto-rollover"
+        disabled={disabled}
+        value={value}
+        onValueChange={onValueChange}
+        trackColor={{ true: theme.colors.statusSuccess }}
+      />
+    );
+  }
+
+  return (
+    <Pressable
+      accessibilityLabel="Auto-rollover"
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value, disabled }}
+      disabled={disabled}
+      onPress={() => onValueChange(!value)}
+      style={{ minHeight: 44, justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
+    >
+      <View style={{
+        width: 51,
+        height: 31,
+        borderRadius: 16,
+        padding: 2,
+        alignItems: value ? "flex-end" : "flex-start",
+        backgroundColor: value ? "#34C759" : theme.colors.surface2,
+      }}>
+        <View style={{ width: 27, height: 27, borderRadius: 14, backgroundColor: "#FFFFFF" }} />
+      </View>
+    </Pressable>
   );
 }
 
@@ -432,7 +472,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
           editable={!busy}
           autoCapitalize="none"
           autoCorrect={false}
-          stacked
         />
         <Dropdown
           theme={theme}
@@ -529,13 +568,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
       <Section theme={theme} title="Session" caption="Saves memory and starts a fresh chat near the context limit.">
         <View style={{ ...settingRow, justifyContent: "space-between" }}>
           <Label theme={theme}>Auto-rollover</Label>
-          <Switch
-            accessibilityLabel="Auto-rollover"
-            disabled={busy}
-            value={rolloverEnabled}
-            onValueChange={setRolloverEnabled}
-            trackColor={{ true: theme.colors.accent }}
-          />
+          <RolloverSwitch theme={theme} value={rolloverEnabled} disabled={busy} onValueChange={setRolloverEnabled} />
         </View>
       </Section>
 
