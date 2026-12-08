@@ -271,34 +271,6 @@ export function TextAction({ theme, label, onPress, disabled, busy, color, icon 
   );
 }
 
-/** Small pill used for quick picks (due dates). */
-export function Chip({ theme, label, active, onPress, icon }: {
-  theme: Theme;
-  label: string;
-  active?: boolean;
-  onPress(): void;
-  icon?: string;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected: Boolean(active) }}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        ...row,
-        gap: 4,
-        paddingHorizontal: 10,
-        height: 28,
-        borderRadius: 14,
-        backgroundColor: active ? theme.colors.accent : pressed ? theme.colors.surface2 : theme.colors.surface1,
-      })}
-    >
-      {icon ? <Icon name={icon} size={12} color={active ? theme.colors.accentForeground : theme.colors.foregroundMuted} /> : null}
-      <Text style={{ fontSize: 12, fontWeight: "500", color: active ? theme.colors.accentForeground : theme.colors.foreground }}>{label}</Text>
-    </Pressable>
-  );
-}
-
 /** Round Reminders-style checkbox. */
 export function RoundCheckbox({ theme, checked, onPress, label, disabled, danger }: {
   theme: Theme;
