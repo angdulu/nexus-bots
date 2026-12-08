@@ -224,6 +224,11 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"
   );
 }
 
+// The host wraps popover content in 12pt padding (plugins/popover.tsx PluginPopoverContent).
+// A menu cancels it and uses Paseo's own menu page geometry instead: 4pt vertical and side insets.
+const HOST_POPOVER_PADDING = 12;
+const MENU_INSET = 4;
+
 function MenuItem({ theme, compact, icon, label, onPress, danger }: {
   theme: Theme;
   compact: boolean;
@@ -233,6 +238,8 @@ function MenuItem({ theme, compact, icon, label, onPress, danger }: {
   danger?: boolean;
 }) {
   const tint = danger ? theme.colors.statusDanger : theme.colors.foreground;
+  // Paseo's menu row (components/ui/menu/menu-item.tsx `item`): 28pt (44 touch) tall, inset 4,
+  // padding 8 + 1 border, radius 6, 14pt label on an 18pt line.
   return (
     <Pressable
       accessibilityRole="menuitem"
@@ -240,15 +247,19 @@ function MenuItem({ theme, compact, icon, label, onPress, danger }: {
       onPress={onPress}
       style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
         ...row,
-        gap: 12,
-        minHeight: compact ? 48 : 34,
-        paddingHorizontal: compact ? 16 : 10,
-        borderRadius: compact ? 0 : 6,
+        gap: 8,
+        minHeight: compact ? 44 : 28,
+        marginHorizontal: MENU_INSET,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderWidth: 1,
+        borderColor: "transparent",
+        borderRadius: 6,
         backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
       })}
     >
       <Icon name={icon} size={16} color={danger ? tint : theme.colors.foregroundMuted} />
-      <Text style={{ color: tint, fontSize: compact ? 16 : 13 }}>{label}</Text>
+      <Text style={{ color: tint, fontSize: 14, lineHeight: 18 }}>{label}</Text>
     </Pressable>
   );
 }
@@ -259,10 +270,10 @@ function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) 
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
     const run = (action: BotAction) => { close(); onAction(bot, action); };
     return (
-      <View style={{ minWidth: layout.compact ? undefined : 220, paddingVertical: layout.compact ? 8 : 4, paddingHorizontal: layout.compact ? 0 : 4 }}>
-        <View style={{ ...row, gap: 10, paddingHorizontal: layout.compact ? 16 : 10, paddingVertical: 8 }}>
-          <Portrait pet={bot} size={20} />
-          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{bot.name}</Text>
+      <View style={{ margin: -HOST_POPOVER_PADDING, paddingVertical: MENU_INSET }}>
+        <View style={{ ...row, gap: 8, paddingHorizontal: MENU_INSET + 9, paddingTop: 6, paddingBottom: 4 }}>
+          <Portrait pet={bot} size={16} />
+          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{bot.name}</Text>
         </View>
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
         {bot.mode === "native" && (
