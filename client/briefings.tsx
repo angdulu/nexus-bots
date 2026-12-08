@@ -107,7 +107,7 @@ function BriefingDetail({ item, theme, compact, onBack }: {
         <Text selectable style={{ color: theme.colors.foreground, fontSize: compact ? 22 : 20, lineHeight: compact ? 28 : 26, fontWeight: "700" }}>
           {item.title}
         </Text>
-        {meta ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{meta}</Text> : null}
+        {meta ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{meta}</Text> : null}
         <View style={{ paddingVertical: 12 }}>
           <Hairline theme={theme} />
         </View>
@@ -236,7 +236,7 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
         <View style={{ width: "100%", maxWidth: m.maxWidth, alignSelf: "center" }}>
           {items.length > 0 && (
             <View style={{ ...row, justifyContent: "space-between", minHeight: 32 }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
                 {unread > 0 ? `${unread} unread` : "All caught up"}
               </Text>
               {unread > 0 && (

@@ -194,7 +194,7 @@ export function screenMetrics(compact: boolean) {
     maxWidth: 720,
     rowMinHeight: compact ? 48 : 44,
     title: compact ? 16 : 14,
-    secondary: compact ? 14 : 13,
+    secondary: 14,
   };
 }
 
@@ -207,8 +207,8 @@ export function SectionHeader({ theme, label, count, color, first }: {
 }) {
   return (
     <View style={{ ...row, gap: 6, paddingTop: first ? 8 : 20, paddingBottom: 6 }}>
-      <Text style={{ color: color ?? theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>{label}</Text>
-      {count !== undefined && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{count}</Text>}
+      <Text style={{ color: color ?? theme.colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>{label}</Text>
+      {count !== undefined && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{count}</Text>}
     </View>
   );
 }
@@ -231,7 +231,7 @@ export function LoadingState({ theme, label }: { theme: Theme; label: string }) 
   return (
     <View style={{ ...row, justifyContent: "center", paddingVertical: 48 }}>
       <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{label}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{label}</Text>
     </View>
   );
 }
@@ -258,7 +258,7 @@ export function TextAction({ theme, label, onPress, disabled, busy, color, icon 
       style={({ pressed }) => ({ ...row, gap: 4, paddingVertical: 4, paddingHorizontal: 2, opacity: disabled ? 0.4 : pressed ? 0.6 : 1 })}
     >
       {busy ? <ActivityIndicator size={12} color={tint} /> : icon ? <Icon name={icon} size={14} color={tint} /> : null}
-      <Text style={{ color: tint, fontSize: 13, fontWeight: "600" }}>{label}</Text>
+      <Text style={{ color: tint, fontSize: 14, fontWeight: "500" }}>{label}</Text>
     </Pressable>
   );
 }

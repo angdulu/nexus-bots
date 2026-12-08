@@ -114,7 +114,7 @@ const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Se
 const WEEKDAY_HEADERS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 // Small calendar on wide layouts; touch-sized cells on compact ones.
 const CALENDAR_SIZES = {
-  wide: { cellWidth: 28, cellHeight: 26, day: 12, header: 11, month: 13, nav: 24, input: 13 },
+  wide: { cellWidth: 28, cellHeight: 26, day: 12, header: 11, month: 14, nav: 24, input: 12 },
   compact: { cellWidth: 36, cellHeight: 32, day: 14, header: 12, month: 15, nav: 32, input: 15 },
 } as const;
 
@@ -738,8 +738,8 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
                 onPress={() => setShowDone((open) => !open)}
                 style={({ pressed }) => ({ ...row, gap: 6, paddingVertical: 8, opacity: pressed ? 0.6 : 1 })}
               >
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>Completed</Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{done.length}</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>Completed</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{done.length}</Text>
                 <Icon name={showDone ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
               </Pressable>
               {showDone && done.map((item, index) => (

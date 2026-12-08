@@ -301,7 +301,7 @@ function CountBadge({ theme, count, tone }: { theme: Theme; count: number; tone:
   if (count <= 0) return null;
   const color = tone === "accent" ? theme.colors.accent : tone === "danger" ? theme.colors.statusDanger : theme.colors.foregroundMuted;
   return (
-    <Text accessible={false} style={{ color, fontSize: 13, fontWeight: tone === "muted" ? "400" : "600", paddingRight: 8, fontVariant: ["tabular-nums"] }}>
+    <Text accessible={false} style={{ color, fontSize: 12, fontWeight: tone === "muted" ? "400" : "600", paddingRight: 8, fontVariant: ["tabular-nums"] }}>
       {count > 99 ? "99+" : String(count)}
     </Text>
   );
