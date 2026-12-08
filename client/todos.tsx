@@ -760,7 +760,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingHorizontal: m.padX, paddingTop: m.padTop, paddingBottom: 96, flexGrow: 1 }}
       >
-        <View style={{ width: "100%", maxWidth: m.maxWidth, alignSelf: "center" }}>
+        <View style={{ width: "100%", maxWidth: m.maxWidth, alignSelf: "center", flexGrow: 1 }}>
           <AddRow
             theme={theme}
             compact={layout.compact}
@@ -811,7 +811,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
           )}
 
           {done.length > 0 && (
-            <View style={{ paddingTop: 12 }}>
+            <View style={{ marginTop: "auto", paddingTop: 12 }}>
               <View style={{ ...row, justifyContent: "space-between" }}>
                 <Pressable
                   accessibilityRole="button"
