@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Markdown, StreamedText } from "@getpaseo/plugin/client/ui";
@@ -122,16 +122,20 @@ export function RolloverTimelineCard({
         </Label>
       ) : null}
 
-      {data.turns?.map((turn, index, turns) => (
-        <View key={index} style={{ gap: 4 }}>
-          <MessageBubble text={turn.user} theme={theme} user />
-          {index === turns.length - 1 && data.latestAnswerSeqs && previousAgentId ? (
-            <ArchivedAnswer agentId={previousAgentId} seqs={data.latestAnswerSeqs} preview={turn.assistant} theme={theme} />
-          ) : (
-            <MessageBubble text={turn.assistant} theme={theme} />
-          )}
+      {data.turns?.length ? (
+        <View style={{ gap: 16 }}>
+          {data.turns.map((turn, index, turns) => (
+            <Fragment key={index}>
+              <MessageBubble text={turn.user} theme={theme} user />
+              {index === turns.length - 1 && data.latestAnswerSeqs && previousAgentId ? (
+                <ArchivedAnswer agentId={previousAgentId} seqs={data.latestAnswerSeqs} preview={turn.assistant} theme={theme} />
+              ) : (
+                <MessageBubble text={turn.assistant} theme={theme} />
+              )}
+            </Fragment>
+          ))}
         </View>
-      ))}
+      ) : null}
     </View>
   );
 }
