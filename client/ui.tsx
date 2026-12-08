@@ -271,6 +271,53 @@ export function TextAction({ theme, label, onPress, disabled, busy, color, icon 
   );
 }
 
+/**
+ * Small icon button for row actions, Paseo's row icon button (sidebar-workspace-list.tsx
+ * `projectIconActionButton`): 24pt square on pointer layouts, 32 on touch, radius 6, filled on
+ * hover / press.
+ */
+export function RowIconButton({ theme, icon, label, onPress, compact, disabled, color }: {
+  theme: Theme;
+  icon: string;
+  label: string;
+  onPress(): void;
+  compact?: boolean;
+  disabled?: boolean;
+  color?: string;
+}) {
+  const size = compact ? 32 : 24;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      hitSlop={compact ? 6 : 4}
+      onPress={onPress}
+      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
+        width: size,
+        height: size,
+        borderRadius: 6,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
+        opacity: disabled ? 0.4 : 1,
+      })}
+    >
+      <Icon name={icon} size={compact ? 16 : 14} color={color ?? theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+}
+
+/** Pointer hover for a row (web, wide layouts); touch layouts report false and show actions always. */
+export function useRowHover(enabled: boolean) {
+  const [hovered, setHovered] = useState(false);
+  const props = enabled
+    ? { onPointerEnter: () => setHovered(true), onPointerLeave: () => setHovered(false) }
+    : {};
+  return { hovered: enabled && hovered, hoverProps: props };
+}
+
 /** Round Reminders-style checkbox. */
 export function RoundCheckbox({ theme, checked, onPress, label, disabled, danger }: {
   theme: Theme;

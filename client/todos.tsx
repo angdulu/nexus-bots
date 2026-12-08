@@ -28,11 +28,13 @@ import {
   Label,
   LoadingState,
   RoundCheckbox,
+  RowIconButton,
   SectionHeader,
   StatusBanner,
   TextAction,
   row,
   screenMetrics,
+  useRowHover,
   wrapRow,
   type Theme,
 } from "./ui";
@@ -544,21 +546,31 @@ const TodoRow = memo(function TodoRow({ item, groupKey, theme, compact, editing,
   );
 });
 
-function DoneRow({ item, theme, compact, busy, onRestore }: {
+function DoneRow({ item, theme, compact, busy, onRestore, onDelete }: {
   item: Todo;
   theme: Theme;
   compact: boolean;
   busy: boolean;
   onRestore(): void;
+  onDelete(): void;
 }) {
   const m = screenMetrics(compact);
+  // Mac/web: the delete button shows on hover. Touch: always shown, so there is no hidden gesture.
+  const hoverable = !compact && Platform.OS === "web";
+  const { hovered, hoverProps } = useRowHover(hoverable);
   return (
-    <View style={{ ...row, gap: 12, minHeight: m.rowMinHeight, paddingVertical: 8 }}>
+    <View {...hoverProps} style={{ ...row, gap: 12, minHeight: m.rowMinHeight, paddingVertical: 8 }}>
       <RoundCheckbox theme={theme} checked disabled={busy} label={`Restore ${item.title}`} onPress={onRestore} />
       <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: m.title, textDecorationLine: "line-through" }}>
         {item.title}
       </Text>
       {item.due ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: m.secondary }}>{formatDueLabel(item.due)}</Text> : null}
+      {/* A fixed slot so the due label does not jump when the button appears on hover. */}
+      <View style={{ width: compact ? 32 : 24, alignItems: "center" }}>
+        {(!hoverable || hovered) && (
+          <RowIconButton theme={theme} compact={compact} icon="X" label={`Delete ${item.title}`} disabled={busy} onPress={onDelete} />
+        )}
+      </View>
     </View>
   );
 }
@@ -630,6 +642,40 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
     },
     onError: (err) => { fail(err); refresh(); },
   });
+
+  // Completed rows: delete one, or clear them all (two taps: the first arms it for 3 s).
+  const deleteMutation = useMutation({
+    mutationFn: async (id: string) => {
+      const res = await call({ op: "delete", id });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: (id) => {
+      setActionError("");
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: current.done.filter((entry) => entry.id !== id) });
+    },
+    onSuccess: refresh,
+    onError: (err) => { fail(err); refresh(); },
+  });
+  const clearDoneMutation = useMutation({
+    mutationFn: async () => {
+      const res = await call({ op: "clearDone" });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: () => {
+      setActionError("");
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: [] });
+    },
+    onSuccess: refresh,
+    onError: (err) => { fail(err); refresh(); },
+  });
+  const [confirmClear, setConfirmClear] = useState(false);
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = setTimeout(() => setConfirmClear(false), 3000);
+    return () => clearTimeout(timer);
+  }, [confirmClear]);
 
   const undoMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -734,16 +780,29 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
 
           {done.length > 0 && (
             <View style={{ paddingTop: 12 }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ expanded: showDone }}
-                onPress={() => setShowDone((open) => !open)}
-                style={({ pressed }) => ({ ...row, gap: 6, paddingVertical: 8, opacity: pressed ? 0.6 : 1 })}
-              >
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>Completed</Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{done.length}</Text>
-                <Icon name={showDone ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
-              </Pressable>
+              <View style={{ ...row, justifyContent: "space-between" }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: showDone }}
+                  onPress={() => setShowDone((open) => !open)}
+                  style={({ pressed }) => ({ ...row, gap: 6, paddingVertical: 8, opacity: pressed ? 0.6 : 1 })}
+                >
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>Completed</Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{done.length}</Text>
+                  <Icon name={showDone ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
+                </Pressable>
+                <TextAction
+                  theme={theme}
+                  label={confirmClear ? `Delete ${done.length} completed?` : "Clear all"}
+                  color={confirmClear ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+                  busy={clearDoneMutation.isPending}
+                  onPress={() => {
+                    if (!confirmClear) { setConfirmClear(true); return; }
+                    setConfirmClear(false);
+                    clearDoneMutation.mutate();
+                  }}
+                />
+              </View>
               {showDone && done.map((item, index) => (
                 <View key={item.id}>
                   {index > 0 && <Hairline theme={theme} inset={TEXT_INSET} />}
@@ -751,8 +810,9 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
                     item={item}
                     theme={theme}
                     compact={layout.compact}
-                    busy={undoMutation.isPending}
+                    busy={undoMutation.isPending || deleteMutation.isPending}
                     onRestore={() => undoMutation.mutate(item.id)}
+                    onDelete={() => deleteMutation.mutate(item.id)}
                   />
                 </View>
               ))}
