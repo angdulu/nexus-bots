@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { Markdown } from "@getpaseo/plugin/client/ui";
-import { briefingPreview } from "../shared/briefings";
+import { Markdown, StreamedText } from "@getpaseo/plugin/client/ui";
 import type { RolloverTimelineData } from "../shared/pets";
 import { Label, wrapRow, type Theme } from "./ui";
 
@@ -27,67 +26,23 @@ function SessionLink({ theme, compact, label, onPress }: {
   );
 }
 
-function bubbleStyle(theme: Theme, user = false) {
-  return {
-    alignSelf: user ? "flex-end" as const : "flex-start" as const,
-    maxWidth: "90%" as const,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 10,
-    backgroundColor: user ? theme.colors.surface2 : theme.colors.surface1,
-  };
-}
-
-function UserPrompt({ text, theme }: { text: string; theme: Theme }) {
-  const [expanded, setExpanded] = useState(false);
-
+function MessageBubble({ text, theme, user = false }: { text: string; theme: Theme; user?: boolean }) {
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`You. ${text}`}
-      accessibilityHint={expanded ? "Collapse message" : "Expand message"}
-      accessibilityState={{ expanded }}
-      onPress={() => setExpanded((value) => !value)}
-      style={bubbleStyle(theme, true)}
+    <View
+      style={{
+        alignSelf: user ? "flex-end" : "flex-start",
+        maxWidth: "90%",
+        paddingVertical: 6,
+        paddingHorizontal: 10,
+        borderRadius: 10,
+        backgroundColor: user ? theme.colors.surface2 : theme.colors.surface1,
+      }}
     >
-      <Text numberOfLines={expanded ? undefined : 3} style={{ color: theme.colors.foreground, fontSize: 13 }}>
-        {text}
-      </Text>
-    </Pressable>
-  );
-}
-
-function EarlierAnswer({ text, theme, compact }: { text: string; theme: Theme; compact: boolean }) {
-  const [expanded, setExpanded] = useState(false);
-  const preview = expanded ? "" : briefingPreview(text, Number.POSITIVE_INFINITY) || text;
-
-  return (
-    <View style={bubbleStyle(theme)}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={expanded ? "Show less of the assistant answer" : `Assistant. ${preview}`}
-        accessibilityHint={expanded ? undefined : "Expand answer"}
-        accessibilityState={{ expanded }}
-        onPress={() => setExpanded((value) => !value)}
-        style={expanded ? { justifyContent: "center", minHeight: compact ? 44 : 28 } : undefined}
-      >
-        {expanded ? (
-          <Text style={{ color: theme.colors.accent, fontSize: 13 }}>Show less</Text>
-        ) : (
-          <Text numberOfLines={3} style={{ color: theme.colors.foreground, fontSize: 13 }}>
-            {preview}
-          </Text>
-        )}
-      </Pressable>
-      {expanded ? <Markdown>{text}</Markdown> : null}
-    </View>
-  );
-}
-
-function LatestAnswer({ text, theme }: { text: string; theme: Theme }) {
-  return (
-    <View style={bubbleStyle(theme)}>
-      <Markdown>{text}</Markdown>
+      {user ? (
+        <StreamedText text={text} phase="complete" selectable />
+      ) : (
+        <Markdown>{text}</Markdown>
+      )}
     </View>
   );
 }
@@ -116,7 +71,7 @@ function ArchivedAnswer({ agentId, seqs, preview, theme }: {
     return () => { active = false; };
   }, [agentId, paseo, seqs]);
 
-  return <LatestAnswer text={answer ?? preview} theme={theme} />;
+  return <MessageBubble text={answer ?? preview} theme={theme} />;
 }
 
 export function RolloverTimelineCard({
@@ -169,13 +124,11 @@ export function RolloverTimelineCard({
 
       {data.turns?.map((turn, index, turns) => (
         <View key={index} style={{ gap: 4 }}>
-          <UserPrompt text={turn.user} theme={theme} />
-          {index < turns.length - 1 ? (
-            <EarlierAnswer text={turn.assistant} theme={theme} compact={layout.compact} />
-          ) : data.latestAnswerSeqs && previousAgentId ? (
+          <MessageBubble text={turn.user} theme={theme} user />
+          {index === turns.length - 1 && data.latestAnswerSeqs && previousAgentId ? (
             <ArchivedAnswer agentId={previousAgentId} seqs={data.latestAnswerSeqs} preview={turn.assistant} theme={theme} />
           ) : (
-            <LatestAnswer text={turn.assistant} theme={theme} />
+            <MessageBubble text={turn.assistant} theme={theme} />
           )}
         </View>
       ))}
