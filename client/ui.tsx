@@ -113,11 +113,16 @@ export function StatusBanner({ theme, text }: { theme: Theme; text?: string }) {
   );
 }
 
+/** Paseo's form label (components/ui/form-field.tsx): 14 regular, muted. Sits 8 above its control. */
+export function FormLabel({ theme, children }: { theme: Theme; children: ReactNode }) {
+  return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, fontWeight: "400" }}>{children}</Text>;
+}
+
 export function Field({ theme, label, error, ...props }: TextInputProps & { theme: Theme; label: string; error?: string }) {
   const [focused, setFocused] = useState(false);
   return (
-    <View style={{ gap: 6 }}>
-      <Label theme={theme} strong size="caption">{label}</Label>
+    <View style={{ gap: 8 }}>
+      <FormLabel theme={theme}>{label}</FormLabel>
       <TextInput
         {...props}
         placeholderTextColor={theme.colors.foregroundMuted}
@@ -130,7 +135,7 @@ export function Field({ theme, label, error, ...props }: TextInputProps & { them
           borderRadius: 8,
           borderWidth: 1,
           borderColor: error ? theme.colors.statusDanger : focused ? theme.colors.accent : theme.colors.border,
-          backgroundColor: theme.colors.surface0,
+          backgroundColor: theme.colors.surface2,
           color: theme.colors.foreground,
           fontSize: 14,
           lineHeight: 20,

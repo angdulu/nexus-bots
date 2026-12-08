@@ -19,7 +19,7 @@ import {
   type PetProfileInput,
 } from "../shared/pets";
 import { defaultAvatarColor } from "./avatar-svg";
-import { ActionBar, Button, Field, Label, Portrait, StatusBanner, row, wrapRow, type Theme } from "./ui";
+import { ActionBar, Button, Field, FormLabel, Label, Portrait, StatusBanner, row, wrapRow, type Theme } from "./ui";
 
 const avatarSetLabels: Record<AvatarSetId, string> = {
   bits: "Bits",
@@ -80,8 +80,8 @@ function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disa
   const current = choices.find((choice) => choice.value === value)?.label ?? (value || choices[0]?.label || "—");
   const expanded = open && !disabled;
   return (
-    <View style={{ gap: 4 }}>
-      <Label theme={theme} strong size="caption">{label}</Label>
+    <View style={{ gap: 8 }}>
+      <FormLabel theme={theme}>{label}</FormLabel>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label}
@@ -96,8 +96,8 @@ function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disa
           paddingVertical: 6,
           borderRadius: 8,
           borderWidth: 1,
-          borderColor: expanded ? theme.colors.accent : theme.colors.border,
-          backgroundColor: hovered || pressed ? theme.colors.surface1 : theme.colors.surface0,
+          borderColor: expanded ? theme.colors.accent : hovered || pressed ? theme.colors.foregroundMuted : theme.colors.border,
+          backgroundColor: theme.colors.surface2,
           opacity: disabled ? 0.5 : 1,
         })}
       >
@@ -333,8 +333,8 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
     <View style={{ gap: 14 }}>
       <Field theme={theme} label="Name" placeholder="e.g. Opus" value={name} onChangeText={setName} editable={!busy} maxLength={80} />
 
-      <View style={{ gap: 6 }}>
-        <Label theme={theme} strong size="caption">Mode</Label>
+      <View style={{ gap: 8 }}>
+        <FormLabel theme={theme}>Mode</FormLabel>
         <View style={{ ...row, gap: 6 }}>
           {([
             { id: "discord", label: "Discord channel" },
@@ -567,7 +567,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
 
       <View style={{ gap: 10 }}>
         <View style={{ ...row, justifyContent: "space-between" }}>
-          <Label theme={theme} strong size="caption">Avatar</Label>
+          <FormLabel theme={theme}>Avatar</FormLabel>
           {selectedAvatar && (
             <Label theme={theme} muted size="caption">{`${avatarSetLabels[selectedAvatar.set]} · ${selectedAvatar.label}`}</Label>
           )}
@@ -579,8 +579,8 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
               ? <Portrait pet={{ portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultPetColor, avatar, avatarColor }} size={64} />
               : bot && <Portrait pet={bot} size={64} />}
           </View>
-          <View style={{ flex: 1, gap: 6 }}>
-            <Label theme={theme} muted size="caption">Color</Label>
+          <View style={{ flex: 1, gap: 8 }}>
+            <FormLabel theme={theme}>Color</FormLabel>
             <View style={{ ...wrapRow, gap: 4 }}>
               {[undefined, ...swatchColors].map((swatch) => {
                 const selected = swatch === undefined ? avatarColor === undefined : avatarColor?.toUpperCase() === swatch.toUpperCase();
