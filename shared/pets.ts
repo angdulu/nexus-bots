@@ -42,6 +42,23 @@ export function normalizeChannelName(raw: unknown): string {
   return String(raw ?? "").trim().replace(/^#+/, "").trim().toLowerCase();
 }
 
+/**
+ * The sidebar order after a reorder: the requested ids first (unknown and repeated ids dropped),
+ * then any bot the request did not mention, in its current order. A bot added while the user was
+ * dragging therefore keeps its place at the end instead of vanishing.
+ */
+export function mergeBotOrder(currentIds: readonly string[], requestedIds: readonly string[]): string[] {
+  const known = new Set(currentIds);
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const id of requestedIds) {
+    if (!known.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(id);
+  }
+  return [...ordered, ...currentIds.filter((id) => !seen.has(id))];
+}
+
 export function slugifyBotName(raw: string, fallbackId?: string): string {
   const cleaned = String(raw ?? "")
     .trim()
@@ -176,6 +193,7 @@ export const petRpc = defineRpc({
     z.object({ op: z.literal("update"), id: botId, profile: petProfileUpdate }),
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
+    z.object({ op: z.literal("reorder"), ids: z.array(botId).max(500) }),
     z.object({
       op: z.literal("newSession"),
       id: botId.optional(),

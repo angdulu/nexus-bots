@@ -6,6 +6,7 @@ import {
   DEFAULT_BOT_CWD,
   defaultPetColor,
   isAvatarId,
+  mergeBotOrder,
   normalizeChannelName,
   portraitChoices,
   slugifyBotName,
@@ -449,6 +450,20 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
       }
       await saveLocked(bots);
       return bot;
+    }),
+
+    /**
+     * Sidebar order is the order of the `bots.json` array, so files written before manual ordering
+     * keep their order as is. Writes only when the order actually changes.
+     */
+    reorder: (ids: readonly string[]) => withStoreLock(async () => {
+      const bots = await readLocked();
+      const rank = new Map(mergeBotOrder(bots.map((bot) => bot.id), ids).map((id, index) => [id, index]));
+      // Stable sort by rank: every entry survives, even a (malformed) repeated id.
+      const next = [...bots].sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+      const changed = next.some((bot, index) => bot !== bots[index]);
+      if (changed) await saveLocked(next);
+      return { bots: next, changed };
     }),
 
     remove: (id: string) => withStoreLock(async () => {

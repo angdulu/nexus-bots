@@ -446,6 +446,11 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           notify();
           return {};
         }
+        case "reorder": {
+          const { changed } = await store.reorder(input.ids);
+          if (changed) notify();
+          return { pets: await listBotsCoalesced(paseo, store) };
+        }
         case "open":
           return await openBot(paseo, input.id);
         case "newSession":
