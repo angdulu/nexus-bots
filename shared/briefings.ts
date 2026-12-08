@@ -35,6 +35,30 @@ export const briefingsRpc = defineRpc({
   }),
 });
 
+type InboxSnapshot = { items: Briefing[]; unread: number };
+
+/** Optimistic "mark unread": flips one read item and bumps the unread count; otherwise unchanged. */
+export function withBriefingUnread<T extends InboxSnapshot>(data: T, id: string): T {
+  let changed = false;
+  const items = data.items.map((item) => {
+    if (item.id !== id || !item.read) return item;
+    changed = true;
+    return { ...item, read: false };
+  });
+  return changed ? { ...data, items, unread: data.unread + 1 } : data;
+}
+
+/** Optimistic delete: drops the item and, if it was unread, one from the unread count. */
+export function withoutBriefing<T extends InboxSnapshot>(data: T, id: string): T {
+  const removed = data.items.find((item) => item.id === id);
+  if (!removed) return data;
+  return {
+    ...data,
+    items: data.items.filter((item) => item.id !== id),
+    unread: removed.read ? data.unread : Math.max(0, data.unread - 1),
+  };
+}
+
 export const briefingChanges = defineSubscription({
   name: "briefing-changes",
   input: z.object({}),

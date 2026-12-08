@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createPetService } from "../index.server.ts";
 import { createInboxStore } from "../server/inbox.ts";
-import { briefingsRpc, formatBriefingTimeKst, INBOX_MAX_AGE_DAYS, INBOX_MAX_ITEMS } from "../shared/briefings.ts";
+import { briefingsRpc, formatBriefingTimeKst, INBOX_MAX_AGE_DAYS, INBOX_MAX_ITEMS, withBriefingUnread, withoutBriefing } from "../shared/briefings.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -189,4 +189,24 @@ test("briefings RPC marks items unread and deletes them atomically, notifying on
     service.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("optimistic inbox updates keep the unread count in step", () => {
+  const data = {
+    items: [
+      { id: "a", ts: "2026-12-08T00:00:00.000Z", title: "A", body: "", read: true },
+      { id: "b", ts: "2026-12-08T00:01:00.000Z", title: "B", body: "", read: false },
+    ],
+    unread: 1,
+  };
+  const unreadA = withBriefingUnread(data, "a");
+  assert.equal(unreadA.unread, 2);
+  assert.equal(unreadA.items[0].read, false);
+  assert.equal(data.items[0].read, true, "input is not mutated");
+  assert.equal(withBriefingUnread(data, "b"), data, "already unread: same object");
+  assert.equal(withBriefingUnread(data, "zzz"), data);
+
+  assert.deepEqual(withoutBriefing(data, "b"), { items: [data.items[0]], unread: 0 });
+  assert.deepEqual(withoutBriefing(data, "a"), { items: [data.items[1]], unread: 1 });
+  assert.equal(withoutBriefing(data, "zzz"), data);
 });
