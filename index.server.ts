@@ -60,6 +60,7 @@ const readableErrors = new Set([
   "ROLLOVER_QUOTA_ERROR",
   "ROLLOVER_SUBAGENTS_ACTIVE",
   "ROLLOVER_WRAPUP_FAILED",
+  "TODO_NOT_DONE",
   "TODO_NOT_FOUND",
   "UNSUPPORTED_TODO_VERSION",
   "INVALID_TODO_STORE",
@@ -524,6 +525,16 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           const { todo, urgentCount, changed } = await todoStore.undo(input.id);
           if (changed) notifyTodos();
           return { todo, urgentCount };
+        }
+        case "delete": {
+          const result = await todoStore.remove(input.id);
+          notifyTodos();
+          return result;
+        }
+        case "clearDone": {
+          const result = await todoStore.clearDone();
+          if (result.removed > 0) notifyTodos();
+          return result;
         }
         case "update": {
           const result = await todoStore.update(input.id, {

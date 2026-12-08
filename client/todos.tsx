@@ -62,6 +62,8 @@ function formatTodoError(code: string | undefined): string {
       return "The to-do file is not in a valid format.";
     case "TODO_LOCK_TIMEOUT":
       return "The to-do file is busy. Try again in a moment.";
+    case "TODO_NOT_DONE":
+      return "Only completed to-dos can be deleted.";
     case "TODO_NOT_FOUND":
       return "That to-do no longer exists.";
     case "INVALID_TODO_INPUT":

@@ -46,6 +46,9 @@ export const todosRpc = defineRpc({
     }),
     z.object({ op: z.literal("done"), id: todoId }),
     z.object({ op: z.literal("undo"), id: todoId }),
+    // Completed to-dos only: an open one may still have a live Discord event to clean up.
+    z.object({ op: z.literal("delete"), id: todoId }),
+    z.object({ op: z.literal("clearDone") }),
     z.object({
       op: z.literal("update"),
       id: todoId,
@@ -59,6 +62,7 @@ export const todosRpc = defineRpc({
     done: z.array(todoSchema).optional(),
     todo: todoSchema.optional(),
     urgentCount: z.number().int().min(0).optional(),
+    removed: z.number().int().min(0).optional(),
     error: z.string().optional(),
   }),
 });

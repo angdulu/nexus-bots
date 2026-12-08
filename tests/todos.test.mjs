@@ -370,3 +370,57 @@ test("date menu presets, custom input parsing, and month grid", () => {
   assert.equal(grid[0][2], "2026-12-01");
   assert.equal(grid[5][6], "2027-01-09");
 });
+
+test("delete removes one completed entry and clearDone removes all of them, keeping the CLI format", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-todo-delete-"));
+  const file = join(dir, "todos.json");
+  const clock = Date.parse("2026-12-08T01:00:00.000Z");
+  const cliFile = {
+    version: 1,
+    todos: [
+      { id: "open01", title: "Still open", due: "2026-12-10", note: null, createdAt: "2026-12-01T00:00:00.000Z", doneAt: null, discordEventId: "evt-open" },
+      { id: "done01", title: "Finished A", due: null, note: "n", createdAt: "2026-12-01T00:00:00.000Z", doneAt: "2026-12-07T00:00:00.000Z", discordEventId: null, extraField: "kept" },
+      { id: "done02", title: "Finished B", due: null, note: null, createdAt: "2026-12-02T00:00:00.000Z", doneAt: "2026-12-07T01:00:00.000Z", discordEventId: "evt-done" },
+      { id: "done03", title: "Finished C", due: null, note: null, createdAt: "2026-12-03T00:00:00.000Z", doneAt: "2026-12-07T02:00:00.000Z", discordEventId: null },
+    ],
+  };
+  await writeFile(file, JSON.stringify(cliFile, null, 2) + "\n");
+  const service = createPetService(Promise.resolve(dir), { todoFile: file, now: () => clock, todoWatchPollMs: 5000 });
+  try {
+    let changes = 0;
+    const unsubscribe = service.subscribeTodos(async () => { changes += 1; });
+    const run = async (input) => todosRpc.output.parse(await service.handleTodos(todosRpc.input.parse(input)));
+
+    // Open to-dos are refused; unknown ids are reported.
+    assert.deepEqual(await service.handleTodos({ op: "delete", id: "open01" }), { error: "TODO_NOT_DONE" });
+    assert.deepEqual(await service.handleTodos({ op: "delete", id: "nope99" }), { error: "TODO_NOT_FOUND" });
+    assert.equal(changes, 0);
+
+    const deleted = await run({ op: "delete", id: "done02" });
+    assert.equal(deleted.removed, 1);
+    assert.equal(changes, 1);
+    let onDisk = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(onDisk.version, 1);
+    assert.deepEqual(onDisk.todos.map((item) => item.id), ["open01", "done01", "done03"]);
+    assert.equal(onDisk.todos[1].extraField, "kept", "other entries are written back untouched");
+    assert.equal(await exists(`${file}.lock`), false);
+
+    const cleared = await run({ op: "clearDone" });
+    assert.equal(cleared.removed, 2);
+    assert.equal(changes, 2);
+    onDisk = JSON.parse(await readFile(file, "utf8"));
+    assert.deepEqual(onDisk.todos, [cliFile.todos[0]], "the open entry survives byte-for-byte");
+
+    // Nothing left to clear: no write, no event.
+    assert.equal((await run({ op: "clearDone" })).removed, 0);
+    assert.equal(changes, 2);
+
+    const listed = await run({ op: "list" });
+    assert.deepEqual(listed.done, []);
+    assert.deepEqual(listed.todos.map((item) => item.id), ["open01"]);
+    unsubscribe();
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

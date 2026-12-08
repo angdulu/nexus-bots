@@ -336,6 +336,37 @@ export function createTodoStore(file: string, options: TodoStoreOptions = {}) {
       }, lockOpts);
     },
 
+    /**
+     * Removes one completed entry from the shared file (the CLI and nightly read the same format;
+     * a removed entry is simply absent). Open to-dos are refused with TODO_NOT_DONE.
+     */
+    async remove(id: string) {
+      const key = String(id ?? "").trim();
+      if (!key) throw new Error("INVALID_TODO_INPUT");
+      return await withTodoLock(file, async () => {
+        const store = await readStore();
+        const target = findMatchingTodo(store.todos, key, false);
+        if (!target) throw new Error("TODO_NOT_FOUND");
+        if (!target.doneAt) throw new Error("TODO_NOT_DONE");
+        const kept = store.todos.filter((item) => item !== target);
+        await writeStoreAtomic(kept);
+        const openTodos = kept.map(toPublicTodo).filter((item) => !item.doneAt);
+        return { removed: 1, urgentCount: countUrgentTodos(openTodos, now()) };
+      }, lockOpts);
+    },
+
+    /** Removes every completed entry. Writes only when there was one. */
+    async clearDone() {
+      return await withTodoLock(file, async () => {
+        const store = await readStore();
+        const kept = store.todos.filter((item) => !item.doneAt);
+        const removed = store.todos.length - kept.length;
+        if (removed > 0) await writeStoreAtomic(kept);
+        const openTodos = kept.map(toPublicTodo);
+        return { removed, urgentCount: countUrgentTodos(openTodos, now()) };
+      }, lockOpts);
+    },
+
     async update(id: string, patch: TodoUpdateInput) {
       const key = String(id ?? "").trim();
       if (!key) throw new Error("INVALID_TODO_INPUT");
