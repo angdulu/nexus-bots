@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useAgent,
@@ -8,16 +8,17 @@ import {
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { ActivityIndicator, Pressable, Text, View, type ViewStyle } from "react-native";
+import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
-import { petChanges, petRpc, type Pet } from "../shared/pets";
+import { mergeBotOrder, petChanges, petRpc, type Pet } from "../shared/pets";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSettings, errorMessages } from "./settings";
 import { todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
-import { claimPopoverAnchor, contextMenuProps } from "./web";
+import { blockClicksWhile, claimPopoverAnchor, contextMenuProps } from "./web";
+import { clampDragOffset, dropIndex, moveId, rowShift, type RowFrame } from "./reorder";
 
 export function petsListQueryKey(hostId: string) {
   return ["paseo-pets", "list", hostId] as const;
@@ -252,6 +253,85 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"
   );
 }
 
+// ---- Drag to reorder (wide web layouts), modelled on Paseo's workspace rows ----
+// draggable-list.web.tsx: the whole row is the handle, a mouse drag starts after 6pt of movement,
+// movement is vertical only, the dragged row lifts (scale 1.02, opacity 0.9, raised) and the other
+// rows slide aside to show where it will land.
+
+const DRAG_ACTIVATION_PX = 6;
+const ROW_GAP = 2;
+const SHIFT_MS = 150;
+const DRAG_SHADOW = {
+  shadowColor: "rgba(0, 0, 0, 0.25)",
+  shadowOffset: { width: 0, height: 4 },
+  shadowRadius: 12,
+  elevation: 4,
+} as const;
+// react-native-web ends a responder when text gets selected, which would drop the drag midway.
+const NO_SELECT = { userSelect: "none" } as unknown as ViewStyle;
+
+type DragHandlers = {
+  start(id: string): void;
+  move(id: string, dy: number): void;
+  end(id: string, commit: boolean): void;
+  layout(id: string, frame: RowFrame): void;
+};
+
+function DraggableBotRow({ id, enabled, dragging, dragActive, shift, dragY, handlers, children }: {
+  id: string;
+  enabled: boolean;
+  dragging: boolean;
+  dragActive: boolean;
+  shift: number;
+  dragY: Animated.Value;
+  handlers: DragHandlers;
+  children: ReactNode;
+}) {
+  const shiftY = useRef(new Animated.Value(0)).current;
+  // Layout effect: when the drop re-orders the rows, the slide offsets clear in the same frame.
+  useLayoutEffect(() => {
+    if (!dragActive) {
+      shiftY.stopAnimation();
+      shiftY.setValue(0);
+      return;
+    }
+    Animated.timing(shiftY, { toValue: shift, duration: SHIFT_MS, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+  }, [dragActive, shift, shiftY]);
+
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const pan = useRef(PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_event, gesture) =>
+      enabledRef.current && Math.hypot(gesture.dx, gesture.dy) > DRAG_ACTIVATION_PX,
+    onPanResponderGrant: () => handlers.start(id),
+    onPanResponderMove: (_event, gesture) => handlers.move(id, gesture.dy),
+    onPanResponderRelease: () => handlers.end(id, true),
+    onPanResponderTerminate: () => handlers.end(id, false),
+    onPanResponderTerminationRequest: () => false,
+  })).current;
+
+  return (
+    <Animated.View
+      {...(enabled ? pan.panHandlers : null)}
+      onLayout={(event) => handlers.layout(id, { y: event.nativeEvent.layout.y, height: event.nativeEvent.layout.height })}
+      style={{
+        transform: [{ translateY: dragging ? dragY : shiftY }, { scale: dragging ? 1.02 : 1 }],
+        zIndex: dragging ? 10 : 0,
+        opacity: dragging ? 0.9 : 1,
+        borderRadius: 8,
+        ...(dragging ? DRAG_SHADOW : null),
+      }}
+    >
+      {children}
+    </Animated.View>
+  );
+}
+
+function orderBots(bots: readonly Pet[], order: readonly string[]): Pet[] {
+  const byId = new Map(bots.map((bot) => [bot.id, bot]));
+  return mergeBotOrder(bots.map((bot) => bot.id), order).map((id) => byId.get(id)!);
+}
+
 // The host wraps popover content in 12pt padding (plugins/popover.tsx PluginPopoverContent).
 // A menu cancels it and uses Paseo's own menu page geometry instead: 4pt vertical and side insets.
 const HOST_POPOVER_PADDING = 12;
@@ -375,7 +455,10 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     },
   });
 
-  const bots = listQuery.data ?? [];
+  // Order from the drop until the server confirms it, so the list never flashes back.
+  const [localOrder, setLocalOrder] = useState<string[] | null>(null);
+  const listedBots = listQuery.data ?? [];
+  const bots = localOrder ? orderBots(listedBots, localOrder) : listedBots;
   const unreadBriefings = briefingsQuery.data?.unread ?? 0;
   const openTodos = todosQuery.data?.todos ?? [];
   const urgentTodos = countUrgentTodos(openTodos);
@@ -455,6 +538,83 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     }, 0);
   };
 
+  // Drag to reorder.
+  const reorderable = hoverMenu && bots.length > 1;
+  const [drag, setDrag] = useState<{ id: string; from: number; to: number } | null>(null);
+  const dragY = useRef(new Animated.Value(0)).current;
+  const framesRef = useRef(new Map<string, RowFrame>());
+  const dragRef = useRef<{ id: string; from: number; to: number; ids: string[]; frames: RowFrame[] } | null>(null);
+  const suppressClickRef = useRef(false);
+
+  async function saveOrder(ids: string[]) {
+    try {
+      const res = await call({ op: "reorder", ids });
+      if (res.error || !res.pets) throw new Error(res.error || "Could not save the bot order.");
+      queryClient.setQueryData<Pet[]>(petsListQueryKey(host.id), res.pets);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : "";
+      setError(errorMessages[code] || "Could not save the bot order.");
+      void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL);
+    } finally {
+      setLocalOrder((current) => (current === ids ? null : current));
+    }
+  }
+
+  const dragImpl = useRef<DragHandlers>(null as unknown as DragHandlers);
+  dragImpl.current = {
+    layout(id, frame) {
+      framesRef.current.set(id, frame);
+    },
+    start(id) {
+      const ids = bots.map((bot) => bot.id);
+      const from = ids.indexOf(id);
+      const frames = ids.map((botId) => framesRef.current.get(botId));
+      if (from < 0 || frames.some((frame) => !frame)) return;
+      dragRef.current = { id, from, to: from, ids, frames: frames as RowFrame[] };
+      dragY.setValue(0);
+      setDrag({ id, from, to: from });
+    },
+    move(id, rawDy) {
+      const current = dragRef.current;
+      if (!current || current.id !== id) return;
+      const dy = clampDragOffset(current.frames, current.from, rawDy);
+      dragY.setValue(dy);
+      const to = dropIndex(current.frames, current.from, dy);
+      if (to !== current.to) {
+        current.to = to;
+        setDrag({ id, from: current.from, to });
+      }
+    },
+    end(id, commit) {
+      const current = dragRef.current;
+      if (!current || current.id !== id) return;
+      dragRef.current = null;
+      // The mouseup's click comes next in this same task; swallow it so the row does not open.
+      suppressClickRef.current = true;
+      setTimeout(() => { suppressClickRef.current = false; }, 0);
+      if (commit && current.to !== current.from) {
+        const next = moveId(current.ids, current.from, current.to);
+        setLocalOrder(next);
+        queryClient.setQueryData<Pet[]>(petsListQueryKey(host.id), (cached) => cached && orderBots(cached, next));
+        void saveOrder(next);
+      }
+      setDrag(null);
+    },
+  };
+  const dragHandlers = useMemo<DragHandlers>(() => ({
+    layout: (id, frame) => dragImpl.current.layout(id, frame),
+    start: (id) => dragImpl.current.start(id),
+    move: (id, dy) => dragImpl.current.move(id, dy),
+    end: (id, commit) => dragImpl.current.end(id, commit),
+  }), []);
+
+  const clickBlockerRef = useRef<() => void>(() => {});
+  const listRef = useCallback((node: View | null) => {
+    clickBlockerRef.current();
+    clickBlockerRef.current = node ? blockClicksWhile(node, () => suppressClickRef.current) : () => {};
+  }, []);
+  const dragPitch = drag ? (framesRef.current.get(drag.id)?.height ?? 0) + ROW_GAP : 0;
+
   const onOpen = useCallback((bot: Pet) => { void handlersRef.current.open(bot); }, []);
   const onMenu = useCallback((bot: Pet) => { handlersRef.current.menu(bot); }, []);
 
@@ -522,20 +682,30 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
           </Pressable>
         )}
 
-        <View style={{ marginHorizontal: 8, gap: 2 }}>
-          {bots.map((bot) => (
-            <BotRow
+        <View ref={listRef} style={[{ marginHorizontal: 8, gap: ROW_GAP }, hoverMenu ? NO_SELECT : null]}>
+          {bots.map((bot, index) => (
+            <DraggableBotRow
               key={bot.id}
-              bot={bot}
-              hostId={host.id}
-              theme={theme}
-              compact={layout.compact}
-              hoverMenu={hoverMenu}
-              busy={busyBotId === bot.id}
-              onOpen={onOpen}
-              onMenu={onMenu}
-              registerAnchor={registerAnchor}
-            />
+              id={bot.id}
+              enabled={reorderable}
+              dragging={drag?.id === bot.id}
+              dragActive={drag !== null}
+              shift={drag ? rowShift(index, drag.from, drag.to, dragPitch) : 0}
+              dragY={dragY}
+              handlers={dragHandlers}
+            >
+              <BotRow
+                bot={bot}
+                hostId={host.id}
+                theme={theme}
+                compact={layout.compact}
+                hoverMenu={hoverMenu}
+                busy={busyBotId === bot.id}
+                onOpen={onOpen}
+                onMenu={onMenu}
+                registerAnchor={registerAnchor}
+              />
+            </DraggableBotRow>
           ))}
         </View>
       </View>

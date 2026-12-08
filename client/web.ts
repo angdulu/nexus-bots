@@ -24,6 +24,28 @@ export function claimPopoverAnchor(container: unknown): boolean {
   return true;
 }
 
+type ClickListenerTarget = {
+  addEventListener?: (type: string, listener: (event: { stopPropagation(): void; preventDefault(): void }) => void, capture: boolean) => void;
+  removeEventListener?: (type: string, listener: (event: { stopPropagation(): void; preventDefault(): void }) => void, capture: boolean) => void;
+};
+
+/**
+ * Swallows clicks inside `node` while `shouldBlock()` is true (web only). react-native-web fires
+ * `onPress` from the DOM click that follows a mouseup, even when a drag took the responder away,
+ * so a dropped row would also open. Capture phase: the click never reaches React's root listener.
+ */
+export function blockClicksWhile(node: unknown, shouldBlock: () => boolean): () => void {
+  const target = node as ClickListenerTarget | null;
+  if (Platform.OS !== "web" || !target?.addEventListener || !target.removeEventListener) return () => {};
+  const listener = (event: { stopPropagation(): void; preventDefault(): void }) => {
+    if (!shouldBlock()) return;
+    event.stopPropagation();
+    event.preventDefault();
+  };
+  target.addEventListener("click", listener, true);
+  return () => target.removeEventListener?.("click", listener, true);
+}
+
 type ContextMenuEvent = { preventDefault?: () => void; stopPropagation?: () => void };
 
 /**

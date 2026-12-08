@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { createPetService } from "../index.server.ts";
 import { createPetStore } from "../server/store.ts";
 import { mergeBotOrder } from "../shared/pets.ts";
+import { clampDragOffset, dropIndex, moveId, rowShift } from "../client/reorder.ts";
 
 const A = "aaaaaaaa-0000-4000-8000-000000000001";
 const B = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -86,4 +87,41 @@ test("reorder RPC returns and persists the bot list in the new order", async () 
     const listed = await service.handleRpc({ op: "list" }, paseo);
     assert.deepEqual(listed.pets.map((bot) => bot.name), ["Neon", "Opus"]);
   });
+});
+
+// Three 52pt rows, 2pt apart: tops 0, 54, 108.
+const frames = [{ y: 0, height: 52 }, { y: 54, height: 52 }, { y: 108, height: 52 }];
+
+test("dropIndex moves past a row once the dragged centre crosses that row's centre", () => {
+  assert.equal(dropIndex(frames, 0, 0), 0);
+  assert.equal(dropIndex(frames, 0, 53), 0, "centre 79 has not crossed row 1's centre 80");
+  assert.equal(dropIndex(frames, 0, 55), 1);
+  assert.equal(dropIndex(frames, 0, 109), 2);
+  assert.equal(dropIndex(frames, 2, -55), 1);
+  assert.equal(dropIndex(frames, 2, -109), 0);
+  assert.equal(dropIndex(frames, 1, 0), 1);
+  assert.equal(dropIndex(frames, 5, 10), 5, "unknown row stays put");
+});
+
+test("clampDragOffset keeps the dragged row inside the list", () => {
+  assert.equal(clampDragOffset(frames, 0, -40), 0);
+  assert.equal(clampDragOffset(frames, 0, 500), 108);
+  assert.equal(clampDragOffset(frames, 2, -500), -108);
+  assert.equal(clampDragOffset(frames, 1, 20), 20);
+  assert.equal(clampDragOffset([], 0, 20), 0);
+});
+
+test("rowShift slides only the rows between the old and new place, by one pitch", () => {
+  // Dragging row 0 to index 2: rows 1 and 2 slide up.
+  assert.deepEqual([0, 1, 2].map((i) => rowShift(i, 0, 2, 54)), [0, -54, -54]);
+  // Dragging row 2 to index 0: rows 0 and 1 slide down.
+  assert.deepEqual([0, 1, 2].map((i) => rowShift(i, 2, 0, 54)), [54, 54, 0]);
+  assert.deepEqual([0, 1, 2].map((i) => rowShift(i, 1, 1, 54)), [0, 0, 0]);
+});
+
+test("moveId moves one id and leaves out-of-range moves alone", () => {
+  assert.deepEqual(moveId([A, B, C], 0, 2), [B, C, A]);
+  assert.deepEqual(moveId([A, B, C], 2, 0), [C, A, B]);
+  assert.deepEqual(moveId([A, B, C], 1, 1), [A, B, C]);
+  assert.deepEqual(moveId([A, B, C], 3, 0), [A, B, C]);
 });
