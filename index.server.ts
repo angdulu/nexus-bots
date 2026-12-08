@@ -26,6 +26,7 @@ import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/bri
 import {
   DEFAULT_BOT_CWD,
   normalizeChannelName,
+  nativeTurnPushBody,
   notifyRpc,
   petChanges,
   petRpc,
@@ -638,7 +639,42 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     });
   }
 
-  async function handleAgentTurnAfter(event: PluginHookEvents["agent.turn.after"], paseo: Paseo) {
+  async function handleAgentTurnAfter(
+    event: PluginHookEvents["agent.turn.after"],
+    paseo: Paseo,
+    notifications?: PluginNotifications,
+  ) {
+    try {
+      const agent = event?.agent as (PluginHookEvents["agent.turn.after"]["agent"] & {
+        internal?: boolean;
+        parentAgentId?: string | null;
+        labels?: Record<string, unknown>;
+      }) | undefined;
+      const labels = agent?.labels ?? {};
+      const turnId = event?.turnId ?? "";
+      if (notifications && event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
+          !agent.internal && !agent.parentAgentId && !labels["paseo.parent-agent-id"] &&
+          !labels["nexus-job"] && !labels["paseo.schedule-id"] &&
+          !String(turnId).startsWith("system:rollover:")) {
+        const store = await storeReady;
+        const bot = await store.findByAgentId(agent.id);
+        if (bot?.mode === "native") {
+          const ref = paseo.agents.ref(agent.id);
+          const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
+          const entries = (page?.entries ?? []) as Array<{ turnId?: string; item?: { type?: string; text?: string; messageId?: string; clientMessageId?: string } }>;
+          const last = entries.filter((entry) => entry.turnId === turnId && entry.item?.type === "assistant_message")
+            .filter((entry) => !String(entry.item?.messageId ?? entry.item?.clientMessageId ?? "").startsWith("system:rollover:"))
+            .at(-1);
+          await notifications.send({
+            title: bot.name,
+            body: nativeTurnPushBody(last?.item?.text),
+            open: { type: "agent", agentId: agent.id },
+          });
+        }
+      }
+    } catch (error) {
+      console.error("Bots turn notification:", error instanceof Error ? error.message : error);
+    }
     return rollover.handleAgentTurnAfter(event, paseo);
   }
 
@@ -713,7 +749,7 @@ export default function contribute(server: PluginServerContext) {
 
   // Only native bot agents receive memory injection and rollover monitoring.
   const removeOpenHook = server.addHook("agent.open.before", ({ request }) => service.handleAgentOpenBefore(request));
-  const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo));
+  const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo, server.notifications));
 
   return () => {
     removeOpenHook();

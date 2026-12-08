@@ -248,6 +248,18 @@ export const notifyRpc = defineRpc({
   }),
 });
 
+export function nativeTurnPushBody(text: string | null | undefined): string {
+  const plain = String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/!?(\[([^\]]*)\])\([^)]*\)/g, "$2")
+    .replace(/[*_~>#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return "Finished working.";
+  return plain.length > 220 ? `${plain.slice(0, 219).trimEnd()}…` : plain;
+}
+
 export function pushBody(text: string): string {
   const trimmed = text.trim();
   return trimmed.length > PUSH_BODY_MAX ? trimmed.slice(0, PUSH_BODY_MAX - 1).trimEnd() + "…" : trimmed;

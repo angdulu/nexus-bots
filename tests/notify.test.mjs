@@ -255,3 +255,40 @@ test("notify falls back to Discord channel or briefings screen when native bot h
     assert.deepEqual(r.sent[1].open, { type: "agent", agentId: "agt_main" });
   });
 });
+
+test("completed native bot turns push the bot name and cleaned final reply without saving a briefing", async () => {
+  await withService(async (service, dir) => {
+    const botId = "44444444-4444-4444-8444-444444444444";
+    const agentId = "agt_native_done";
+    await writeFile(join(dir, "bots.json"), JSON.stringify([{
+      id: botId, slug: "atlas", name: "Atlas Current", portrait: "bean", color: "#83CBAC",
+      mode: "native", discordChannelName: "", cwd: dir, workspaceId: "wks_native",
+      agentId, memoryFile: "atlas.md", rollover: { enabled: false },
+    }]));
+    const r = recorder();
+    const paseo = {
+      agents: { ref(id) {
+        assert.equal(id, agentId);
+        return { timeline: { async refetch() { return { entries: [
+          { turnId: "turn-1", item: { type: "assistant_message", text: "**Done!**  See `report.md`." } },
+        ] }; } } };
+      } },
+    };
+    await service.handleAgentTurnAfter({
+      agent: { id: agentId, background: false, parentAgentId: null, labels: { "paseo-pets.bot-id": botId } },
+      turnId: "turn-1", outcome: { kind: "completed" },
+    }, paseo, r.notifications);
+    assert.deepEqual(r.sent, [{
+      title: "Atlas Current", body: "Done! See report.md.", open: { type: "agent", agentId },
+    }]);
+    assert.equal((await service.handleBriefings({ op: "list" })).items.length, 0);
+  });
+});
+
+test("native turn push body has a fallback and a 220 character limit", async () => {
+  const { nativeTurnPushBody } = await import("../shared/pets.ts");
+  assert.equal(nativeTurnPushBody("  **  "), "Finished working.");
+  const body = nativeTurnPushBody("word ".repeat(100));
+  assert.equal(body.length, 220);
+  assert.ok(body.endsWith("…"));
+});
