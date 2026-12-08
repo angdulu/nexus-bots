@@ -486,7 +486,7 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
       style={{ flex: 1 }}
       contentContainerStyle={{ paddingHorizontal: twoPane ? 8 : 12, paddingTop: twoPane ? 8 : 16, paddingBottom: 24, flexGrow: 1 }}
     >
-      <View style={{ width: "100%", maxWidth: 720, alignSelf: "center" }}>
+      <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", flexGrow: 1 }}>
         {viewTrash ? (
           <>
             <View style={{ ...row, justifyContent: "space-between", minHeight: 32, paddingHorizontal: ROW_PAD_X }}>
@@ -607,12 +607,10 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
             )}
 
             {!listQuery.isPending && (
-              <View style={{ marginTop: items.length > 0 ? 16 : 8 }}>
-                {items.length > 0 && (
-                  <View style={{ marginBottom: 8 }}>
-                    <Hairline theme={theme} />
-                  </View>
-                )}
+              <View style={{ marginTop: "auto", paddingTop: items.length > 0 ? 16 : 8 }}>
+                <View style={{ marginBottom: 8 }}>
+                  <Hairline theme={theme} />
+                </View>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={trash.length > 0 ? `Trash, ${trash.length}` : "Trash"}
