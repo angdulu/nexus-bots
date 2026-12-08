@@ -92,15 +92,29 @@ test("reorder RPC returns and persists the bot list in the new order", async () 
 // Three 52pt rows, 2pt apart: tops 0, 54, 108.
 const frames = [{ y: 0, height: 52 }, { y: 54, height: 52 }, { y: 108, height: 52 }];
 
-test("dropIndex moves past a row once the dragged centre crosses that row's centre", () => {
+test("dropIndex picks the slot whose resting centre is closest (dnd-kit closestCenter)", () => {
+  // Resting centres 26, 80, 134.
   assert.equal(dropIndex(frames, 0, 0), 0);
-  assert.equal(dropIndex(frames, 0, 53), 0, "centre 79 has not crossed row 1's centre 80");
-  assert.equal(dropIndex(frames, 0, 55), 1);
-  assert.equal(dropIndex(frames, 0, 109), 2);
-  assert.equal(dropIndex(frames, 2, -55), 1);
-  assert.equal(dropIndex(frames, 2, -109), 0);
+  assert.equal(dropIndex(frames, 0, 26), 0, "centre 52: 26 from its own slot, 28 from row 1");
+  assert.equal(dropIndex(frames, 0, 28), 1, "centre 54: past half a pitch");
+  assert.equal(dropIndex(frames, 0, 82), 2);
+  assert.equal(dropIndex(frames, 2, -28), 1);
+  assert.equal(dropIndex(frames, 2, -82), 0);
   assert.equal(dropIndex(frames, 1, 0), 1);
   assert.equal(dropIndex(frames, 5, 10), 5, "unknown row stays put");
+});
+
+test("regression: with two bots, a clamped drag can still swap them", () => {
+  // The sidebar clamps the drag, then asks dropIndex where the row lands. The first version
+  // required passing the neighbour's centre, which the clamp never allows: no reorder RPC was sent.
+  const two = [{ y: 0, height: 52 }, { y: 54, height: 52 }];
+  for (const raw of [40, 54, 500]) {
+    assert.equal(dropIndex(two, 0, clampDragOffset(two, 0, raw)), 1, `Opus dragged down ${raw}`);
+  }
+  for (const raw of [-40, -54, -500]) {
+    assert.equal(dropIndex(two, 1, clampDragOffset(two, 1, raw)), 0, `Neon dragged up ${raw}`);
+  }
+  assert.equal(dropIndex(two, 0, clampDragOffset(two, 0, 20)), 0, "a short drag stays put");
 });
 
 test("clampDragOffset keeps the dragged row inside the list", () => {

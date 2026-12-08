@@ -16,22 +16,25 @@ export function clampDragOffset(frames: readonly RowFrame[], from: number, dy: n
 }
 
 /**
- * Where the dragged row lands: past every row whose centre its own centre has crossed, like a
- * vertical sortable list (dnd-kit's closestCenter on Paseo's workspace rows).
+ * Where the dragged row lands: the slot whose resting centre is closest to the dragged row's
+ * centre, which is dnd-kit's `closestCenter` on Paseo's workspace rows. A row swaps with its
+ * neighbour once it has travelled more than half a pitch, and the end slots stay reachable under
+ * `clampDragOffset` (an earlier "must pass the neighbour's centre" rule could never reach them).
  */
 export function dropIndex(frames: readonly RowFrame[], from: number, dy: number): number {
   const dragged = frames[from];
   if (!dragged) return from;
   const center = dragged.y + dragged.height / 2 + dy;
-  const centerOf = (frame: RowFrame) => frame.y + frame.height / 2;
-  let to = from;
-  for (let i = from + 1; i < frames.length; i += 1) {
-    if (centerOf(frames[i]) < center) to = i;
-  }
-  for (let i = from - 1; i >= 0; i -= 1) {
-    if (centerOf(frames[i]) > center) to = i;
-  }
-  return to;
+  let best = from;
+  let bestDistance = Infinity;
+  frames.forEach((frame, index) => {
+    const distance = Math.abs(frame.y + frame.height / 2 - center);
+    if (distance < bestDistance) {
+      best = index;
+      bestDistance = distance;
+    }
+  });
+  return best;
 }
 
 /** How far a non-dragged row slides to open the gap at `to`: one pitch (row + gap) up or down. */
