@@ -148,8 +148,9 @@ function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disa
   );
 }
 
-export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose }: {
+export function BotSettings({ theme, compact, hostId, bot, onSaved, onOpenAgent, onClose }: {
   theme: Theme;
+  compact?: boolean;
   hostId: string;
   bot?: Pet;
   onSaved(): void;
@@ -314,8 +315,8 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
         </Label>
         <StatusBanner theme={theme} text={error} />
         <ActionBar>
-          <Button theme={theme} outline label="Cancel" disabled={busy} onPress={() => setConfirmDelete(false)} />
-          <Button theme={theme} primary danger label="Remove" busy={pending} onPress={() => void remove()} />
+          <Button theme={theme} compact={compact} outline label="Cancel" disabled={busy} onPress={() => setConfirmDelete(false)} />
+          <Button theme={theme} compact={compact} primary danger label="Remove" busy={pending} onPress={() => void remove()} />
         </ActionBar>
       </View>
     );
@@ -544,6 +545,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
               <View style={{ ...wrapRow, gap: 8 }}>
                 <Button
                   theme={theme}
+                  compact={compact}
                   primary
                   label="Wrap up & roll over"
                   icon="ArrowRight"
@@ -553,6 +555,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
                 />
                 <Button
                   theme={theme}
+                  compact={compact}
                   label="New session"
                   icon="RotateCcw"
                   busy={rotatingAction === "reset"}
@@ -678,11 +681,11 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
 
       <ActionBar
         leading={bot && (
-          <Button theme={theme} label="Remove bot" icon="Trash2" iconOnly danger disabled={busy} onPress={() => setConfirmDelete(true)} />
+          <Button theme={theme} compact={compact} label="Remove bot" icon="Trash2" iconOnly danger disabled={busy} onPress={() => setConfirmDelete(true)} />
         )}
       >
-        <Button theme={theme} outline label="Cancel" disabled={busy} onPress={onClose} />
-        <Button theme={theme} primary label={bot ? "Save" : "Add"} busy={pending} disabled={rotating} onPress={() => void save()} />
+        <Button theme={theme} compact={compact} outline label="Cancel" disabled={busy} onPress={onClose} />
+        <Button theme={theme} compact={compact} primary label={bot ? "Save" : "Add"} busy={pending} disabled={rotating} onPress={() => void save()} />
       </ActionBar>
     </View>
   );

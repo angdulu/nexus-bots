@@ -149,7 +149,7 @@ export function Field({ theme, label, error, ...props }: TextInputProps & { them
   );
 }
 
-export function Button({ theme, label, onPress, icon, primary, danger, disabled, iconOnly, busy, outline }: {
+export function Button({ theme, label, onPress, icon, primary, danger, disabled, iconOnly, busy, outline, compact }: {
   theme: Theme;
   label: string;
   onPress(): void;
@@ -160,7 +160,10 @@ export function Button({ theme, label, onPress, icon, primary, danger, disabled,
   iconOnly?: boolean;
   busy?: boolean;
   outline?: boolean;
+  /** Touch layout: Paseo's md button takes its touch size, 44 tall with 24 padding. */
+  compact?: boolean;
 }) {
+  const height = compact ? 44 : 32;
   const filled = primary && !danger;
   const tint = filled ? theme.colors.accentForeground : danger && primary ? theme.colors.statusDanger : iconOnly ? theme.colors.foregroundMuted : theme.colors.foreground;
   return (
@@ -173,9 +176,9 @@ export function Button({ theme, label, onPress, icon, primary, danger, disabled,
       style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
         ...row,
         justifyContent: "center",
-        minHeight: 32,
-        minWidth: 32,
-        paddingHorizontal: iconOnly ? 0 : 16,
+        minHeight: height,
+        minWidth: height,
+        paddingHorizontal: iconOnly ? 0 : compact ? 24 : 16,
         borderRadius: 999,
         borderWidth: 1,
         borderColor: danger && primary ? theme.colors.statusDanger : filled || iconOnly ? "transparent" : outline ? theme.colors.foregroundMuted : theme.colors.border,

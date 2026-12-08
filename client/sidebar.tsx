@@ -505,6 +505,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
             <BotSettings
               key={modal.bot?.id ?? "new"}
               theme={theme}
+              compact={layout.compact}
               hostId={host.id}
               bot={modal.bot}
               onSaved={() => void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL)}

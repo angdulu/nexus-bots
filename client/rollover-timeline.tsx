@@ -23,6 +23,7 @@ function reasonBadge(reason: RolloverTimelineData["reason"]): string {
 
 export function RolloverTimelineCard({
   theme,
+  layout,
   item,
   onOpenAgent,
 }: PluginTimelineItemProps<RolloverTimelineData> & {
@@ -92,6 +93,7 @@ export function RolloverTimelineCard({
         <View style={{ alignItems: "flex-start", paddingTop: 2 }}>
           <Button
             theme={theme}
+            compact={layout.compact}
             primary
             icon="ArrowRight"
             label="Continue in new session"
