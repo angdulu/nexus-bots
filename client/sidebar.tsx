@@ -1,4 +1,4 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useAgent,
@@ -17,8 +17,8 @@ import { BotSettings, errorMessages } from "./settings";
 import { todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
-import { blockClicksWhile, claimPopoverAnchor, contextMenuProps } from "./web";
-import { clampDragOffset, dropIndex, moveId, rowShift, type RowFrame } from "./reorder";
+import { blockClicksWhile, claimPopoverAnchor, contextMenuProps, listenDragCancel, readElementHeight, setDocumentDragLock } from "./web";
+import { buildRowFrames, clampDragOffset, dropIndex, moveId, rowShift, settleOffset, type RowFrame } from "./reorder";
 
 export function petsListQueryKey(hostId: string) {
   return ["paseo-pets", "list", hostId] as const;
@@ -125,6 +125,8 @@ type BotRowViewProps = {
   compact: boolean;
   hoverMenu: boolean;
   active: boolean;
+  dragging: boolean;
+  dragActive: boolean;
   unread: boolean;
   busy: boolean;
   statusColor: string | null;
@@ -159,15 +161,19 @@ const BotAnchorProxy = memo(function BotAnchorProxy({ botId, label, registerAnch
 });
 
 // Pure view: re-renders only when one of its primitive props changes.
-const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, unread, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
+const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, unread, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
   const [hovered, setHovered] = useState(false);
+  useEffect(() => {
+    if (dragActive) setHovered(false);
+  }, [dragActive]);
   const m = rowMetrics(compact);
-  const bg = active || hovered ? theme.colors.surface1 : "transparent";
+  const showHover = hovered && !dragActive;
+  const bg = dragging ? theme.colors.surface2 : active || showHover ? theme.colors.surface1 : "transparent";
   const backdrop = bg === "transparent" ? theme.colors.surface0 : bg;
   return (
     <View
       {...contextMenuProps(() => onMenu(bot))}
-      onPointerEnter={hoverMenu ? () => setHovered(true) : undefined}
+      onPointerEnter={hoverMenu && !dragActive ? () => setHovered(true) : undefined}
       onPointerLeave={hoverMenu ? () => setHovered(false) : undefined}
       style={{ ...row, gap: 4, borderRadius: 8, backgroundColor: bg, paddingRight: 8 }}
     >
@@ -205,7 +211,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
           <View accessible={false} style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: theme.colors.accent }} />
         ) : null}
       </Pressable>
-      {hoverMenu && hovered && !busy && (
+      {hoverMenu && showHover && !busy && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${bot.name} actions`}
@@ -242,6 +248,8 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"
       theme={theme}
       compact={props.compact}
       hoverMenu={props.hoverMenu}
+      dragging={props.dragging}
+      dragActive={props.dragActive}
       busy={props.busy}
       onOpen={props.onOpen}
       onMenu={props.onMenu}
@@ -261,65 +269,171 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"
 const DRAG_ACTIVATION_PX = 6;
 const ROW_GAP = 2;
 const SHIFT_MS = 150;
+const SETTLE_MS = 140;
 const DRAG_SHADOW = {
   shadowColor: "rgba(0, 0, 0, 0.25)",
   shadowOffset: { width: 0, height: 4 },
   shadowRadius: 12,
   elevation: 4,
 } as const;
+const NO_SHADOW = {
+  shadowColor: "transparent",
+  shadowOffset: { width: 0, height: 0 },
+  shadowRadius: 0,
+  elevation: 0,
+} as const;
 // react-native-web ends a responder when text gets selected, which would drop the drag midway.
 const NO_SELECT = { userSelect: "none" } as unknown as ViewStyle;
 
-type DragHandlers = {
-  start(id: string): void;
-  move(id: string, dy: number): void;
-  end(id: string, commit: boolean): void;
-  layout(id: string, frame: RowFrame): void;
+type RowAnimation = {
+  node: unknown;
+  translateY: Animated.Value;
+  scale: Animated.Value;
 };
 
-function DraggableBotRow({ id, enabled, dragging, dragActive, shift, dragY, handlers, children }: {
+type SettleState = {
+  id: string;
+  offset: number;
+  seq: number;
+};
+
+type DragHandlers = {
+  start(id: string): boolean;
+  move(id: string, dy: number): void;
+  end(id: string, commit: boolean): void;
+  layout(id: string, height: number): void;
+  registerRow(id: string, anim: RowAnimation | null): void;
+  settled(seq: number): void;
+};
+
+function DraggableBotRow({ id, enabled, dragging, dragActive, shift, settle, handlers, children }: {
   id: string;
   enabled: boolean;
   dragging: boolean;
   dragActive: boolean;
   shift: number;
-  dragY: Animated.Value;
+  settle: SettleState | null;
   handlers: DragHandlers;
   children: ReactNode;
 }) {
-  const shiftY = useRef(new Animated.Value(0)).current;
-  // Layout effect: when the drop re-orders the rows, the slide offsets clear in the same frame.
+  const rowRef = useRef<View | null>(null);
+  // Keep a single Animated.Value pair per row so Animated.View never swaps node subscriptions mid-drag.
+  const translateY = useRef(new Animated.Value(0)).current;
+  const scale = useRef(new Animated.Value(1)).current;
+  const appliedSettleSeq = useRef(0);
+
+  useEffect(() => {
+    handlers.registerRow(id, { node: rowRef.current, translateY, scale });
+    return () => handlers.registerRow(id, null);
+  }, [handlers, id, scale, translateY]);
+
+  // Layout effect: when a drop reorders rows in the DOM, shifted rows snap to 0 and the dropped
+  // row starts at its remaining visual offset so there is zero jump before the settle animation.
   useLayoutEffect(() => {
-    if (!dragActive) {
-      shiftY.stopAnimation();
-      shiftY.setValue(0);
+    if (dragging) {
+      appliedSettleSeq.current = 0;
+      translateY.stopAnimation();
+      scale.stopAnimation();
+      scale.setValue(1.02);
       return;
     }
-    Animated.timing(shiftY, { toValue: shift, duration: SHIFT_MS, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
-  }, [dragActive, shift, shiftY]);
+    if (dragActive) {
+      appliedSettleSeq.current = 0;
+      scale.stopAnimation();
+      scale.setValue(1);
+      Animated.timing(translateY, {
+        toValue: shift,
+        duration: SHIFT_MS,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: false,
+      }).start();
+      return;
+    }
+    if (settle) {
+      if (appliedSettleSeq.current === settle.seq) return;
+      appliedSettleSeq.current = settle.seq;
+      const seq = settle.seq;
+      translateY.stopAnimation();
+      translateY.setValue(settle.offset);
+      scale.stopAnimation();
+      scale.setValue(1.02);
+      Animated.parallel([
+        Animated.timing(translateY, {
+          toValue: 0,
+          duration: SETTLE_MS,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: false,
+        }),
+        Animated.timing(scale, {
+          toValue: 1,
+          duration: SETTLE_MS,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: false,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) handlers.settled(seq);
+      });
+      return;
+    }
+    appliedSettleSeq.current = 0;
+    translateY.stopAnimation();
+    translateY.setValue(0);
+    scale.stopAnimation();
+    scale.setValue(1);
+  }, [dragActive, dragging, handlers, scale, settle, shift, translateY]);
 
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const startPageYRef = useRef<number | null>(null);
+  const pointerDy = (event: { nativeEvent?: { pageY?: number } }, fallbackDy: number) => {
+    const pageY = event.nativeEvent?.pageY;
+    if (typeof pageY === "number" && Number.isFinite(pageY) && startPageYRef.current !== null) {
+      return pageY - startPageYRef.current;
+    }
+    return fallbackDy;
+  };
+
   const pan = useRef(PanResponder.create({
+    onStartShouldSetPanResponderCapture: (event) => {
+      const button = (event.nativeEvent as unknown as { button?: number } | undefined)?.button;
+      if (!enabledRef.current || (button !== undefined && button !== 0)) {
+        startPageYRef.current = null;
+        return false;
+      }
+      const pageY = event.nativeEvent?.pageY;
+      startPageYRef.current = typeof pageY === "number" && Number.isFinite(pageY) ? pageY : null;
+      return false;
+    },
     onMoveShouldSetPanResponderCapture: (_event, gesture) =>
       enabledRef.current && Math.hypot(gesture.dx, gesture.dy) > DRAG_ACTIVATION_PX,
-    onPanResponderGrant: () => handlers.start(id),
-    onPanResponderMove: (_event, gesture) => handlers.move(id, gesture.dy),
-    onPanResponderRelease: () => handlers.end(id, true),
-    onPanResponderTerminate: () => handlers.end(id, false),
+    onPanResponderGrant: (event, gesture) => {
+      if (handlers.start(id)) {
+        handlers.move(id, pointerDy(event, gesture.dy));
+      }
+    },
+    onPanResponderMove: (event, gesture) => handlers.move(id, pointerDy(event, gesture.dy)),
+    onPanResponderRelease: () => {
+      startPageYRef.current = null;
+      handlers.end(id, true);
+    },
+    onPanResponderTerminate: () => {
+      startPageYRef.current = null;
+      handlers.end(id, false);
+    },
     onPanResponderTerminationRequest: () => false,
   })).current;
 
   return (
     <Animated.View
-      {...(enabled ? pan.panHandlers : null)}
-      onLayout={(event) => handlers.layout(id, { y: event.nativeEvent.layout.y, height: event.nativeEvent.layout.height })}
+      ref={rowRef}
+      {...pan.panHandlers}
+      onLayout={(event) => handlers.layout(id, event.nativeEvent.layout.height)}
       style={{
-        transform: [{ translateY: dragging ? dragY : shiftY }, { scale: dragging ? 1.02 : 1 }],
-        zIndex: dragging ? 10 : 0,
+        transform: [{ translateY }, { scale }],
+        zIndex: dragging || settle !== null ? 10 : 0,
         opacity: dragging ? 0.9 : 1,
         borderRadius: 8,
-        ...(dragging ? DRAG_SHADOW : null),
+        ...(dragging ? DRAG_SHADOW : NO_SHADOW),
       }}
     >
       {children}
@@ -457,8 +571,14 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
 
   // Order from the drop until the server confirms it, so the list never flashes back.
   const [localOrder, setLocalOrder] = useState<string[] | null>(null);
+  const [drag, setDrag] = useState<{ id: string; from: number; to: number; ids: string[]; pitch: number } | null>(null);
+  const [settle, setSettle] = useState<SettleState | null>(null);
   const listedBots = listQuery.data ?? [];
-  const bots = localOrder ? orderBots(listedBots, localOrder) : listedBots;
+  const bots = drag
+    ? orderBots(listedBots, drag.ids)
+    : localOrder
+      ? orderBots(listedBots, localOrder)
+      : listedBots;
   const unreadBriefings = briefingsQuery.data?.unread ?? 0;
   const openTodos = todosQuery.data?.todos ?? [];
   const urgentTodos = countUrgentTodos(openTodos);
@@ -540,49 +660,114 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
 
   // Drag to reorder.
   const reorderable = hoverMenu && bots.length > 1;
-  const [drag, setDrag] = useState<{ id: string; from: number; to: number } | null>(null);
-  const dragY = useRef(new Animated.Value(0)).current;
-  const framesRef = useRef(new Map<string, RowFrame>());
-  const dragRef = useRef<{ id: string; from: number; to: number; ids: string[]; frames: RowFrame[] } | null>(null);
+  const heightsRef = useRef(new Map<string, number>());
+  const rowCtrlRef = useRef(new Map<string, RowAnimation>());
+  const dragRef = useRef<{ id: string; from: number; to: number; ids: string[]; frames: RowFrame[]; dy: number } | null>(null);
+  const saveSeqRef = useRef(0);
+  const settleSeqRef = useRef(0);
   const suppressClickRef = useRef(false);
 
+  // Drop deleted bot heights so stale entries do not accumulate.
+  useEffect(() => {
+    const liveIds = new Set(listedBots.map((bot) => bot.id));
+    for (const id of heightsRef.current.keys()) {
+      if (!liveIds.has(id)) heightsRef.current.delete(id);
+    }
+  }, [listedBots]);
+
+  // Cancel cleanly if reorderability drops or the dragged/listed set changes mid-drag.
+  useEffect(() => {
+    const active = dragRef.current;
+    if (!active) return;
+    const liveIds = new Set(listedBots.map((bot) => bot.id));
+    if (!reorderable || !liveIds.has(active.id) || listedBots.length !== active.ids.length) {
+      dragImpl.current.end(active.id, false);
+    }
+  }, [listedBots, reorderable]);
+
+  const dragActive = drag !== null;
+  useEffect(() => {
+    if (!dragActive) return;
+    const unlock = setDocumentDragLock(true);
+    const unlisten = listenDragCancel((commit) => {
+      const active = dragRef.current;
+      if (active) dragImpl.current.end(active.id, commit);
+    });
+    return () => {
+      unlisten();
+      unlock();
+    };
+  }, [dragActive]);
+
   async function saveOrder(ids: string[]) {
+    const seq = ++saveSeqRef.current;
     try {
+      await queryClient.cancelQueries({ queryKey: petsListQueryKey(host.id) });
       const res = await call({ op: "reorder", ids });
+      if (seq !== saveSeqRef.current) return;
       if (res.error || !res.pets) throw new Error(res.error || "Could not save the bot order.");
+      await queryClient.cancelQueries({ queryKey: petsListQueryKey(host.id) });
+      if (seq !== saveSeqRef.current) return;
       queryClient.setQueryData<Pet[]>(petsListQueryKey(host.id), res.pets);
     } catch (err) {
+      if (seq !== saveSeqRef.current) return;
       const code = err instanceof Error ? err.message : "";
       setError(errorMessages[code] || "Could not save the bot order.");
       void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL);
     } finally {
-      setLocalOrder((current) => (current === ids ? null : current));
+      if (seq === saveSeqRef.current) {
+        setLocalOrder((current) => (current === ids ? null : current));
+      }
     }
   }
 
   const dragImpl = useRef<DragHandlers>(null as unknown as DragHandlers);
   dragImpl.current = {
-    layout(id, frame) {
-      framesRef.current.set(id, frame);
+    layout(id, height) {
+      if (Number.isFinite(height) && height > 0) heightsRef.current.set(id, height);
+    },
+    registerRow(id, anim) {
+      if (anim) rowCtrlRef.current.set(id, anim);
+      else rowCtrlRef.current.delete(id);
+    },
+    settled(seq) {
+      setSettle((current) => (current && current.seq === seq ? null : current));
     },
     start(id) {
       const ids = bots.map((bot) => bot.id);
       const from = ids.indexOf(id);
-      const frames = ids.map((botId) => framesRef.current.get(botId));
-      if (from < 0 || frames.some((frame) => !frame)) return;
-      dragRef.current = { id, from, to: from, ids, frames: frames as RowFrame[] };
-      dragY.setValue(0);
-      setDrag({ id, from, to: from });
+      if (from < 0) return false;
+      const heights = new Map<string, number>();
+      for (const botId of ids) {
+        const h = heightsRef.current.get(botId) ?? readElementHeight(rowCtrlRef.current.get(botId)?.node);
+        if (h !== null && h > 0) {
+          heightsRef.current.set(botId, h);
+          heights.set(botId, h);
+        }
+      }
+      const frames = buildRowFrames(ids, heights, ROW_GAP);
+      if (!frames) return false;
+      for (const ctrl of rowCtrlRef.current.values()) {
+        ctrl.translateY.stopAnimation();
+        ctrl.translateY.setValue(0);
+        ctrl.scale.stopAnimation();
+        ctrl.scale.setValue(1);
+      }
+      setSettle(null);
+      dragRef.current = { id, from, to: from, ids, frames, dy: 0 };
+      setDrag({ id, from, to: from, ids, pitch: frames[from].height + ROW_GAP });
+      return true;
     },
     move(id, rawDy) {
       const current = dragRef.current;
       if (!current || current.id !== id) return;
       const dy = clampDragOffset(current.frames, current.from, rawDy);
-      dragY.setValue(dy);
+      current.dy = dy;
+      rowCtrlRef.current.get(id)?.translateY.setValue(dy);
       const to = dropIndex(current.frames, current.from, dy);
       if (to !== current.to) {
         current.to = to;
-        setDrag({ id, from: current.from, to });
+        setDrag((prev) => (prev && prev.id === id ? { ...prev, to } : prev));
       }
     },
     end(id, commit) {
@@ -592,17 +777,22 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
       // The mouseup's click comes next in this same task; swallow it so the row does not open.
       suppressClickRef.current = true;
       setTimeout(() => { suppressClickRef.current = false; }, 0);
-      if (commit && current.to !== current.from) {
-        const next = moveId(current.ids, current.from, current.to);
+      const to = commit ? current.to : current.from;
+      const offset = settleOffset(current.frames, current.from, to, current.dy);
+      if (commit && to !== current.from) {
+        const next = moveId(current.ids, current.from, to);
         setLocalOrder(next);
         queryClient.setQueryData<Pet[]>(petsListQueryKey(host.id), (cached) => cached && orderBots(cached, next));
         void saveOrder(next);
       }
       setDrag(null);
+      setSettle({ id, offset, seq: ++settleSeqRef.current });
     },
   };
   const dragHandlers = useMemo<DragHandlers>(() => ({
-    layout: (id, frame) => dragImpl.current.layout(id, frame),
+    layout: (id, height) => dragImpl.current.layout(id, height),
+    registerRow: (id, anim) => dragImpl.current.registerRow(id, anim),
+    settled: (seq) => dragImpl.current.settled(seq),
     start: (id) => dragImpl.current.start(id),
     move: (id, dy) => dragImpl.current.move(id, dy),
     end: (id, commit) => dragImpl.current.end(id, commit),
@@ -613,7 +803,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     clickBlockerRef.current();
     clickBlockerRef.current = node ? blockClicksWhile(node, () => suppressClickRef.current) : () => {};
   }, []);
-  const dragPitch = drag ? (framesRef.current.get(drag.id)?.height ?? 0) + ROW_GAP : 0;
+  const dragPitch = drag?.pitch ?? 0;
 
   const onOpen = useCallback((bot: Pet) => { void handlersRef.current.open(bot); }, []);
   const onMenu = useCallback((bot: Pet) => { handlersRef.current.menu(bot); }, []);
@@ -691,7 +881,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
               dragging={drag?.id === bot.id}
               dragActive={drag !== null}
               shift={drag ? rowShift(index, drag.from, drag.to, dragPitch) : 0}
-              dragY={dragY}
+              settle={settle?.id === bot.id ? settle : null}
               handlers={dragHandlers}
             >
               <BotRow
@@ -700,6 +890,8 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
                 theme={theme}
                 compact={layout.compact}
                 hoverMenu={hoverMenu}
+                dragging={drag?.id === bot.id}
+                dragActive={drag !== null}
                 busy={busyBotId === bot.id}
                 onOpen={onOpen}
                 onMenu={onMenu}

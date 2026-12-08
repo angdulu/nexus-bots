@@ -4,6 +4,27 @@
 /** A row's box inside the list, from `onLayout`. */
 export type RowFrame = { y: number; height: number };
 
+/**
+ * Computes resting row frames in display order from each row's measured height and `gap`.
+ * `onLayout` on web (ResizeObserver) does not fire when rows reorder without resizing, so
+ * positions are derived from the current `ids` order rather than cached `y` coordinates.
+ */
+export function buildRowFrames(
+  ids: readonly string[],
+  heights: ReadonlyMap<string, number>,
+  gap: number,
+): RowFrame[] | null {
+  const frames: RowFrame[] = [];
+  let y = 0;
+  for (const id of ids) {
+    const height = heights.get(id);
+    if (typeof height !== "number" || !Number.isFinite(height) || height <= 0) return null;
+    frames.push({ y, height });
+    y += height + gap;
+  }
+  return frames;
+}
+
 /** Keeps the dragged row inside the list: its top no higher than the first row's top, its bottom no lower than the last row's bottom. */
 export function clampDragOffset(frames: readonly RowFrame[], from: number, dy: number): number {
   const dragged = frames[from];
@@ -35,6 +56,17 @@ export function dropIndex(frames: readonly RowFrame[], from: number, dy: number)
     }
   });
   return best;
+}
+
+/**
+ * Remaining visual `translateY` offset for the dropped row right after the list reorders from
+ * `from` to `to`, so it settles smoothly from the release point with zero jump.
+ */
+export function settleOffset(frames: readonly RowFrame[], from: number, to: number, dy: number): number {
+  const source = frames[from];
+  const target = frames[to];
+  if (!source || !target) return 0;
+  return source.y + dy - target.y;
 }
 
 /** How far a non-dragged row slides to open the gap at `to`: one pitch (row + gap) up or down. */

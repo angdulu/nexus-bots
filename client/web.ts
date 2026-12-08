@@ -46,6 +46,69 @@ export function blockClicksWhile(node: unknown, shouldBlock: () => boolean): () 
   return () => target.removeEventListener?.("click", listener, true);
 }
 
+type DomBody = { style: { userSelect?: string; cursor?: string } };
+type DomWindow = {
+  addEventListener?: (type: string, listener: (event: unknown) => void, capture?: boolean) => void;
+  removeEventListener?: (type: string, listener: (event: unknown) => void, capture?: boolean) => void;
+};
+
+/** Disables text selection and shows the grabbing cursor across the document while a drag is active (web only). */
+export function setDocumentDragLock(active: boolean): () => void {
+  const body = (globalThis as { document?: { body?: DomBody } }).document?.body;
+  if (Platform.OS !== "web" || !active || !body?.style) return () => {};
+  const prevUserSelect = body.style.userSelect ?? "";
+  const prevCursor = body.style.cursor ?? "";
+  body.style.userSelect = "none";
+  body.style.cursor = "grabbing";
+  return () => {
+    body.style.userSelect = prevUserSelect;
+    body.style.cursor = prevCursor;
+  };
+}
+
+/**
+ * Safety net so a drag never gets stuck active on web if window loses focus, Escape is pressed,
+ * or a mouseup happens in a way PanResponder misses.
+ */
+export function listenDragCancel(onEnd: (commit: boolean) => void): () => void {
+  const win = (globalThis as { window?: DomWindow }).window;
+  if (Platform.OS !== "web" || !win?.addEventListener || !win.removeEventListener) return () => {};
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const onBlur = () => onEnd(false);
+  const onPointerCancel = () => onEnd(false);
+  const onKeyDown = (event: unknown) => {
+    const keyEvent = event as { key?: string; preventDefault?: () => void };
+    if (keyEvent?.key !== "Escape") return;
+    keyEvent.preventDefault?.();
+    onEnd(false);
+  };
+  const onMouseUp = () => {
+    if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = null;
+      onEnd(true);
+    }, 0);
+  };
+  win.addEventListener("blur", onBlur);
+  win.addEventListener("pointercancel", onPointerCancel);
+  win.addEventListener("keydown", onKeyDown, true);
+  win.addEventListener("mouseup", onMouseUp);
+  return () => {
+    if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+    win.removeEventListener?.("blur", onBlur);
+    win.removeEventListener?.("pointercancel", onPointerCancel);
+    win.removeEventListener?.("keydown", onKeyDown, true);
+    win.removeEventListener?.("mouseup", onMouseUp);
+  };
+}
+
+/** Reads an element's un-transformed layout height on web if available. */
+export function readElementHeight(node: unknown): number | null {
+  if (Platform.OS !== "web") return null;
+  const height = (node as { offsetHeight?: unknown } | null)?.offsetHeight;
+  return typeof height === "number" && Number.isFinite(height) && height > 0 ? height : null;
+}
+
 type ContextMenuEvent = { preventDefault?: () => void; stopPropagation?: () => void };
 
 /**

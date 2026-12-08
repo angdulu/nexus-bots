@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { createPetService } from "../index.server.ts";
 import { createPetStore } from "../server/store.ts";
 import { mergeBotOrder } from "../shared/pets.ts";
-import { clampDragOffset, dropIndex, moveId, rowShift } from "../client/reorder.ts";
+import { buildRowFrames, clampDragOffset, dropIndex, moveId, rowShift, settleOffset } from "../client/reorder.ts";
 
 const A = "aaaaaaaa-0000-4000-8000-000000000001";
 const B = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -138,4 +138,100 @@ test("moveId moves one id and leaves out-of-range moves alone", () => {
   assert.deepEqual(moveId([A, B, C], 2, 0), [C, A, B]);
   assert.deepEqual(moveId([A, B, C], 1, 1), [A, B, C]);
   assert.deepEqual(moveId([A, B, C], 3, 0), [A, B, C]);
+});
+
+test("buildRowFrames computes resting frames from current order, heights, and gap", () => {
+  const heights = new Map([[A, 52], [B, 60], [C, 52]]);
+  assert.deepEqual(buildRowFrames([A, B, C], heights, 2), [
+    { y: 0, height: 52 },
+    { y: 54, height: 60 },
+    { y: 116, height: 52 },
+  ]);
+  assert.equal(buildRowFrames([A, D], heights, 2), null, "missing height returns null");
+  assert.equal(buildRowFrames([A], new Map([[A, 0]]), 2), null, "non-positive height returns null");
+});
+
+test("regression: repeated drags in both directions recompute frames without stale onLayout y", () => {
+  const heights = new Map([[A, 52], [B, 52]]);
+  let order = [A, B];
+
+  // Drag 1: Neon (index 1) dragged up into slot 0.
+  let f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  let dy = clampDragOffset(f, 1, -120);
+  assert.equal(dy, -54);
+  assert.equal(dropIndex(f, 1, dy), 0);
+  order = moveId(order, 1, 0);
+  assert.deepEqual(order, [B, A]);
+
+  // Drag 2: Neon (now index 0) dragged down into slot 1; must not clamp to -54 (above list).
+  f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  dy = clampDragOffset(f, 0, 40);
+  assert.equal(dy, 40);
+  assert.equal(dropIndex(f, 0, dy), 1);
+  order = moveId(order, 0, 1);
+  assert.deepEqual(order, [A, B]);
+
+  // Drag 3 & 4: Opus down, then Opus back up.
+  f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  dy = clampDragOffset(f, 0, 100);
+  assert.equal(dy, 54);
+  assert.equal(dropIndex(f, 0, dy), 1);
+  order = moveId(order, 0, 1);
+  assert.deepEqual(order, [B, A]);
+
+  f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  dy = clampDragOffset(f, 1, -40);
+  assert.equal(dy, -40);
+  assert.equal(dropIndex(f, 1, dy), 0);
+  order = moveId(order, 1, 0);
+  assert.deepEqual(order, [A, B]);
+});
+
+test("regression: repeated multi-bot drags across three rows stay bounded and accurate", () => {
+  const heights = new Map([[A, 52], [B, 52], [C, 52]]);
+  let order = [A, B, C];
+
+  // A: 0 -> 2
+  let f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  let dy = clampDragOffset(f, 0, 500);
+  assert.equal(dy, 108);
+  assert.equal(dropIndex(f, 0, dy), 2);
+  order = moveId(order, 0, 2);
+  assert.deepEqual(order, [B, C, A]);
+
+  // A: 2 -> 1
+  f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  dy = clampDragOffset(f, 2, -54);
+  assert.equal(dy, -54);
+  assert.equal(dropIndex(f, 2, dy), 1);
+  order = moveId(order, 2, 1);
+  assert.deepEqual(order, [B, A, C]);
+
+  // A: 1 -> 0
+  f = buildRowFrames(order, heights, 2);
+  assert.ok(f);
+  dy = clampDragOffset(f, 1, -200);
+  assert.equal(dy, -54);
+  assert.equal(dropIndex(f, 1, dy), 0);
+  order = moveId(order, 1, 0);
+  assert.deepEqual(order, [A, B, C]);
+});
+
+test("settleOffset computes zero-jump remaining offset to target slot", () => {
+  // Neon (index 1, y=54) dragged up -35 into slot 0 (y=0) -> visual y=19, offset +19 from slot 0.
+  assert.equal(settleOffset(frames, 1, 0, -35), 19);
+  // Opus (index 0, y=0) dragged down +40 into slot 1 (y=54) -> visual y=40, offset -14 from slot 1.
+  assert.equal(settleOffset(frames, 0, 1, 40), -14);
+  // Exact full-pitch drag has zero remaining offset.
+  assert.equal(settleOffset(frames, 1, 0, -54), 0);
+  // Cancelled or short drag returns dy so it eases back to its origin.
+  assert.equal(settleOffset(frames, 1, 1, -15), -15);
+  // Out-of-bounds indices return 0.
+  assert.equal(settleOffset(frames, 5, 0, 10), 0);
 });
