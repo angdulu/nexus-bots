@@ -23,6 +23,8 @@ export const briefingsRpc = defineRpc({
   input: z.discriminatedUnion("op", [
     z.object({ op: z.literal("list") }),
     z.object({ op: z.literal("read"), id: briefingId }),
+    z.object({ op: z.literal("unread"), id: briefingId }),
+    z.object({ op: z.literal("delete"), id: briefingId }),
     z.object({ op: z.literal("readAll") }),
   ]),
   output: z.object({

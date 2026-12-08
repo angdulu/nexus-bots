@@ -480,6 +480,16 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           if (changed) notifyBriefings();
           return { item, unread };
         }
+        case "unread": {
+          const { item, unread, changed } = await inbox.markUnread(input.id);
+          if (changed) notifyBriefings();
+          return { item, unread };
+        }
+        case "delete": {
+          const { unread, changed } = await inbox.remove(input.id);
+          if (changed) notifyBriefings();
+          return { unread };
+        }
         case "readAll": {
           const { unread, changed } = await inbox.markAllRead();
           if (changed) notifyBriefings();

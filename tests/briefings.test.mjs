@@ -142,3 +142,51 @@ test("corrupt inbox.json is renamed to inbox.json.corrupt-<timestamp> and inbox 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("briefings RPC marks items unread and deletes them atomically, notifying only on change", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-briefings-unread-"));
+  let clock = Date.parse("2026-12-08T09:00:00.000Z");
+  const service = createPetService(Promise.resolve(dir), { now: () => clock });
+  try {
+    let changeCount = 0;
+    const unsubscribe = service.subscribeBriefings(async () => { changeCount += 1; });
+    const notifications = { async send() { return { status: "sent", notificationId: "n1" }; } };
+    const paseo = {
+      workspaces: { async list() { return { entries: [], pageInfo: { nextCursor: null } }; } },
+      agents: { async list() { return { entries: [], pageInfo: { nextCursor: null } }; } },
+    };
+    await service.handleNotify({ title: "Older", body: "One" }, paseo, notifications);
+    clock += 60_000;
+    await service.handleNotify({ title: "Newer", body: "Two", channel: "alerts" }, paseo, notifications);
+    const run = async (input) => briefingsRpc.output.parse(await service.handleBriefings(briefingsRpc.input.parse(input)));
+
+    const [newer, older] = (await run({ op: "list" })).items;
+    await run({ op: "readAll" });
+    const events = changeCount;
+
+    const unread = await run({ op: "unread", id: older.id });
+    assert.equal(unread.item.read, false);
+    assert.equal(unread.unread, 1);
+    assert.equal(changeCount, events + 1);
+    // Already unread: no write, no event.
+    assert.equal((await run({ op: "unread", id: older.id })).unread, 1);
+    assert.equal(changeCount, events + 1);
+    assert.deepEqual(await service.handleBriefings({ op: "unread", id: "missing-id" }), { error: "BRIEFING_NOT_FOUND" });
+
+    const deleted = await run({ op: "delete", id: newer.id });
+    assert.deepEqual(deleted, { unread: 1 });
+    assert.equal(changeCount, events + 2);
+    const onDisk = JSON.parse(await readFile(join(dir, "inbox.json"), "utf8"));
+    assert.deepEqual(onDisk.map((item) => item.title), ["Older"]);
+    assert.equal(onDisk[0].read, false);
+    assert.equal((await readdir(dir)).includes("inbox.json.tmp"), false);
+    // Deleting again is a no-op without an event.
+    assert.deepEqual(await run({ op: "delete", id: newer.id }), { unread: 1 });
+    assert.equal(changeCount, events + 2);
+
+    unsubscribe();
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -128,6 +128,25 @@ export function createInboxStore(root: string, options?: { now?: () => number })
       return { item, unread: countUnread(items), changed: true };
     }),
 
+    markUnread: (id: string) => serialized(async () => {
+      const items = prune(await read(), now());
+      const item = items.find((entry) => entry.id === id);
+      if (!item) throw new Error("BRIEFING_NOT_FOUND");
+      if (!item.read) return { item, unread: countUnread(items), changed: false };
+      item.read = false;
+      await save(items);
+      return { item, unread: countUnread(items), changed: true };
+    }),
+
+    /** Removes the entry. Deleting one that is already gone is a no-op, not an error. */
+    remove: (id: string) => serialized(async () => {
+      const items = prune(await read(), now());
+      const kept = items.filter((entry) => entry.id !== id);
+      const changed = kept.length !== items.length;
+      if (changed) await save(kept);
+      return { unread: countUnread(kept), changed };
+    }),
+
     markAllRead: () => serialized(async () => {
       const items = prune(await read(), now());
       let changed = false;
