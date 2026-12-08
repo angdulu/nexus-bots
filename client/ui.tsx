@@ -107,7 +107,7 @@ export function Label({ theme, children, muted, strong, size = "body", numberOfL
 export function StatusBanner({ theme, text }: { theme: Theme; text?: string }) {
   if (!text) return null;
   return (
-    <View style={{ padding: 8, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface1 }}>
+    <View style={{ padding: 12, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface1 }}>
       <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{text}</Label>
     </View>
   );
