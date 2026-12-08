@@ -367,6 +367,35 @@ export function createTodoStore(file: string, options: TodoStoreOptions = {}) {
       }, lockOpts);
     },
 
+    /** Re-inserts deleted completed entries under the file lock (for delete undo). */
+    async restore(items: readonly Todo[]) {
+      return await withTodoLock(file, async () => {
+        const store = await readStore();
+        const existingIds = new Set(store.todos.map((item) => String(item.id)));
+        const fallbackDoneAt = new Date(now()).toISOString();
+        let restored = 0;
+        for (const item of items) {
+          const id = String(item.id ?? "").trim();
+          if (!id || existingIds.has(id)) continue;
+          const record: StoredTodoRecord = {
+            id,
+            title: normalizeTitle(item.title),
+            due: normalizeDue(item.due),
+            note: normalizeNote(item.note),
+            createdAt: typeof item.createdAt === "string" && item.createdAt ? item.createdAt : fallbackDoneAt,
+            doneAt: typeof item.doneAt === "string" && item.doneAt ? item.doneAt : fallbackDoneAt,
+            discordEventId: typeof item.discordEventId === "string" && item.discordEventId ? item.discordEventId : null,
+          };
+          store.todos.push(record);
+          existingIds.add(id);
+          restored += 1;
+        }
+        if (restored > 0) await writeStoreAtomic(store.todos);
+        const openTodos = store.todos.map(toPublicTodo).filter((item) => !item.doneAt);
+        return { restored, urgentCount: countUrgentTodos(openTodos, now()) };
+      }, lockOpts);
+    },
+
     async update(id: string, patch: TodoUpdateInput) {
       const key = String(id ?? "").trim();
       if (!key) throw new Error("INVALID_TODO_INPUT");

@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   briefingChanges,
@@ -10,9 +10,12 @@ import {
   briefingsRpc,
   formatBriefingClockKst,
   formatBriefingDayLabel,
+  formatBriefingTimeKst,
   groupBriefingsByDay,
-  withBriefingUnread,
-  withoutBriefing,
+  withBriefingRestored,
+  withBriefingTrashed,
+  withEmptyTrash,
+  withoutTrashedBriefing,
   type Briefing,
 } from "../shared/briefings";
 import {
@@ -30,6 +33,7 @@ import { NO_CANCEL, useLiveInvalidate } from "./live";
 
 export type BriefingsData = {
   items: Briefing[];
+  trash: Briefing[];
   unread: number;
 };
 
@@ -46,8 +50,9 @@ const ROW_PAD_X = 12;
 
 type BriefingActions = {
   onOpen(id: string): void;
-  onToggleRead(item: Briefing): void;
   onDelete(id: string): void;
+  onRestore(id: string): void;
+  onPurge(id: string): void;
 };
 
 const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable, selected, actions }: {
@@ -90,7 +95,7 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable,
           {!item.read && <View accessible={false} style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: theme.colors.accent }} />}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ ...row, gap: 8, paddingRight: hovered ? 56 : 0 }}>
+          <View style={{ ...row, gap: 8, paddingRight: hovered ? 32 : 0 }}>
             <Text
               numberOfLines={1}
               style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: item.read ? "400" : "600" }}
@@ -104,33 +109,111 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable,
           ) : null}
         </View>
       </Pressable>
-      {/* Siblings of the row's button (web cannot nest buttons), level with the title line. */}
+      {/* Sibling of the row's button (web cannot nest buttons), level with the title line. */}
       {hovered && (
         <View style={{ ...row, gap: 2, position: "absolute", top: 6, right: 8 }}>
-          <RowIconButton
-            theme={theme}
-            icon={item.read ? "Mail" : "MailOpen"}
-            label={item.read ? "Mark unread" : "Mark read"}
-            onPress={() => actions.onToggleRead(item)}
-          />
-          <RowIconButton theme={theme} icon="Trash2" label="Delete" onPress={() => actions.onDelete(item.id)} />
+          <RowIconButton theme={theme} icon="Trash2" label={`Delete ${item.title}`} onPress={() => actions.onDelete(item.id)} />
         </View>
       )}
     </View>
   );
 });
 
-function BriefingDetail({ item, theme, compact, onBack, actions }: {
+const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selected, busy, actions }: {
+  item: Briefing;
+  theme: Theme;
+  compact: boolean;
+  hoverable: boolean;
+  selected: boolean;
+  busy: boolean;
+  actions: BriefingActions;
+}) {
+  const { hovered, hoverProps } = useRowHover(hoverable);
+  const showActions = !hoverable || hovered;
+  const deletedTime = formatBriefingTimeKst(item.deletedAt ?? item.ts);
+  const preview = briefingPreview(item.body);
+  const secondary = `${item.channel ? `#${item.channel}${preview ? " · " : ""}` : ""}${preview}`;
+  return (
+    <View
+      {...hoverProps}
+      style={{
+        borderRadius: ROW_RADIUS,
+        marginBottom: compact ? 4 : 2,
+        backgroundColor: selected ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        accessibilityLabel={`${item.title}${deletedTime ? `, deleted ${deletedTime}` : ""}`}
+        onPress={() => actions.onOpen(item.id)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          paddingVertical: 8,
+          paddingHorizontal: ROW_PAD_X,
+          borderRadius: ROW_RADIUS,
+          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+        })}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <View style={{ ...row, gap: 8, paddingRight: showActions ? (compact ? 72 : 56) : 0 }}>
+            <Text
+              numberOfLines={1}
+              style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: "400" }}
+            >
+              {item.title}
+            </Text>
+            {deletedTime && !showActions ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{deletedTime}</Text>
+            ) : null}
+          </View>
+          {secondary ? (
+            <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 }}>{secondary}</Text>
+          ) : null}
+        </View>
+      </Pressable>
+      {showActions && (
+        <View style={{ ...row, gap: 2, position: "absolute", top: compact ? 4 : 6, right: 8 }}>
+          <RowIconButton
+            theme={theme}
+            compact={compact}
+            icon="RotateCcw"
+            label={`Restore ${item.title}`}
+            disabled={busy}
+            onPress={() => actions.onRestore(item.id)}
+          />
+          <RowIconButton
+            theme={theme}
+            compact={compact}
+            icon="Trash2"
+            label={`Delete permanently ${item.title}`}
+            color={theme.colors.statusDanger}
+            disabled={busy}
+            onPress={() => actions.onPurge(item.id)}
+          />
+        </View>
+      )}
+    </View>
+  );
+});
+
+function BriefingDetail({ item, theme, compact, onBack, backLabel, actions }: {
   item: Briefing;
   theme: Theme;
   compact: boolean;
   /** Compact layouts only: on Mac the list stays beside the detail. */
   onBack?: () => void;
+  backLabel?: string;
   actions: BriefingActions;
 }) {
+  const trashed = Boolean(item.deletedAt);
   const day = formatBriefingDayLabel(briefingDayKst(item.ts));
   const time = formatBriefingClockKst(item.ts);
-  const meta = [day, time, item.channel ? `#${item.channel}` : ""].filter(Boolean).join(" · ");
+  const meta = trashed
+    ? [`Deleted ${formatBriefingTimeKst(item.deletedAt!)}`, item.channel ? `#${item.channel}` : ""].filter(Boolean).join(" · ")
+    : [day, time, item.channel ? `#${item.channel}` : ""].filter(Boolean).join(" · ");
   return (
     <ScrollView
       key={`detail-${item.id}`}
@@ -140,7 +223,7 @@ function BriefingDetail({ item, theme, compact, onBack, actions }: {
       <View style={{ width: "100%", maxWidth: 680, alignSelf: "center", gap: 6 }}>
         {onBack && (
           <View style={{ flexDirection: "row", marginLeft: -4, marginBottom: 8 }}>
-            <TextAction theme={theme} icon="ChevronLeft" label="Briefings" color={theme.colors.foregroundMuted} onPress={onBack} />
+            <TextAction theme={theme} icon="ChevronLeft" label={backLabel || "Briefings"} color={theme.colors.foregroundMuted} onPress={onBack} />
           </View>
         )}
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
@@ -148,14 +231,14 @@ function BriefingDetail({ item, theme, compact, onBack, actions }: {
             {item.title}
           </Text>
           <View style={{ ...row, gap: 2, marginTop: compact ? -2 : 1 }}>
-            <RowIconButton
-              theme={theme}
-              compact={compact}
-              icon={item.read ? "Mail" : "MailOpen"}
-              label={item.read ? "Mark unread" : "Mark read"}
-              onPress={() => actions.onToggleRead(item)}
-            />
-            <RowIconButton theme={theme} compact={compact} icon="Trash2" label="Delete" onPress={() => actions.onDelete(item.id)} />
+            {trashed ? (
+              <>
+                <RowIconButton theme={theme} compact={compact} icon="RotateCcw" label="Restore" onPress={() => actions.onRestore(item.id)} />
+                <RowIconButton theme={theme} compact={compact} icon="Trash2" label="Delete permanently" color={theme.colors.statusDanger} onPress={() => actions.onPurge(item.id)} />
+              </>
+            ) : (
+              <RowIconButton theme={theme} compact={compact} icon="Trash2" label="Delete" onPress={() => actions.onDelete(item.id)} />
+            )}
           </View>
         </View>
         {meta ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{meta}</Text> : null}
@@ -183,20 +266,28 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
   const queryKey = briefingsQueryKey(host.id);
 
   const targetId = params.id?.trim() || "";
+  const [viewTrash, setViewTrash] = useState(false);
   const [openId, setOpenId] = useState<string | null>(targetId || null);
   const [actionError, setActionError] = useState("");
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
   const autoReadRef = useRef("");
-  const openIdRef = useRef(openId);
-  openIdRef.current = openId;
+
+  useEffect(() => {
+    if (!confirmEmpty) return;
+    const timer = setTimeout(() => setConfirmEmpty(false), 3000);
+    return () => clearTimeout(timer);
+  }, [confirmEmpty]);
 
   const listQuery = useQuery<BriefingsData>({
     queryKey,
     queryFn: async () => {
       const res = await call({ op: "list" });
       if (res.error) throw new Error(res.error);
-      return { items: res.items ?? [], unread: res.unread ?? 0 };
+      return { items: res.items ?? [], trash: res.trash ?? [], unread: res.unread ?? 0 };
     },
   });
+
+  const refresh = () => void queryClient.invalidateQueries({ queryKey }, NO_CANCEL);
 
   const readMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -214,12 +305,13 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
           changed = true;
           return { ...item, read: true };
         });
-        return changed ? { items, unread: Math.max(0, current.unread - 1) } : current;
+        return changed ? { ...current, items, unread: Math.max(0, current.unread - 1) } : current;
       });
     },
     onError: (err) => {
+      autoReadRef.current = "";
       setActionError(err instanceof Error ? err.message : "Could not mark the briefing read.");
-      void queryClient.invalidateQueries({ queryKey }, NO_CANCEL);
+      refresh();
     },
   });
 
@@ -232,52 +324,14 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
     onMutate: () => {
       setActionError("");
       queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && {
+        ...current,
         items: current.items.map((item) => (item.read ? item : { ...item, read: true })),
         unread: 0,
       });
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : "Could not mark all briefings read.");
-      void queryClient.invalidateQueries({ queryKey }, NO_CANCEL);
-    },
-  });
-
-  const items = listQuery.data?.items ?? [];
-  const unread = listQuery.data?.unread ?? 0;
-  const openItem = openId ? items.find((item) => item.id === openId) : undefined;
-
-  // Deep link (notification tap): open the target and refresh in case it just arrived.
-  useEffect(() => {
-    if (!targetId) return;
-    setOpenId(targetId);
-    autoReadRef.current = "";
-    void queryClient.invalidateQueries({ queryKey }, NO_CANCEL);
-  }, [targetId]);
-
-  // Opening a briefing marks it read (once per open).
-  useEffect(() => {
-    if (!openItem || openItem.read || autoReadRef.current === openItem.id) return;
-    autoReadRef.current = openItem.id;
-    readMutation.mutate(openItem.id);
-  }, [openItem?.id, openItem?.read]);
-
-  const unreadMutation = useMutation({
-    mutationFn: async (id: string) => {
-      const res = await call({ op: "unread", id });
-      if (res.error) throw new Error(res.error);
-      return res;
-    },
-    onMutate: (id) => {
-      setActionError("");
-      // An open briefing stays unread while it stays open (the open-marks-read effect already ran
-      // for it); any other one is marked read again the next time it is opened.
-      if (openIdRef.current === id) autoReadRef.current = id;
-      else if (autoReadRef.current === id) autoReadRef.current = "";
-      queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && withBriefingUnread(current, id));
-    },
-    onError: (err) => {
-      setActionError(err instanceof Error ? err.message : "Could not mark the briefing unread.");
-      void queryClient.invalidateQueries({ queryKey }, NO_CANCEL);
+      refresh();
     },
   });
 
@@ -290,21 +344,112 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
     onMutate: (id) => {
       setActionError("");
       setOpenId((current) => (current === id ? null : current));
-      queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && withoutBriefing(current, id));
+      queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && withBriefingTrashed(current, id));
     },
+    onSuccess: refresh,
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : "Could not delete the briefing.");
-      void queryClient.invalidateQueries({ queryKey }, NO_CANCEL);
+      refresh();
     },
   });
 
+  const restoreMutation = useMutation({
+    mutationFn: async (id: string) => {
+      const res = await call({ op: "restore", id });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: (id) => {
+      setActionError("");
+      setOpenId((current) => (current === id ? null : current));
+      queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && withBriefingRestored(current, id));
+    },
+    onSuccess: refresh,
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "Could not restore the briefing.");
+      refresh();
+    },
+  });
+
+  const purgeMutation = useMutation({
+    mutationFn: async (id: string) => {
+      const res = await call({ op: "purge", id });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: (id) => {
+      setActionError("");
+      setOpenId((current) => (current === id ? null : current));
+      queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && withoutTrashedBriefing(current, id));
+    },
+    onSuccess: refresh,
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "Could not delete the briefing permanently.");
+      refresh();
+    },
+  });
+
+  const emptyTrashMutation = useMutation({
+    mutationFn: async () => {
+      const res = await call({ op: "emptyTrash" });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: () => {
+      setActionError("");
+      if (viewTrash) setOpenId(null);
+      queryClient.setQueryData<BriefingsData>(queryKey, (current) => current && withEmptyTrash(current));
+    },
+    onSuccess: refresh,
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "Could not empty Trash.");
+      refresh();
+    },
+  });
+
+  const items = listQuery.data?.items ?? [];
+  const trash = listQuery.data?.trash ?? [];
+  const unread = listQuery.data?.unread ?? 0;
+  const activeOpenItem = !viewTrash && openId ? items.find((item) => item.id === openId) : undefined;
+  const trashOpenItem = viewTrash && openId ? trash.find((item) => item.id === openId) : undefined;
+  const openItem = activeOpenItem ?? trashOpenItem;
+
+  // Deep link (notification tap): open the target in the inbox and refresh in case it just arrived.
+  useEffect(() => {
+    if (!targetId) return;
+    setViewTrash(false);
+    setOpenId(targetId);
+    autoReadRef.current = "";
+    refresh();
+  }, [targetId]);
+
+  // Opening an active briefing marks it read on both Mac two-pane and iPhone detail.
+  useEffect(() => {
+    if (!activeOpenItem) {
+      if (!openId) autoReadRef.current = "";
+      return;
+    }
+    if (activeOpenItem.read || autoReadRef.current === activeOpenItem.id) return;
+    autoReadRef.current = activeOpenItem.id;
+    readMutation.mutate(activeOpenItem.id);
+  }, [activeOpenItem?.id, activeOpenItem?.read, openId]);
+
   // Stable, so memoized rows skip re-rendering when the screen does.
-  const mutationsRef = useRef({ read: readMutation.mutate, unread: unreadMutation.mutate, remove: deleteMutation.mutate });
-  mutationsRef.current = { read: readMutation.mutate, unread: unreadMutation.mutate, remove: deleteMutation.mutate };
+  const mutationsRef = useRef({
+    remove: deleteMutation.mutate,
+    restore: restoreMutation.mutate,
+    purge: purgeMutation.mutate,
+  });
+  mutationsRef.current = {
+    remove: deleteMutation.mutate,
+    restore: restoreMutation.mutate,
+    purge: purgeMutation.mutate,
+  };
   const actions = useMemo<BriefingActions>(() => ({
     onOpen: (id) => setOpenId(id),
-    onToggleRead: (item) => (item.read ? mutationsRef.current.unread(item.id) : mutationsRef.current.read(item.id)),
     onDelete: (id) => mutationsRef.current.remove(id),
+    onRestore: (id) => mutationsRef.current.restore(id),
+    onPurge: (id) => mutationsRef.current.purge(id),
   }), []);
 
   const queryError = listQuery.error instanceof Error ? listQuery.error.message : "";
@@ -317,74 +462,190 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
     return (
       <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
         <BriefingsLiveSync queryKey={queryKey} />
-        <BriefingDetail item={openItem} theme={theme} compact onBack={() => setOpenId(null)} actions={actions} />
+        <BriefingDetail
+          item={openItem}
+          theme={theme}
+          compact
+          backLabel={viewTrash ? "Trash" : "Briefings"}
+          onBack={() => {
+            autoReadRef.current = "";
+            setOpenId(null);
+          }}
+          actions={actions}
+        />
       </View>
     );
   }
 
   const sections = groupBriefingsByDay(items);
+  const trashBusy = restoreMutation.isPending || purgeMutation.isPending || emptyTrashMutation.isPending;
+
   const list = (
     <ScrollView
-      key="list"
+      key={viewTrash ? "trash" : "list"}
       style={{ flex: 1 }}
       contentContainerStyle={{ paddingHorizontal: twoPane ? 8 : 12, paddingTop: twoPane ? 8 : 16, paddingBottom: 24, flexGrow: 1 }}
     >
       <View style={{ width: "100%", maxWidth: 720, alignSelf: "center" }}>
-        {items.length > 0 && (
-          <View style={{ ...row, justifyContent: "space-between", minHeight: 32, paddingHorizontal: ROW_PAD_X }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
-              {unread > 0 ? `${unread} unread` : "All caught up"}
+        {viewTrash ? (
+          <>
+            <View style={{ ...row, justifyContent: "space-between", minHeight: 32, paddingHorizontal: ROW_PAD_X }}>
+              <View style={{ marginLeft: -4 }}>
+                <TextAction
+                  theme={theme}
+                  icon="ChevronLeft"
+                  label="Briefings"
+                  color={theme.colors.foregroundMuted}
+                  onPress={() => {
+                    setConfirmEmpty(false);
+                    setOpenId(null);
+                    setViewTrash(false);
+                  }}
+                />
+              </View>
+              {trash.length > 0 && (
+                <TextAction
+                  theme={theme}
+                  label={confirmEmpty ? `Empty ${trash.length} in Trash?` : "Empty Trash"}
+                  color={confirmEmpty ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+                  busy={emptyTrashMutation.isPending}
+                  onPress={() => {
+                    if (!confirmEmpty) { setConfirmEmpty(true); return; }
+                    setConfirmEmpty(false);
+                    emptyTrashMutation.mutate();
+                  }}
+                />
+              )}
+            </View>
+
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingHorizontal: ROW_PAD_X, paddingTop: 4, paddingBottom: 10 }}>
+              Deleted briefings are permanently removed after 30 days.
             </Text>
-            {unread > 0 && (
-              <TextAction
-                theme={theme}
-                icon="CheckCheck"
-                label="Mark all read"
-                busy={readAllMutation.isPending}
-                onPress={() => readAllMutation.mutate()}
-              />
+
+            {errorText !== "" && (
+              <View style={{ paddingVertical: 8 }}>
+                <StatusBanner theme={theme} text={errorText} />
+              </View>
             )}
-          </View>
-        )}
 
-        {errorText !== "" && (
-          <View style={{ paddingVertical: 8 }}>
-            <StatusBanner theme={theme} text={errorText} />
-          </View>
-        )}
-
-        {listQuery.isPending ? (
-          <LoadingState theme={theme} label="Loading briefings…" />
-        ) : items.length === 0 ? (
-          <EmptyState theme={theme} icon="Inbox" title="No briefings yet" hint="Summaries and alerts sent to Paseo will show up here." />
-        ) : (
-          sections.map((section, sectionIndex) => (
-            <View key={section.day || `s${sectionIndex}`}>
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: 14,
-                  fontWeight: "500",
-                  paddingHorizontal: ROW_PAD_X,
-                  marginTop: sectionIndex === 0 ? 8 : 16,
-                  marginBottom: 8,
-                }}
-              >
-                {section.label}
-              </Text>
-              {section.items.map((item) => (
-                <BriefingRow
+            {listQuery.isPending ? (
+              <LoadingState theme={theme} label="Loading Trash…" />
+            ) : trash.length === 0 ? (
+              <EmptyState theme={theme} icon="Trash2" title="Trash is empty" hint="Deleted briefings stay here for 30 days." />
+            ) : (
+              trash.map((item) => (
+                <TrashRow
                   key={item.id}
                   item={item}
                   theme={theme}
                   compact={layout.compact}
                   hoverable={hoverable}
                   selected={twoPane && item.id === openItem?.id}
+                  busy={trashBusy}
                   actions={actions}
                 />
-              ))}
-            </View>
-          ))
+              ))
+            )}
+          </>
+        ) : (
+          <>
+            {items.length > 0 && (
+              <View style={{ ...row, justifyContent: "space-between", minHeight: 32, paddingHorizontal: ROW_PAD_X }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
+                  {unread > 0 ? `${unread} unread` : "All caught up"}
+                </Text>
+                {unread > 0 && (
+                  <TextAction
+                    theme={theme}
+                    icon="CheckCheck"
+                    label="Mark all read"
+                    busy={readAllMutation.isPending}
+                    onPress={() => readAllMutation.mutate()}
+                  />
+                )}
+              </View>
+            )}
+
+            {errorText !== "" && (
+              <View style={{ paddingVertical: 8 }}>
+                <StatusBanner theme={theme} text={errorText} />
+              </View>
+            )}
+
+            {listQuery.isPending ? (
+              <LoadingState theme={theme} label="Loading briefings…" />
+            ) : items.length === 0 ? (
+              <EmptyState theme={theme} icon="Inbox" title="No briefings yet" hint="Summaries and alerts sent to Paseo will show up here." />
+            ) : (
+              sections.map((section, sectionIndex) => (
+                <View key={section.day || `s${sectionIndex}`}>
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 14,
+                      fontWeight: "500",
+                      paddingHorizontal: ROW_PAD_X,
+                      marginTop: sectionIndex === 0 ? 8 : 16,
+                      marginBottom: 8,
+                    }}
+                  >
+                    {section.label}
+                  </Text>
+                  {section.items.map((item) => (
+                    <BriefingRow
+                      key={item.id}
+                      item={item}
+                      theme={theme}
+                      compact={layout.compact}
+                      hoverable={hoverable}
+                      selected={twoPane && item.id === openItem?.id}
+                      actions={actions}
+                    />
+                  ))}
+                </View>
+              ))
+            )}
+
+            {!listQuery.isPending && (
+              <View style={{ marginTop: items.length > 0 ? 16 : 8 }}>
+                {items.length > 0 && (
+                  <View style={{ marginBottom: 8 }}>
+                    <Hairline theme={theme} />
+                  </View>
+                )}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={trash.length > 0 ? `Trash, ${trash.length}` : "Trash"}
+                  onPress={() => {
+                    setConfirmEmpty(false);
+                    setOpenId(null);
+                    setViewTrash(true);
+                  }}
+                  style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
+                    ...row,
+                    justifyContent: "space-between",
+                    minHeight: layout.compact ? 44 : 36,
+                    paddingHorizontal: ROW_PAD_X,
+                    borderRadius: ROW_RADIUS,
+                    backgroundColor: pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
+                  })}
+                >
+                  <View style={{ ...row, gap: 8 }}>
+                    <Icon name="Trash2" size={15} color={theme.colors.foregroundMuted} />
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>Trash</Text>
+                  </View>
+                  <View style={{ ...row, gap: 6 }}>
+                    {trash.length > 0 && (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+                        {trash.length}
+                      </Text>
+                    )}
+                    <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
+                  </View>
+                </Pressable>
+              </View>
+            )}
+          </>
         )}
       </View>
     </ScrollView>
@@ -409,6 +670,8 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
       <View style={{ flex: 1, minWidth: 0 }}>
         {openItem ? (
           <BriefingDetail item={openItem} theme={theme} compact={false} actions={actions} />
+        ) : viewTrash ? (
+          trash.length > 0 ? <EmptyState theme={theme} icon="Trash2" title="No deleted briefing selected" hint="Pick one from Trash to read, restore, or delete permanently." /> : null
         ) : items.length > 0 ? (
           <EmptyState theme={theme} icon="Inbox" title="No briefing selected" hint="Pick one from the list." />
         ) : null}

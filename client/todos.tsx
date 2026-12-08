@@ -589,8 +589,17 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
   const [actionError, setActionError] = useState("");
-  const [undo, setUndo] = useState<{ id: string; title: string } | null>(null);
+  const [undo, setUndo] = useState<{ label: string; items: Todo[] } | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showUndo = (label: string, items: Todo[]) => {
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    setUndo({ label, items });
+    undoTimerRef.current = setTimeout(() => { setUndo(null); undoTimerRef.current = null; }, 5000);
+  };
+  const clearUndo = () => {
+    if (undoTimerRef.current) { clearTimeout(undoTimerRef.current); undoTimerRef.current = null; }
+    setUndo(null);
+  };
 
   useEffect(() => () => {
     if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
@@ -634,10 +643,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
         return { todos, done: [{ ...item, doneAt: new Date().toISOString() }, ...current.done], urgentCount: countUrgentTodos(todos) };
       });
     },
-    onSuccess: (item) => {
-      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-      setUndo({ id: item.id, title: item.title });
-      undoTimerRef.current = setTimeout(() => { setUndo(null); undoTimerRef.current = null; }, 5000);
+    onSuccess: () => {
       refresh();
     },
     onError: (err) => { fail(err); refresh(); },
@@ -645,27 +651,55 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
 
   // Completed rows: delete one, or clear them all (two taps: the first arms it for 3 s).
   const deleteMutation = useMutation({
-    mutationFn: async (id: string) => {
-      const res = await call({ op: "delete", id });
+    mutationFn: async (item: Todo) => {
+      const res = await call({ op: "delete", id: item.id });
       if (res.error) throw new Error(res.error);
-      return res;
+      return item;
     },
-    onMutate: (id) => {
+    onMutate: (item) => {
       setActionError("");
-      queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: current.done.filter((entry) => entry.id !== id) });
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: current.done.filter((entry) => entry.id !== item.id) });
     },
-    onSuccess: refresh,
+    onSuccess: (item) => {
+      showUndo(`Deleted “${item.title}”`, [item]);
+      refresh();
+    },
     onError: (err) => { fail(err); refresh(); },
   });
   const clearDoneMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (items: Todo[]) => {
       const res = await call({ op: "clearDone" });
       if (res.error) throw new Error(res.error);
-      return res;
+      return items;
     },
     onMutate: () => {
       setActionError("");
       queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: [] });
+    },
+    onSuccess: (items) => {
+      if (items.length > 0) {
+        showUndo(items.length === 1 ? `Deleted “${items[0].title}”` : `Deleted ${items.length} completed`, items);
+      }
+      refresh();
+    },
+    onError: (err) => { fail(err); refresh(); },
+  });
+  const restoreMutation = useMutation({
+    mutationFn: async (items: Todo[]) => {
+      const res = await call({ op: "restore", items });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: (items) => {
+      clearUndo();
+      setActionError("");
+      queryClient.setQueryData<TodosData>(queryKey, (current) => {
+        if (!current) return current;
+        const existing = new Set(current.done.map((entry) => entry.id));
+        const merged = [...items.filter((entry) => !existing.has(entry.id)), ...current.done]
+          .sort((a, b) => String(b.doneAt || "").localeCompare(String(a.doneAt || "")) || a.id.localeCompare(b.id));
+        return { ...current, done: merged };
+      });
     },
     onSuccess: refresh,
     onError: (err) => { fail(err); refresh(); },
@@ -684,8 +718,6 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
       return res;
     },
     onSuccess: () => {
-      if (undoTimerRef.current) { clearTimeout(undoTimerRef.current); undoTimerRef.current = null; }
-      setUndo(null);
       setActionError("");
       refresh();
     },
@@ -799,7 +831,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
                   onPress={() => {
                     if (!confirmClear) { setConfirmClear(true); return; }
                     setConfirmClear(false);
-                    clearDoneMutation.mutate();
+                    clearDoneMutation.mutate(done);
                   }}
                 />
               </View>
@@ -810,9 +842,9 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
                     item={item}
                     theme={theme}
                     compact={layout.compact}
-                    busy={undoMutation.isPending || deleteMutation.isPending}
+                    busy={undoMutation.isPending || deleteMutation.isPending || restoreMutation.isPending}
                     onRestore={() => undoMutation.mutate(item.id)}
-                    onDelete={() => deleteMutation.mutate(item.id)}
+                    onDelete={() => deleteMutation.mutate(item)}
                   />
                 </View>
               ))}
@@ -837,9 +869,9 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
             }}
           >
             <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 14 }}>
-              Completed “{undo.title}”
+              {undo.label}
             </Text>
-            <TextAction theme={theme} label="Undo" busy={undoMutation.isPending} onPress={() => undoMutation.mutate(undo.id)} />
+            <TextAction theme={theme} label="Undo" busy={restoreMutation.isPending} onPress={() => restoreMutation.mutate(undo.items)} />
           </View>
         </View>
       )}

@@ -4,6 +4,7 @@ import { z } from "zod";
 export const BRIEFINGS_SCREEN_ID = "briefings";
 export const INBOX_MAX_ITEMS = 200;
 export const INBOX_MAX_AGE_DAYS = 60;
+export const INBOX_TRASH_RETENTION_DAYS = 30;
 
 const briefingId = z.string().min(1).max(160);
 const storedChannelName = z.string().max(100);
@@ -15,6 +16,7 @@ export const briefingSchema = z.object({
   body: z.string().max(20000),
   channel: storedChannelName.optional(),
   read: z.boolean(),
+  deletedAt: z.string().min(1).max(64).nullable().optional(),
 });
 export type Briefing = z.infer<typeof briefingSchema>;
 
@@ -25,12 +27,17 @@ export const briefingsRpc = defineRpc({
     z.object({ op: z.literal("read"), id: briefingId }),
     z.object({ op: z.literal("unread"), id: briefingId }),
     z.object({ op: z.literal("delete"), id: briefingId }),
+    z.object({ op: z.literal("restore"), id: briefingId }),
+    z.object({ op: z.literal("purge"), id: briefingId }),
+    z.object({ op: z.literal("emptyTrash") }),
     z.object({ op: z.literal("readAll") }),
   ]),
   output: z.object({
     items: z.array(briefingSchema).optional(),
+    trash: z.array(briefingSchema).optional(),
     unread: z.number().int().min(0).optional(),
     item: briefingSchema.optional(),
+    removed: z.number().int().min(0).optional(),
     error: z.string().optional(),
   }),
 });
@@ -57,6 +64,54 @@ export function withoutBriefing<T extends InboxSnapshot>(data: T, id: string): T
     items: data.items.filter((item) => item.id !== id),
     unread: removed.read ? data.unread : Math.max(0, data.unread - 1),
   };
+}
+
+type InboxTrashSnapshot = InboxSnapshot & { trash: Briefing[] };
+
+/** Optimistic move to Trash: moves the item to `trash` and drops unread if it was unread. */
+export function withBriefingTrashed<T extends InboxTrashSnapshot>(
+  data: T,
+  id: string,
+  deletedAt = new Date().toISOString(),
+): T {
+  const target = data.items.find((item) => item.id === id);
+  if (!target) return data;
+  return {
+    ...data,
+    items: data.items.filter((item) => item.id !== id),
+    trash: [{ ...target, deletedAt }, ...data.trash.filter((item) => item.id !== id)],
+    unread: target.read ? data.unread : Math.max(0, data.unread - 1),
+  };
+}
+
+/** Optimistic restore from Trash: strips `deletedAt`, puts it back in `items` (newest first), updates unread. */
+export function withBriefingRestored<T extends InboxTrashSnapshot>(data: T, id: string): T {
+  const target = data.trash.find((item) => item.id === id);
+  if (!target) return data;
+  const { deletedAt: _deletedAt, ...restored } = target;
+  const items = [restored, ...data.items.filter((item) => item.id !== id)]
+    .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+  return {
+    ...data,
+    items,
+    trash: data.trash.filter((item) => item.id !== id),
+    unread: restored.read ? data.unread : data.unread + 1,
+  };
+}
+
+/** Optimistic permanent delete from Trash (never touches active `items` or `unread`). */
+export function withoutTrashedBriefing<T extends InboxTrashSnapshot>(data: T, id: string): T {
+  if (!data.trash.some((item) => item.id === id)) return data;
+  return {
+    ...data,
+    trash: data.trash.filter((item) => item.id !== id),
+  };
+}
+
+/** Optimistic empty Trash. */
+export function withEmptyTrash<T extends InboxTrashSnapshot>(data: T): T {
+  if (data.trash.length === 0) return data;
+  return { ...data, trash: [] };
 }
 
 export const briefingChanges = defineSubscription({

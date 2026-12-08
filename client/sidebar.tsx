@@ -555,7 +555,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     queryFn: async () => {
       const res = await callBriefings({ op: "list" });
       if (res.error) throw new Error(res.error);
-      return { items: res.items ?? [], unread: res.unread ?? 0 };
+      return { items: res.items ?? [], trash: res.trash ?? [], unread: res.unread ?? 0 };
     },
   });
 

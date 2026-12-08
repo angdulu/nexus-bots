@@ -424,3 +424,47 @@ test("delete removes one completed entry and clearDone removes all of them, keep
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+
+test("restore re-inserts deleted completed todos under lock, skips duplicates, and notifies only on change", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-todo-restore-"));
+  const file = join(dir, "todos.json");
+  const clock = Date.parse("2026-12-08T02:00:00.000Z");
+  const initial = {
+    version: 1,
+    todos: [
+      { id: "open01", title: "Open task", due: null, note: null, createdAt: "2026-12-01T00:00:00.000Z", doneAt: null, discordEventId: null },
+      { id: "done01", title: "Done A", due: "2026-12-09", note: "memo", createdAt: "2026-12-02T00:00:00.000Z", doneAt: "2026-12-07T00:00:00.000Z", discordEventId: null },
+      { id: "done02", title: "Done B", due: null, note: null, createdAt: "2026-12-03T00:00:00.000Z", doneAt: "2026-12-07T01:00:00.000Z", discordEventId: null },
+    ],
+  };
+  await writeFile(file, JSON.stringify(initial, null, 2) + "\n");
+  const service = createPetService(Promise.resolve(dir), { todoFile: file, now: () => clock, todoWatchPollMs: 5000 });
+  try {
+    let changes = 0;
+    const unsubscribe = service.subscribeTodos(async () => { changes += 1; });
+    const run = async (input) => todosRpc.output.parse(await service.handleTodos(todosRpc.input.parse(input)));
+
+    const before = await run({ op: "list" });
+    await run({ op: "clearDone" });
+    assert.equal(changes, 1);
+
+    // Restore both deleted completed items.
+    const restored = await run({ op: "restore", items: before.done });
+    assert.equal(restored.restored, 2);
+    assert.equal(changes, 2);
+
+    const after = await run({ op: "list" });
+    assert.deepEqual(after.done.map((item) => item.id), ["done02", "done01"]);
+
+    // Restoring already-present ids is a no-op with no extra event.
+    const dup = await run({ op: "restore", items: before.done });
+    assert.equal(dup.restored, 0);
+    assert.equal(changes, 2);
+
+    unsubscribe();
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

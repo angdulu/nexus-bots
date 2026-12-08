@@ -487,9 +487,24 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           return { item, unread };
         }
         case "delete": {
-          const { unread, changed } = await inbox.remove(input.id);
+          const { item, unread, changed } = await inbox.remove(input.id);
+          if (changed) notifyBriefings();
+          return { ...(item ? { item } : {}), unread };
+        }
+        case "restore": {
+          const { item, unread, changed } = await inbox.restore(input.id);
+          if (changed) notifyBriefings();
+          return { item, unread };
+        }
+        case "purge": {
+          const { unread, changed } = await inbox.purge(input.id);
           if (changed) notifyBriefings();
           return { unread };
+        }
+        case "emptyTrash": {
+          const { removed, unread, changed } = await inbox.emptyTrash();
+          if (changed) notifyBriefings();
+          return { removed, unread };
         }
         case "readAll": {
           const { unread, changed } = await inbox.markAllRead();
@@ -534,6 +549,11 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
         case "clearDone": {
           const result = await todoStore.clearDone();
           if (result.removed > 0) notifyTodos();
+          return result;
+        }
+        case "restore": {
+          const result = await todoStore.restore(input.items);
+          if (result.restored > 0) notifyTodos();
           return result;
         }
         case "update": {

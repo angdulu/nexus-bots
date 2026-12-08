@@ -5,7 +5,19 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createPetService } from "../index.server.ts";
 import { createInboxStore } from "../server/inbox.ts";
-import { briefingsRpc, formatBriefingTimeKst, INBOX_MAX_AGE_DAYS, INBOX_MAX_ITEMS, withBriefingUnread, withoutBriefing } from "../shared/briefings.ts";
+import {
+  briefingsRpc,
+  formatBriefingTimeKst,
+  INBOX_MAX_AGE_DAYS,
+  INBOX_MAX_ITEMS,
+  INBOX_TRASH_RETENTION_DAYS,
+  withBriefingRestored,
+  withBriefingTrashed,
+  withBriefingUnread,
+  withEmptyTrash,
+  withoutBriefing,
+  withoutTrashedBriefing,
+} from "../shared/briefings.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -124,7 +136,7 @@ test("corrupt inbox.json is renamed to inbox.json.corrupt-<timestamp> and inbox 
     const store = createInboxStore(dir, { now: () => clock });
 
     const listed = await store.list();
-    assert.deepEqual(listed, { items: [], unread: 0 });
+    assert.deepEqual(listed, { items: [], trash: [], unread: 0 });
 
     const filesAfterRead = await readdir(dir);
     assert.deepEqual(filesAfterRead, [`inbox.json.corrupt-${clock}`]);
@@ -174,15 +186,24 @@ test("briefings RPC marks items unread and deletes them atomically, notifying on
     assert.deepEqual(await service.handleBriefings({ op: "unread", id: "missing-id" }), { error: "BRIEFING_NOT_FOUND" });
 
     const deleted = await run({ op: "delete", id: newer.id });
-    assert.deepEqual(deleted, { unread: 1 });
+    assert.equal(deleted.unread, 1);
+    assert.equal(deleted.item.id, newer.id);
+    assert.ok(deleted.item.deletedAt);
     assert.equal(changeCount, events + 2);
     const onDisk = JSON.parse(await readFile(join(dir, "inbox.json"), "utf8"));
-    assert.deepEqual(onDisk.map((item) => item.title), ["Older"]);
+    assert.deepEqual(onDisk.map((item) => item.title), ["Older", "Newer"]);
     assert.equal(onDisk[0].read, false);
+    assert.ok(onDisk[1].deletedAt);
     assert.equal((await readdir(dir)).includes("inbox.json.tmp"), false);
-    // Deleting again is a no-op without an event.
+    // Deleting again while already in Trash is a no-op without an event.
     assert.deepEqual(await run({ op: "delete", id: newer.id }), { unread: 1 });
     assert.equal(changeCount, events + 2);
+
+    // Permanently deleting from Trash removes it from disk.
+    assert.deepEqual(await run({ op: "purge", id: newer.id }), { unread: 1 });
+    assert.equal(changeCount, events + 3);
+    const afterPurge = JSON.parse(await readFile(join(dir, "inbox.json"), "utf8"));
+    assert.deepEqual(afterPurge.map((item) => item.title), ["Older"]);
 
     unsubscribe();
   } finally {
@@ -209,4 +230,99 @@ test("optimistic inbox updates keep the unread count in step", () => {
   assert.deepEqual(withoutBriefing(data, "b"), { items: [data.items[0]], unread: 0 });
   assert.deepEqual(withoutBriefing(data, "a"), { items: [data.items[1]], unread: 1 });
   assert.equal(withoutBriefing(data, "zzz"), data);
+});
+
+
+test("briefings Trash supports delete->restore, purge, emptyTrash, 30-day auto-purge, legacy files, and excludes trashed from unread", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-briefings-trash-"));
+  let clock = Date.parse("2026-11-01T00:00:00.000Z");
+  // Seed a legacy inbox.json without deletedAt fields to verify backwards compatibility.
+  await writeFile(join(dir, "inbox.json"), JSON.stringify([
+    { id: "legacy-1", ts: "2026-10-31T10:00:00.000Z", title: "Legacy Unread", body: "Body 1", read: false },
+    { id: "legacy-2", ts: "2026-10-31T09:00:00.000Z", title: "Legacy Read", body: "Body 2", read: true },
+  ], null, 2) + "\n");
+
+  const service = createPetService(Promise.resolve(dir), { now: () => clock });
+  try {
+    const run = async (input) => briefingsRpc.output.parse(await service.handleBriefings(briefingsRpc.input.parse(input)));
+
+    let listed = await run({ op: "list" });
+    assert.deepEqual(listed.items.map((i) => i.id), ["legacy-1", "legacy-2"]);
+    assert.deepEqual(listed.trash, []);
+    assert.equal(listed.unread, 1);
+
+    // Trashing an unread item drops it from items and unread count.
+    const trashed = await run({ op: "delete", id: "legacy-1" });
+    assert.equal(trashed.unread, 0);
+    listed = await run({ op: "list" });
+    assert.deepEqual(listed.items.map((i) => i.id), ["legacy-2"]);
+    assert.deepEqual(listed.trash.map((i) => i.id), ["legacy-1"]);
+    assert.equal(listed.unread, 0);
+
+    // Reading/unreading a trashed item is refused as not found.
+    assert.deepEqual(await service.handleBriefings({ op: "read", id: "legacy-1" }), { error: "BRIEFING_NOT_FOUND" });
+
+    // Restoring returns it to active items and restores its unread status.
+    const restored = await run({ op: "restore", id: "legacy-1" });
+    assert.equal(restored.unread, 1);
+    assert.equal(restored.item.deletedAt, undefined);
+    listed = await run({ op: "list" });
+    assert.deepEqual(listed.items.map((i) => i.id), ["legacy-1", "legacy-2"]);
+    assert.deepEqual(listed.trash, []);
+    assert.equal(listed.unread, 1);
+
+    // Trash both items, then test 30-day auto-purge on one while keeping a newer trashed item.
+    await run({ op: "delete", id: "legacy-1" });
+    clock += 10 * DAY_MS;
+    await run({ op: "delete", id: "legacy-2" });
+
+    // Advance 21 more days: legacy-1 has been in Trash 31 days (>30d -> purged); legacy-2 only 21 days (kept).
+    clock += 21 * DAY_MS;
+    listed = await run({ op: "list" });
+    assert.deepEqual(listed.items, []);
+    assert.deepEqual(listed.trash.map((i) => i.id), ["legacy-2"]);
+    assert.equal(listed.unread, 0);
+
+    // emptyTrash clears remaining trashed items without touching active items.
+    const notifications = { async send() { return { status: "sent", notificationId: "n1" }; } };
+    const paseo = {
+      workspaces: { async list() { return { entries: [], pageInfo: { nextCursor: null } }; } },
+      agents: { async list() { return { entries: [], pageInfo: { nextCursor: null } }; } },
+    };
+    await service.handleNotify({ title: "Active", body: "Keep me" }, paseo, notifications);
+    const emptied = await run({ op: "emptyTrash" });
+    assert.equal(emptied.removed, 1);
+    assert.equal(emptied.unread, 1);
+    listed = await run({ op: "list" });
+    assert.equal(listed.items.length, 1);
+    assert.equal(listed.items[0].title, "Active");
+    assert.deepEqual(listed.trash, []);
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("optimistic Trash helpers keep items, trash, and unread in sync", () => {
+  const data = {
+    items: [
+      { id: "a", ts: "2026-12-08T00:00:00.000Z", title: "A", body: "", read: true },
+      { id: "b", ts: "2026-12-08T00:01:00.000Z", title: "B", body: "", read: false },
+    ],
+    trash: [],
+    unread: 1,
+  };
+  const trashed = withBriefingTrashed(data, "b", "2026-12-08T01:00:00.000Z");
+  assert.deepEqual(trashed.items.map((i) => i.id), ["a"]);
+  assert.deepEqual(trashed.trash.map((i) => i.id), ["b"]);
+  assert.equal(trashed.unread, 0);
+
+  const restored = withBriefingRestored(trashed, "b");
+  assert.deepEqual(restored.items.map((i) => i.id), ["b", "a"]);
+  assert.deepEqual(restored.trash, []);
+  assert.equal(restored.unread, 1);
+  assert.equal(restored.items[0].deletedAt, undefined);
+
+  assert.deepEqual(withoutTrashedBriefing(trashed, "b").trash, []);
+  assert.deepEqual(withEmptyTrash(trashed).trash, []);
 });
