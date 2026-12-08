@@ -142,7 +142,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
       {...contextMenuProps(() => onMenu(bot))}
       onPointerEnter={hoverMenu ? () => setHovered(true) : undefined}
       onPointerLeave={hoverMenu ? () => setHovered(false) : undefined}
-      style={{ ...row, gap: 4, borderRadius: 10, backgroundColor: bg, paddingRight: 8 }}
+      style={{ ...row, gap: 4, borderRadius: 8, backgroundColor: bg, paddingRight: 8 }}
     >
       <Pressable
         accessibilityRole="button"
@@ -160,7 +160,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
           minHeight: m.minHeight,
           paddingLeft: 8,
           paddingVertical: 6,
-          borderRadius: 10,
+          borderRadius: 8,
           backgroundColor: pressed ? theme.colors.surface2 : "transparent",
         })}
       >
@@ -184,8 +184,8 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
           hitSlop={6}
           onPress={() => onMenu(bot)}
           style={({ pressed }) => ({
-            width: 26,
-            height: 26,
+            width: 24,
+            height: 24,
             borderRadius: 6,
             alignItems: "center",
             justifyContent: "center",
@@ -406,7 +406,8 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     <>
       <SidebarLiveSync hostId={host.id} />
 
-      <View style={{ paddingTop: 4 }}>
+      {/* Paseo's header group spaces its rows 2px apart; our two rows share one item, so repeat it. */}
+      <View style={{ gap: 2 }}>
         <SidebarRow
           id="briefings"
           icon="Inbox"
@@ -425,18 +426,18 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
         />
       </View>
 
-      <View style={{ marginTop: 8, paddingTop: 4, paddingBottom: 10, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
-        <View style={{ ...row, justifyContent: "space-between", marginHorizontal: 8, minHeight: 34, paddingLeft: 8, paddingRight: 4, marginBottom: 2 }}>
-          <Label theme={theme} muted size="caption">Bots</Label>
+      <View style={{ marginTop: 4, paddingTop: 2, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+        <View style={{ ...row, justifyContent: "space-between", marginHorizontal: 8, minHeight: layout.compact ? 44 : 36, paddingLeft: 8, paddingRight: 4, marginBottom: 2 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>Bots</Text>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Add bot"
             hitSlop={8}
             onPress={() => setModal({})}
             style={({ pressed }) => ({
-              width: 28,
-              height: 28,
-              borderRadius: 8,
+              width: layout.compact ? 32 : 24,
+              height: layout.compact ? 32 : 24,
+              borderRadius: 6,
               alignItems: "center",
               justifyContent: "center",
               backgroundColor: pressed ? theme.colors.surface2 : "transparent",
@@ -447,7 +448,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
         </View>
 
         {error !== "" && (
-          <Pressable accessibilityLabel={`${error}. Tap to dismiss.`} onPress={() => setError("")} style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+          <Pressable accessibilityLabel={`${error}. Tap to dismiss.`} onPress={() => setError("")} style={{ paddingHorizontal: 8, paddingBottom: 8 }}>
             <StatusBanner theme={theme} text={error} />
           </Pressable>
         )}
