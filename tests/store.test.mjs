@@ -157,8 +157,6 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /\bspawnProcess\s*\(/,
     /\.setMetadata\s*\(/,
     /\.setLabels\s*\(/,
-    // Push notifications are the one allowed send (never agent.send).
-    /(?<!notifications)\.send\s*\(/,
   ];
 
   // Allowed ONLY in server/native-bots.ts for native bot workspace/agent lifecycle.
@@ -168,8 +166,9 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /\.archive\s*\(/,
   ];
 
-  // Allowed ONLY in server/rollover.ts for native bot rollover wrap-up, timeline dividers, and idle reloads.
+  // Only rollover may send agent prompts. Push notifications remain allowed elsewhere.
   const rolloverOnlyCalls = [
+    /(?<!notifications)\.send\s*\(/,
     /\.run\s*\(/,
     /\.reload\s*\(/,
     /timeline\.append\s*\(/,

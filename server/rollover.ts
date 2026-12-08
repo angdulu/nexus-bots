@@ -6,7 +6,6 @@ import {
   type RolloverTimelineData,
 } from "../shared/pets.ts";
 import {
-  HANDOFF_MAX_BYTES,
   HANDOFF_MAX_TURNS,
   MEMORY_SOFT_CAP_BYTES,
   clearHandoffFile,
@@ -29,12 +28,18 @@ export const STANDARD_WINDOW_MAX_TOKENS = 200_000;
 export const STANDARD_WINDOW_RATIO = 0.78;
 export const LARGE_WINDOW_RATIO = 0.80;
 export const LARGE_WINDOW_CAP_TOKENS = 200_000;
+export const ROLLOVER_HARD_CEILING_RATIO = 0.90;
+export const LARGE_WINDOW_HARD_CEILING_TOKENS = 230_000;
+export const RECENT_CHILD_ACTIVITY_MS = 30 * 60 * 1000;
 
 export const DEFAULT_ROLLOVER_DEBOUNCE_MS = 5_000;
 export const DEFAULT_ROLLOVER_COOLDOWN_MS = 30 * 60 * 1000;
 export const DEFAULT_WRAPUP_TIMEOUT_MS = 180_000;
 export const ROLLOVER_MESSAGE_ID_PREFIX = "system:rollover:";
 export const ROLLOVER_WRAPUP_PREFIX = "system:rollover:wrapup:";
+// Export skips system:* turns entirely. The unanswered original has no exportable reply.
+export const ROLLOVER_RESUME_PREFIX = "rollover:resume:";
+export const ROLLOVER_CARD_MAX_BYTES = 16 * 1024;
 
 // Exact overflow pattern shared with discord-bots/src/context-status.js:9.
 export const OVERFLOW_PATTERN = /prompt is too long|context[_ ]length[_ ]exceeded|exceeds? the (model'?s? )?(maximum )?context|context window|maximum context length|input token count|too many (input )?tokens|ran out of room/i;
@@ -62,6 +67,14 @@ export function computeRolloverThreshold(maxTokens: number): number | null {
     return Math.floor(maxTokens * STANDARD_WINDOW_RATIO);
   }
   return Math.min(Math.floor(maxTokens * LARGE_WINDOW_RATIO), LARGE_WINDOW_CAP_TOKENS);
+}
+
+export function computeRolloverHardCeiling(maxTokens: number): number | null {
+  if (!Number.isFinite(maxTokens) || maxTokens <= 0) return null;
+  const ceiling = Math.floor(maxTokens * ROLLOVER_HARD_CEILING_RATIO);
+  return maxTokens <= STANDARD_WINDOW_MAX_TOKENS
+    ? ceiling
+    : Math.min(ceiling, LARGE_WINDOW_HARD_CEILING_TOKENS);
 }
 
 export type RolloverUsageEvaluation = {
@@ -104,7 +117,8 @@ export function buildWrapUpPrompt(bot: Pick<StoredBot, "name" | "slug">, memoryP
     "Save ONLY the minimum needed before the new session starts:",
     `1. Update your private bot memory file \`${memoryPath}\` with active/unfinished threads and continuity context for this conversation (preserve any \`## Role & Tone\` section; keep total size <= ${MEMORY_SOFT_CAP_BYTES} bytes / 8 KiB).`,
     "2. If this conversation produced a confirmed durable decision, fact, or status change that belongs in shared long-term memory, save it to the right `nexus/` page per `AGENTS.md` and `nexus/schema.md` §4.6 step 8 (do not delete/rename pages or edit admissions prose without approval).",
-    "3. Reply in one short line stating what was saved (or 'Nothing new to save.').",
+    "3. For each delegated worker, record its Paseo agent ID, task, status, and any verification, reporting, or follow-up still owed in private bot memory.",
+    "4. Reply in one short line stating what was saved (or 'Nothing new to save.').",
   ].join("\n");
 }
 
@@ -116,6 +130,7 @@ type RawTimelineEntry = {
     text?: string;
     messageId?: string;
     clientMessageId?: string;
+    images?: readonly unknown[];
     callId?: string;
     agentMessage?: {
       event?: string;
@@ -128,11 +143,14 @@ type RawTimelineEntry = {
   };
 };
 
+type CompletedTurn = HandoffTurn & { assistantSeqs: number[] };
+
+function hasMessageIdPrefix(item: RawTimelineEntry["item"], prefix: string): boolean {
+  return Boolean(item?.clientMessageId?.startsWith(prefix) || item?.messageId?.startsWith(prefix));
+}
+
 function isSyntheticRolloverMessage(item: RawTimelineEntry["item"]): boolean {
-  if (!item || item.type !== "user_message") return false;
-  const clientId = typeof item.clientMessageId === "string" ? item.clientMessageId : "";
-  const msgId = typeof item.messageId === "string" ? item.messageId : "";
-  return clientId.startsWith(ROLLOVER_MESSAGE_ID_PREFIX) || msgId.startsWith(ROLLOVER_MESSAGE_ID_PREFIX);
+  return item?.type === "user_message" && hasMessageIdPrefix(item, ROLLOVER_MESSAGE_ID_PREFIX);
 }
 
 function extractPromptText(item: RawTimelineEntry["item"]): { isPrompt: boolean; text: string } {
@@ -158,7 +176,7 @@ function extractPromptText(item: RawTimelineEntry["item"]): { isPrompt: boolean;
 export function extractCompletedTurnsFromTimeline(
   entries: readonly RawTimelineEntry[] | undefined,
   maxTurns: number = HANDOFF_MAX_TURNS,
-): HandoffTurn[] {
+): CompletedTurn[] {
   if (!Array.isArray(entries) || entries.length === 0 || maxTurns <= 0) return [];
 
   const sorted = entries
@@ -177,7 +195,12 @@ export function extractCompletedTurnsFromTimeline(
     }
   }
 
-  type Bucket = { order: number; user: string[]; assistant: string[] };
+  type Bucket = { order: number; user: string[]; assistant: string[]; assistantSeqs: number[] };
+
+  function addAssistant(bucket: Bucket, text: string, seq: number | undefined) {
+    bucket.assistant.push(text);
+    if (typeof seq === "number") bucket.assistantSeqs.push(seq);
+  }
   const byTurnId = new Map<string, Bucket>();
   const sequential: Bucket[] = [];
   let currentSequential: Bucket | null = null;
@@ -197,11 +220,11 @@ export function extractCompletedTurnsFromTimeline(
       if (!text) continue;
       let bucket = byTurnId.get(entry.turnId);
       if (!bucket) {
-        bucket = { order: orderSeq++, user: [], assistant: [] };
+        bucket = { order: orderSeq++, user: [], assistant: [], assistantSeqs: [] };
         byTurnId.set(entry.turnId, bucket);
       }
       if (prompt.isPrompt) bucket.user.push(text);
-      else bucket.assistant.push(text);
+      else addAssistant(bucket, text, entry.seqStart);
       continue;
     }
 
@@ -213,31 +236,38 @@ export function extractCompletedTurnsFromTimeline(
       }
       skipSequential = false;
       if (!text) continue;
-      currentSequential = { order: orderSeq++, user: [text], assistant: [] };
+      currentSequential = { order: orderSeq++, user: [text], assistant: [], assistantSeqs: [] };
       sequential.push(currentSequential);
     } else if (isAssistant) {
       if (skipSequential || !currentSequential || !text) continue;
-      currentSequential.assistant.push(text);
+      addAssistant(currentSequential, text, entry.seqStart);
     }
   }
 
   const allBuckets = [...byTurnId.values(), ...sequential].sort((a, b) => a.order - b.order);
-  const completed: HandoffTurn[] = [];
+  const completed: CompletedTurn[] = [];
   for (const bucket of allBuckets) {
     const user = bucket.user.join("\n").trim();
     const assistant = bucket.assistant.join("\n\n").trim();
-    if (user && assistant) completed.push({ user, assistant });
+    if (user && assistant) {
+      const assistantSeqs = bucket.assistantSeqs.length === bucket.assistant.length ? bucket.assistantSeqs : [];
+      completed.push({ user, assistant, assistantSeqs });
+    }
   }
   return completed.slice(-maxTurns);
 }
 
+function jsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
 function fitPreviewText(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(JSON.stringify(text), "utf8") - 2 <= maxBytes) return text;
+  if (jsonBytes(text) - 2 <= maxBytes) return text;
 
   let bytes = Buffer.byteLength("…", "utf8");
   let end = 0;
   for (const character of text) {
-    bytes += Buffer.byteLength(JSON.stringify(character), "utf8") - 2;
+    bytes += jsonBytes(character) - 2;
     if (bytes > maxBytes) break;
     end += character.length;
   }
@@ -246,28 +276,43 @@ function fitPreviewText(text: string, maxBytes: number): string {
 
 export function buildRolloverCardData(
   data: RolloverTimelineData,
-  turns: readonly HandoffTurn[],
+  turns: readonly CompletedTurn[],
 ): RolloverTimelineData {
-  if (!turns.length) return data;
+  const latest = turns.at(-1);
+  if (!latest) return data;
 
-  const card = { ...data, turns: [...turns] };
-  if (Buffer.byteLength(JSON.stringify(card), "utf8") <= HANDOFF_MAX_BYTES) return card;
+  const allTurns = turns.map(({ user, assistant }) => ({ user, assistant }));
+  const card = { ...data, turns: allTurns };
+  if (jsonBytes(card) <= ROLLOVER_CARD_MAX_BYTES) return card;
 
-  // Count JSON field overhead and escapes so quotes and newlines fit the same cap as UTF-8 text.
-  const emptyCard = { ...data, turns: turns.map(() => ({ user: "", assistant: "" })) };
-  const bytesPerTurn = Math.floor(
-    (HANDOFF_MAX_BYTES - Buffer.byteLength(JSON.stringify(emptyCard), "utf8")) / turns.length,
-  );
-  const userBytes = Math.floor(bytesPerTurn / 3);
-  if (userBytes < 3) return data;
-  return {
-    ...data,
-    turns: turns.map(({ user, assistant }) => {
-      const userPreview = fitPreviewText(user, userBytes);
-      const remainingBytes = bytesPerTurn - (Buffer.byteLength(JSON.stringify(userPreview), "utf8") - 2);
-      return { user: userPreview, assistant: fitPreviewText(assistant, remainingBytes) };
-    }),
-  };
+  // Reserve space for the newest answer before spending bytes on its prompt or earlier turns.
+  const latestPreview = { user: "", assistant: latest.assistant };
+  card.turns = [latestPreview];
+  if (jsonBytes(card) + jsonBytes("…") - 2 > ROLLOVER_CARD_MAX_BYTES) {
+    // Large answers stay in the original timeline. The client reads the exact assistant rows.
+    if (latest.assistantSeqs.length && data.previousAgentId) {
+      card.latestAnswerSeqs = latest.assistantSeqs;
+    }
+    latestPreview.assistant = fitPreviewText(latest.assistant, 2048);
+  }
+  latestPreview.user = fitPreviewText(latest.user, ROLLOVER_CARD_MAX_BYTES - jsonBytes(card));
+
+  for (const { user, assistant } of allTurns.slice(0, -1).reverse()) {
+    const preview = { user: "", assistant: "" };
+    const available = ROLLOVER_CARD_MAX_BYTES - jsonBytes({ ...card, turns: [preview, ...card.turns] });
+    if (available < 96) break;
+    const userBudget = Math.floor(available / 3);
+    preview.user = fitPreviewText(user, userBudget);
+    preview.assistant = fitPreviewText(assistant, available - (jsonBytes(preview.user) - 2));
+    card.turns.unshift(preview);
+  }
+  return card;
+}
+
+function findFailedPrompt(entries: readonly RawTimelineEntry[], turnId: string | null) {
+  const prompt = entries.findLast(({ item }) => extractPromptText(item).isPrompt);
+  if (!prompt || (turnId !== null && prompt.turnId !== turnId)) return null;
+  return prompt;
 }
 
 type BotStoreHandle = {
@@ -307,7 +352,7 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   return false;
 }
 
-async function hasLiveChildSubagent(paseo: PaseoClient, parentAgentId: string): Promise<boolean> {
+async function hasActiveOrRecentChild(paseo: PaseoClient, parentAgentId: string, nowMs: number): Promise<boolean> {
   let cursor: string | undefined;
   do {
     // Must pass includeBackground: true so agents in background bot workspaces are returned.
@@ -317,9 +362,10 @@ async function hasLiveChildSubagent(paseo: PaseoClient, parentAgentId: string): 
       const extra = agent as typeof agent & { parentAgentId?: string | null };
       const isChild = extra.parentAgentId === parentAgentId || agent.labels?.["paseo.parent-agent-id"] === parentAgentId;
       if (!isChild) continue;
-      if (agent.status === "running" || agent.status === "initializing") {
-        return true;
-      }
+      if (agent.status === "running" || agent.status === "initializing") return true;
+      // Paseo updates updatedAt for terminal turn events and exposes it in the agent list.
+      const ageMs = nowMs - Date.parse(agent.updatedAt);
+      if (ageMs >= 0 && ageMs < RECENT_CHILD_ACTIVITY_MS) return true;
     }
     cursor = page.pageInfo?.nextCursor ?? undefined;
   } while (cursor);
@@ -393,6 +439,7 @@ export function createRolloverController(deps: {
   const deferredRollover = new Set<string>();
   const cooldownUntil = new Map<string, number>();
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pendingArchives = new Map<string, StoredBot>();
 
   function clearDebounceTimer(botId: string): void {
     const timer = pendingTimers.get(botId);
@@ -416,12 +463,31 @@ export function createRolloverController(deps: {
     return true;
   }
 
+  async function archiveAfterQueue(paseo: PaseoClient, bot: StoredBot, agentId: string): Promise<string | null> {
+    const ref = paseo.agents.ref(agentId);
+    const snap = (await ref.refresh())?.agent;
+    if (!snap || snap.archivedAt) {
+      pendingArchives.delete(agentId);
+      return null;
+    }
+    if (snap.status === "running" || snap.status === "initializing" ||
+        snap.pendingPermissions?.length || await hasQueuedMessages(ref)) {
+      pendingArchives.set(agentId, bot);
+      return null;
+    }
+    pendingArchives.delete(agentId);
+    return archiveNativeBotAgent(paseo, bot, agentId);
+  }
+
   async function checkReadiness(
     paseo: PaseoClient,
     bot: StoredBot,
     agentId: string,
     { allowOverflowStatus }: { allowOverflowStatus: boolean },
-  ): Promise<{ ready: true; snap: AgentSnapshot } | { ready: false; code: string; deferrable: boolean }> {
+  ): Promise<
+    | { ready: true; snap: AgentSnapshot; usage: Awaited<ReturnType<typeof resolveContextUsage>>; atHardCeiling: boolean }
+    | { ready: false; code: string; deferrable: boolean }
+  > {
     const ref = paseo.agents.ref(agentId);
     const snap = (await ref.refresh().catch(() => null))?.agent;
     if (!snap || isDisallowedAgent(snap, bot)) {
@@ -439,6 +505,11 @@ export function createRolloverController(deps: {
       return { ready: false, code: "ROLLOVER_PERMISSION_PENDING", deferrable: true };
     }
 
+    const usage = await resolveContextUsage(paseo, snap);
+    const ceiling = computeRolloverHardCeiling(usage.maxTokens ?? 0);
+    const atHardCeiling = ceiling !== null && usage.usedTokens !== null && usage.usedTokens >= ceiling;
+    if (atHardCeiling) return { ready: true, snap, usage, atHardCeiling };
+
     const bgCount = snap.backgroundWork?.count ?? 0;
     const bgRunning = snap.backgroundWork?.runningCount ?? 0;
     if (bgCount > 0 || bgRunning > 0) {
@@ -449,11 +520,11 @@ export function createRolloverController(deps: {
       return { ready: false, code: "ROLLOVER_BUSY", deferrable: true };
     }
 
-    if (await hasLiveChildSubagent(paseo, agentId)) {
+    if (await hasActiveOrRecentChild(paseo, agentId, now())) {
       return { ready: false, code: "ROLLOVER_SUBAGENTS_ACTIVE", deferrable: true };
     }
 
-    return { ready: true, snap };
+    return { ready: true, snap, usage, atHardCeiling };
   }
 
   async function appendRolloverItem(
@@ -483,6 +554,7 @@ export function createRolloverController(deps: {
       expectedAgentId?: string;
       reason: "threshold" | "manual" | "overflow";
       skipWrapUp?: boolean;
+      failedTurnId?: string | null;
       usage?: { usedTokens: number | null; maxTokens: number | null };
     },
   ): Promise<{
@@ -546,7 +618,7 @@ export function createRolloverController(deps: {
       let latestSnap = readiness.snap;
       let effectiveReason: "threshold" | "manual" | "overflow" = params.reason;
       let wrapUpSummary: string | null = null;
-      const usage = params.usage ?? await resolveContextUsage(paseo, latestSnap);
+      const usage = readiness.usage.usedTokens === null ? params.usage ?? readiness.usage : readiness.usage;
 
       if (!params.skipWrapUp) {
         const memoryPath = resolveBotMemoryPath(store.paths.memoryDir, bot);
@@ -590,15 +662,15 @@ export function createRolloverController(deps: {
           if (runResult.final) latestSnap = runResult.final;
         }
 
-        // If a human queued a follow-up while wrap-up ran, abort before archiving so no message is lost.
-        if (await hasQueuedMessages(oldRef)) {
+        // Below the ceiling, a follow-up stays in this session. At the ceiling the bot
+        // switches sessions, and the old session stays open until its queue drains.
+        if (!readiness.atHardCeiling && await hasQueuedMessages(oldRef)) {
           if (params.reason !== "manual") deferredRollover.add(bot.id);
           throw new Error("ROLLOVER_BUSY");
         }
       }
 
-      // Extract last ~4 completed turns (excluding synthetic system:rollover:* turns).
-      let turns: HandoffTurn[] = [];
+      let entries: readonly RawTimelineEntry[] = [];
       if (oldRef.timeline && typeof oldRef.timeline.refetch === "function") {
         try {
           const page = await oldRef.timeline.refetch({
@@ -606,12 +678,30 @@ export function createRolloverController(deps: {
             limit: 24,
             wholeTurns: true,
           });
-          turns = extractCompletedTurnsFromTimeline(page?.entries, HANDOFF_MAX_TURNS);
+          entries = page?.entries ?? [];
         } catch (error) {
           console.error(`Bots rollover timeline refetch (${bot.slug}):`, error instanceof Error ? error.message : error);
         }
       }
 
+      let resumeText = "";
+      if (params.reason === "overflow" && params.failedTurnId !== undefined) {
+        const failed = findFailedPrompt(entries, params.failedTurnId);
+        const item = failed?.item;
+        if (hasMessageIdPrefix(item, ROLLOVER_RESUME_PREFIX)) throw new Error("ROLLOVER_RESUME_OVERFLOW");
+
+        // Replay a confirmed unanswered user turn only. The exporter ignores the original
+        // because there is no assistant reply, and keeps the recovered prompt/reply pair.
+        const hasReply = entries.some((entry) =>
+          entry.turnId === params.failedTurnId && entry.item?.type === "assistant_message" && entry.item.text?.trim(),
+        );
+        if (params.failedTurnId && item?.type === "user_message" && !hasReply &&
+            !item.images?.length && !isSyntheticRolloverMessage(item)) {
+          resumeText = item.text ?? "";
+        }
+      }
+
+      const turns = extractCompletedTurnsFromTimeline(entries, HANDOFF_MAX_TURNS);
       const rolledOverAt = new Date(now()).toISOString();
       const newAgentId = randomUUID();
       const handoff = formatHandoffDocument({
@@ -649,10 +739,12 @@ export function createRolloverController(deps: {
         rolledOverAt,
       };
 
-      await appendRolloverItem(paseo, created.agentId, buildRolloverCardData({
+      const card = buildRolloverCardData({
         ...baseItem,
         direction: "continued",
-      }, handoff.turns));
+        ...(resumeText.trim() ? { resumed: true } : {}),
+      }, turns);
+      await appendRolloverItem(paseo, created.agentId, card);
       await appendRolloverItem(paseo, oldAgentId, {
         ...baseItem,
         direction: "archived",
@@ -667,10 +759,23 @@ export function createRolloverController(deps: {
       cooldownUntil.delete(bot.id);
       deps.notify();
 
-      const archivedAgentId = await archiveNativeBotAgent(paseo, bot, oldAgentId).catch((error) => {
+      const archive = readiness.atHardCeiling ? archiveAfterQueue : archiveNativeBotAgent;
+      const archivedAgentId = await archive(paseo, bot, oldAgentId).catch((error) => {
         console.error(`Bots rollover archive (${bot.slug}):`, error instanceof Error ? error.message : error);
         return null;
       });
+
+      if (card.resumed) {
+        try {
+          await paseo.agents.ref(created.agentId).send(resumeText, {
+            messageId: `${ROLLOVER_RESUME_PREFIX}${created.agentId}`,
+            activeTurnBehavior: "queue",
+          });
+        } catch (error) {
+          console.error(`Bots rollover resume (${bot.slug}):`, error instanceof Error ? error.message : error);
+          await appendRolloverItem(paseo, created.agentId, { ...card, resumed: false });
+        }
+      }
 
       return {
         workspaceId: created.workspaceId,
@@ -690,6 +795,13 @@ export function createRolloverController(deps: {
     paseo: PaseoClient,
   ): Promise<void> {
     if (!event?.agent?.id) return;
+    const pendingArchive = pendingArchives.get(event.agent.id);
+    if (pendingArchive) {
+      await archiveAfterQueue(paseo, pendingArchive, event.agent.id).catch((error) => {
+        console.error(`Bots rollover archive (${pendingArchive.slug}):`, error instanceof Error ? error.message : error);
+      });
+      return;
+    }
     // Fast-path exclusion for background helpers and child subagents.
     if (event.agent.background || event.agent.parentAgentId) return;
 
@@ -731,6 +843,7 @@ export function createRolloverController(deps: {
         expectedAgentId: event.agent.id,
         reason: triggerReason,
         skipWrapUp: isOverflowOutcome,
+        failedTurnId: isOverflowOutcome ? event.turnId : undefined,
         usage,
       }).catch((error) => {
         const code = error instanceof Error ? error.message : String(error);
@@ -739,6 +852,7 @@ export function createRolloverController(deps: {
           "ROLLOVER_SUBAGENTS_ACTIVE",
           "ROLLOVER_PERMISSION_PENDING",
           "ROLLOVER_IN_PROGRESS",
+          "ROLLOVER_RESUME_OVERFLOW",
           "AGENT_UNAVAILABLE",
         ]);
         if (!quietCodes.has(code)) {
@@ -818,6 +932,7 @@ export function createRolloverController(deps: {
       clearTimeout(timer);
     }
     pendingTimers.clear();
+    pendingArchives.clear();
     rollingOver.clear();
     deferredRollover.clear();
     cooldownUntil.clear();

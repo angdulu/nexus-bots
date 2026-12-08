@@ -12,8 +12,13 @@ import {
   truncateMemoryContent,
 } from "../server/memory.ts";
 import {
+  RECENT_CHILD_ACTIVITY_MS,
+  ROLLOVER_CARD_MAX_BYTES,
+  ROLLOVER_RESUME_PREFIX,
   ROLLOVER_WRAPUP_PREFIX,
   buildRolloverCardData,
+  buildWrapUpPrompt,
+  computeRolloverHardCeiling,
   computeRolloverThreshold,
   evaluateRolloverUsage,
   extractCompletedTurnsFromTimeline,
@@ -54,6 +59,7 @@ function createRolloverMockPaseo({
     createdAgents: [],
     archivedAgents: [],
     runCalls: [],
+    sendCalls: [],
     reloadCalls: [],
     appendedTimeline: [],
   };
@@ -158,6 +164,9 @@ function createRolloverMockPaseo({
         state.reloadCalls.push(id);
         const cur = state.agents.find((a) => a.id === id);
         return cur ? { agent: structuredClone(cur), project: null } : null;
+      },
+      async send(prompt, opts) {
+        state.sendCalls.push({ agentId: id, prompt, opts: structuredClone(opts) });
       },
       async run(prompt, opts) {
         state.runCalls.push({ agentId: id, prompt, opts: structuredClone(opts) });
@@ -667,16 +676,17 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
   }
 });
 
-test("rollover guards: defers when busy, queued, pending permission, or live child subagent (includeBackground: true), then triggers once clear", async () => {
+test("rollover guards: defers for busy, queued, permission, and live or recently completed children for 30 minutes", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-guard-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-guard-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-guard-cwd-")));
 
   const { paseo, state } = createRolloverMockPaseo();
+  let now = Date.parse("2026-12-08T04:00:00Z");
   const service = createPetService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
-    rollover: { debounceMs: 20 },
+    rollover: { debounceMs: 20, now: () => now },
   });
 
   try {
@@ -734,8 +744,20 @@ test("rollover guards: defers when busy, queued, pending permission, or live chi
     assert.equal(state.runCalls.length, 0);
     assert.ok(state.listAgentsCalls.some((c) => c.includeBackground === true));
 
-    // 5. Child finishes -> next turn completion rolls over cleanly
-    state.agents.find((a) => a.id === "agt_sub_1").status = "idle";
+    // Label-only children count too. The grace period is measured from last activity.
+    const child = state.agents.find((a) => a.id === "agt_sub_1");
+    child.parentAgentId = null;
+    child.status = "idle";
+    child.updatedAt = new Date(now).toISOString();
+    now += RECENT_CHILD_ACTIVITY_MS - 1;
+    await service.handleAgentTurnAfter(turnEvent, paseo);
+    await delay(60);
+    assert.equal(state.runCalls.length, 0);
+
+    // An archived child and an unrelated recent agent do not prolong deferral.
+    state.agents.push({ ...child, id: "archived-child", updatedAt: new Date(now).toISOString(), archivedAt: child.updatedAt });
+    state.agents.push({ ...child, id: "unrelated", updatedAt: new Date(now).toISOString(), labels: {} });
+    now += 1;
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(80);
     assert.equal(state.runCalls.length, 1);
@@ -1004,7 +1026,7 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
     }, paseo)).pet;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
-    oldAgent.lastUsage = { contextWindowUsedTokens: 180_000, contextWindowMaxTokens: 200_000 };
+    oldAgent.lastUsage = { contextWindowUsedTokens: 170_000, contextWindowMaxTokens: 200_000 };
 
     const turnEvent = {
       agent: { id: oldAgentId, workspaceId: oldAgent.workspaceId, parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
@@ -1178,7 +1200,7 @@ test("version 1 rollover item schema accepts saved dividers without preview turn
   }).success, false);
 });
 
-test("rollover card keeps only the packed handoff turns within 6 KiB of serialized JSON", () => {
+test("rollover card keeps the latest answer intact ahead of older turns and counts serialized JSON bytes", () => {
   const base = {
     direction: "continued",
     botId: "bot-b",
@@ -1187,26 +1209,183 @@ test("rollover card keeps only the packed handoff turns within 6 KiB of serializ
     previousAgentId: "old",
     nextAgentId: "new",
     hostId: "srv_test",
+    handoffTurns: 1,
     rolledOverAt: "2026-12-07T18:00:00.000Z",
   };
+  const latest = {
+    user: "질문",
+    assistant: "답변" + '🔹"'.repeat(2150),
+    assistantSeqs: [5],
+  };
   const turns = [
-    { user: "Excluded", assistant: "Excluded answer" },
-    { user: "질문" + '🔹"'.repeat(200), assistant: "답변" + '\t\"'.repeat(3300) },
+    { user: "Earlier", assistant: "Earlier answer " + '\t\"'.repeat(3000), assistantSeqs: [2] },
+    latest,
   ];
   const handoff = formatHandoffDocument({ ...base, targetAgentId: base.nextAgentId, turns });
-  assert.equal(handoff.includedTurns, 1);
-  assert.match(handoff.content, /답변/);
-  assert.doesNotMatch(handoff.content, /Excluded/);
+  assert.ok(Buffer.byteLength(handoff.content, "utf8") <= HANDOFF_MAX_BYTES);
+  assert.ok(!handoff.content.includes(latest.assistant));
 
-  const data = buildRolloverCardData({ ...base, handoffTurns: handoff.includedTurns }, handoff.turns);
+  const data = buildRolloverCardData(base, turns);
   const json = JSON.stringify(data);
-  assert.ok(Buffer.byteLength(json, "utf8") <= HANDOFF_MAX_BYTES);
+  assert.ok(Buffer.byteLength(json, "utf8") <= ROLLOVER_CARD_MAX_BYTES);
   const parsed = rolloverTimelineDataSchema.parse(JSON.parse(json));
-  assert.equal(parsed.turns.length, 1);
-  assert.equal(parsed.turns[0].user, handoff.turns[0].user);
-  assert.ok(handoff.turns[0].assistant.startsWith(parsed.turns[0].assistant.slice(0, -1)));
-  assert.match(parsed.turns[0].assistant, /^답변.*…$/);
-  assert.doesNotMatch(json, /Excluded|�/);
+  assert.deepEqual(parsed.turns.at(-1), { user: latest.user, assistant: latest.assistant });
+  assert.ok(turns[0].assistant.startsWith(parsed.turns[0].assistant.slice(0, -1)));
+  assert.match(parsed.turns[0].assistant, /…$/);
+  assert.doesNotMatch(json, /�/);
 
+  const oversized = { ...latest, assistant: latest.assistant.repeat(3), assistantSeqs: [5, 7] };
+  const fromArchive = rolloverTimelineDataSchema.parse(buildRolloverCardData(base, [oversized]));
+  assert.deepEqual(fromArchive.latestAnswerSeqs, [5, 7]);
+  assert.ok(oversized.assistant.startsWith(fromArchive.turns[0].assistant.slice(0, -1)));
+  assert.ok(Buffer.byteLength(JSON.stringify(fromArchive), "utf8") <= ROLLOVER_CARD_MAX_BYTES);
   assert.equal(buildRolloverCardData({ ...base, handoffTurns: 0 }, []).turns, undefined);
+});
+
+test("an unanswered overflow is replayed once; overflow of the resumed turn does not roll again", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-resume-data-"));
+  const botsDir = await mkdtemp(join(tmpdir(), "paseo-resume-bots-"));
+  const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-resume-cwd-")));
+  const { paseo, state } = createRolloverMockPaseo();
+  const service = createPetService(Promise.resolve(dataDir), {
+    botsDir,
+    legacyPetsFile: null,
+    rollover: { debounceMs: 5 },
+  });
+
+  try {
+    const bot = (await service.handleRpc({
+      op: "create",
+      profile: { name: "RollTest", mode: "native", cwd: cwdDir },
+    }, paseo)).pet;
+    const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
+    const old = state.agents.find((agent) => agent.id === oldId);
+    const overflow = { kind: "failed", error: { message: "context window exceeded" } };
+    const lost = "  Pick up precisely where we stopped.  ";
+    old.status = "error";
+    state.timelines[oldId] = [
+      { seqStart: 1, turnId: "done", item: { type: "user_message", text: "Earlier question" } },
+      { seqStart: 2, turnId: "done", item: { type: "assistant_message", text: "Earlier answer" } },
+      { seqStart: 3, turnId: "failed", item: { type: "user_message", text: lost, clientMessageId: "human-1" } },
+      { seqStart: 4, turnId: "failed", item: { type: "error" } },
+    ];
+    await service.handleAgentTurnAfter({ agent: old, turnId: "failed", outcome: overflow }, paseo);
+    await delay(80);
+
+    assert.equal(state.runCalls.length, 0);
+    assert.deepEqual(state.archivedAgents, [oldId]);
+    assert.equal(state.createdAgents.length, 2);
+    const resumed = state.createdAgents[1].agent;
+    assert.deepEqual(state.sendCalls, [{
+      agentId: resumed.id,
+      prompt: lost,
+      opts: { messageId: `${ROLLOVER_RESUME_PREFIX}${resumed.id}`, activeTurnBehavior: "queue" },
+    }]);
+    const card = rolloverTimelineDataSchema.parse(state.appendedTimeline.find((entry) => entry.agentId === resumed.id).item.data);
+    assert.equal(card.reason, "overflow");
+    assert.equal(card.resumed, true);
+    assert.deepEqual(card.turns, [{ user: "Earlier question", assistant: "Earlier answer" }]);
+
+    const current = state.agents.find((agent) => agent.id === resumed.id);
+    current.status = "error";
+    state.timelines[resumed.id] = [
+      { seqStart: 1, turnId: "retry", item: { type: "user_message", text: lost, clientMessageId: state.sendCalls[0].opts.messageId } },
+      { seqStart: 2, turnId: "retry", item: { type: "error" } },
+    ];
+    await service.handleAgentTurnAfter({ agent: current, turnId: "retry", outcome: overflow }, paseo);
+    await delay(80);
+    assert.equal(state.createdAgents.length, 2);
+    assert.equal(state.sendCalls.length, 1);
+    assert.deepEqual(state.archivedAgents, [oldId]);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(botsDir, { recursive: true, force: true });
+    await rm(cwdDir, { recursive: true, force: true });
+  }
+});
+
+test("hard ceiling uses 90% or 230K for large windows and preserves running and permission guards", async () => {
+  assert.equal(computeRolloverHardCeiling(128_000), 115_200);
+  assert.equal(computeRolloverHardCeiling(200_000), 180_000);
+  assert.equal(computeRolloverHardCeiling(250_000), 225_000);
+  assert.equal(computeRolloverHardCeiling(1_000_000), 230_000);
+  assert.equal(computeRolloverHardCeiling(0), null);
+  assert.equal(computeRolloverHardCeiling(Infinity), null);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-ceiling-data-"));
+  const botsDir = await mkdtemp(join(tmpdir(), "paseo-ceiling-bots-"));
+  const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-ceiling-cwd-")));
+  const { paseo, state } = createRolloverMockPaseo();
+  const service = createPetService(Promise.resolve(dataDir), {
+    botsDir,
+    legacyPetsFile: null,
+    rollover: { debounceMs: 5 },
+  });
+
+  try {
+    const bot = (await service.handleRpc({
+      op: "create",
+      profile: { name: "CeilingTest", mode: "native", cwd: cwdDir },
+    }, paseo)).pet;
+    const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
+    const old = state.agents.find((agent) => agent.id === oldId);
+    const completed = { agent: old, turnId: "done", outcome: { kind: "completed" } };
+    old.lastUsage = { contextWindowUsedTokens: 229_999, contextWindowMaxTokens: 1_000_000 };
+    old.backgroundWork = { count: 1, runningCount: 1 };
+    state.agents.push({
+      id: "busy-child",
+      workspaceId: old.workspaceId,
+      parentAgentId: oldId,
+      status: "running",
+      archivedAt: null,
+      labels: {},
+      metadata: {},
+    });
+    const queued = [{ id: "queued-prompt", text: "Keep this queued message" }];
+    state.queues[oldId] = queued;
+
+    await service.handleAgentTurnAfter(completed, paseo);
+    await delay(45);
+    assert.equal(state.runCalls.length, 0);
+
+    old.lastUsage.contextWindowUsedTokens = 230_000;
+    old.status = "running";
+    await service.handleAgentTurnAfter(completed, paseo);
+    await delay(45);
+    assert.equal(state.runCalls.length, 0);
+
+    old.status = "idle";
+    old.pendingPermissions = [{ id: "permission" }];
+    await service.handleAgentTurnAfter(completed, paseo);
+    await delay(45);
+    assert.equal(state.runCalls.length, 0);
+
+    old.pendingPermissions = [];
+    await service.handleAgentTurnAfter(completed, paseo);
+    await delay(80);
+    assert.equal(state.runCalls.length, 1);
+    assert.equal(state.runCalls[0].opts.activeTurnBehavior, "queue");
+    assert.equal(state.createdAgents.length, 2);
+    assert.deepEqual(state.archivedAgents, []);
+    assert.equal(state.queues[oldId], queued);
+    const listed = await service.handleRpc({ op: "list" }, paseo);
+    assert.equal(listed.pets.find((pet) => pet.id === bot.id).agentId, state.createdAgents[1].agent.id);
+
+    state.queues[oldId] = [];
+    await service.handleAgentTurnAfter(completed, paseo);
+    assert.deepEqual(state.archivedAgents, [oldId]);
+    assert.equal(state.runCalls.length, 1);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(botsDir, { recursive: true, force: true });
+    await rm(cwdDir, { recursive: true, force: true });
+  }
+});
+
+test("wrap-up asks for delegated agent IDs, work, status, and outstanding follow-up", () => {
+  const prompt = buildWrapUpPrompt({ name: "CeilingTest", slug: "ceilingtest" }, "/tmp/memory.md");
+  assert.match(prompt, /delegated worker.*Paseo agent ID, task, status/);
+  assert.match(prompt, /verification, reporting, or follow-up still owed in private bot memory/);
 });

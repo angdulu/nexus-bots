@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { RolloverTimelineData } from "../shared/pets";
 import { Button, Label, wrapRow, type Theme } from "./ui";
@@ -29,6 +29,48 @@ function TurnBubble({ text, user = false, theme }: { text: string; user?: boolea
       </Text>
     </Pressable>
   );
+}
+
+function LatestAnswer({ text, theme }: { text: string; theme: Theme }) {
+  return (
+    <View style={{
+      alignSelf: "flex-start",
+      maxWidth: "90%",
+      paddingVertical: 6,
+      paddingHorizontal: 10,
+      borderRadius: 10,
+      backgroundColor: theme.colors.surface0,
+    }}>
+      <Text selectable style={{ color: theme.colors.foreground, fontSize: 13 }}>{text}</Text>
+    </View>
+  );
+}
+
+function ArchivedAnswer({ agentId, seqs, preview, theme }: {
+  agentId: string;
+  seqs: number[];
+  preview: string;
+  theme: Theme;
+}) {
+  const paseo = usePaseo();
+  const [answer, setAnswer] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 32, wholeTurns: true })
+      .then(({ entries }) => {
+        const replies = new Map<number, string>();
+        for (const { seqStart, item } of entries) {
+          if (item.type === "assistant_message") replies.set(seqStart, item.text.trim());
+        }
+        const texts = seqs.map((seq) => replies.get(seq));
+        if (active && texts.every((text) => text)) setAnswer(texts.join("\n\n"));
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [agentId, paseo, seqs]);
+
+  return <LatestAnswer text={answer ?? preview} theme={theme} />;
 }
 
 export function RolloverTimelineCard({
@@ -87,10 +129,22 @@ export function RolloverTimelineCard({
         ) : null}
       </View>
 
-      {data.turns?.map((turn, index) => (
+      {data.resumed ? (
+        <Label theme={theme} muted size="caption">
+          컨텍스트가 넘쳐서 마지막 질문을 새 세션에서 다시 실행했어요.
+        </Label>
+      ) : null}
+
+      {data.turns?.map((turn, index, turns) => (
         <View key={index} style={{ gap: 4 }}>
           <TurnBubble text={turn.user} user theme={theme} />
-          <TurnBubble text={turn.assistant} theme={theme} />
+          {index < turns.length - 1 ? (
+            <TurnBubble text={turn.assistant} theme={theme} />
+          ) : data.latestAnswerSeqs && previousAgentId ? (
+            <ArchivedAnswer agentId={previousAgentId} seqs={data.latestAnswerSeqs} preview={turn.assistant} theme={theme} />
+          ) : (
+            <LatestAnswer text={turn.assistant} theme={theme} />
+          )}
         </View>
       ))}
     </View>
