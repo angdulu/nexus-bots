@@ -24,10 +24,10 @@ export {
   type AvatarSetId,
 };
 
-// Kept unchanged for compatibility with existing installs/filters (discord-bots paseo-frontend isolation).
+// Kept unchanged for compatibility with existing bot workspaces.
 export const PET_ID_KEY = "paseo-pets.pet-id";
 export const PET_HOST_KEY = "paseo-pets.host-id";
-// Label key shared with discord-bots/src/paseo-export.js for native bot turn archival.
+// Label used to identify a bot's agents.
 export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
 // Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
 export const ROLLOVER_TIMELINE_KIND = "rollover";
@@ -35,12 +35,6 @@ export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
 export const defaultPetColor = "#83CBAC";
 export const portraitChoices = ["bean", "square", "cushion", "bun", "diamond", "arch", "riverStone", "pudding"] as const;
-export const botModes = ["discord", "native"] as const;
-export type BotMode = (typeof botModes)[number];
-
-export function normalizeChannelName(raw: unknown): string {
-  return String(raw ?? "").trim().replace(/^#+/, "").trim().toLowerCase();
-}
 
 /**
  * The sidebar order after a reorder: the requested ids first (unknown and repeated ids dropped),
@@ -73,15 +67,16 @@ export function slugifyBotName(raw: string, fallbackId?: string): string {
 
 const portrait = z.enum(portraitChoices);
 const avatar = z.enum(avatarPresetIds);
-const botMode = z.enum(botModes);
 const botId = z.string().regex(/^[0-9a-f-]{36}$/);
 const shortId = z.string().min(1).max(160);
 const name = z.string().trim().min(1).max(80);
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/);
 const color = z.string().regex(/^#[0-9A-Fa-f]{6}$/);
-const channelNameInput = z.string().transform((value) => normalizeChannelName(value)).pipe(z.string().min(1).max(100));
-const optionalChannelNameInput = z.string().transform((value) => normalizeChannelName(value)).pipe(z.string().max(100));
-const storedChannelName = z.string().max(100);
+export function normalizeBotTarget(value: unknown): string {
+  return String(value ?? "").trim().replace(/^#+/, "").trim().toLowerCase();
+}
+
+const botTargetInput = z.string().transform(normalizeBotTarget).pipe(z.string().min(1).max(100));
 const workingDirectory = z.string().trim().min(1).max(4096);
 const rolePromptInput = z.string().trim().max(4000);
 
@@ -125,8 +120,6 @@ export const petProfile = z.object({
   avatar: avatar.nullable().optional(),
   // Main color of the character; null/absent keeps the character's own color.
   avatarColor: color.nullable().optional(),
-  mode: botMode.optional(),
-  discordChannelName: optionalChannelNameInput.optional(),
   cwd: workingDirectory.optional(),
   agentConfig: petAgentConfig.nullable().optional(),
   rolePrompt: rolePromptInput.nullable().optional(),
@@ -145,8 +138,6 @@ export const petSchema = z.object({
   color,
   avatar: avatar.optional(),
   avatarColor: color.optional(),
-  mode: botMode,
-  discordChannelName: storedChannelName,
   cwd: workingDirectory,
   workspaceId: shortId.nullable().optional(),
   agentId: shortId.nullable().optional(),
@@ -155,8 +146,6 @@ export const petSchema = z.object({
   rolePrompt: z.string().max(4000).optional(),
   rollover: botRolloverSchema.optional(),
   resolvedAgentId: shortId.nullable().optional(),
-  // Live config inspected from the bot's currently active agent (used to pre-populate native mode switch).
-  liveAgentConfig: petAgentConfig.nullable().optional(),
 });
 export type Pet = z.infer<typeof petSchema>;
 
@@ -165,11 +154,6 @@ const agentRef = z.object({
   id: shortId,
   hostId: shortId,
   key: z.string(),
-});
-
-const workspaceRef = z.object({
-  id: shortId,
-  hostId: shortId,
 });
 
 const labeledOption = z.object({
@@ -217,7 +201,6 @@ export const petRpc = defineRpc({
     pets: z.array(petSchema).optional(),
     pet: petSchema.optional(),
     agent: agentRef.optional(),
-    workspace: workspaceRef.optional(),
     agentOptions: agentOptions.optional(),
     reloaded: z.array(z.string()).optional(),
     skipped: z.array(z.string()).optional(),
@@ -242,8 +225,8 @@ export const notifyRpc = defineRpc({
     body: z.string().max(20000),
     // Same key within 60 s is dropped by Paseo as a duplicate.
     key: z.string().min(1).max(200).optional(),
-    // Optional bot channel / slug / name (e.g. "claude", "opus"): tapping the push opens that bot's main chat.
-    channel: channelNameInput.optional(),
+    // Optional bot slug or name. The channel key is retained for existing notification callers.
+    channel: botTargetInput.optional(),
   }),
   output: z.object({
     status: z.enum(["sent", "deduplicated", "rate_limited"]).optional(),

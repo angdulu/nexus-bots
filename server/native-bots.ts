@@ -203,7 +203,6 @@ export async function createNativeBotAgent(
   workspaceId: string;
   agentId: string;
 }> {
-  if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
   const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
   const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.inheritedConfig);
@@ -223,10 +222,10 @@ export async function createNativeBotAgent(
 
 export async function archiveNativeBotAgent(
   paseo: PaseoClient,
-  bot: Pick<StoredBot, "id" | "mode">,
+  bot: Pick<StoredBot, "id">,
   agentId: string,
 ): Promise<string | null> {
-  if (bot.mode !== "native" || !agentId) return null;
+  if (!agentId) return null;
   const ref = paseo.agents.ref(agentId);
   const snap = (await ref.refresh().catch(() => null))?.agent;
   if (!snap || snap.archivedAt || !isOwnedNativeAgent(snap, bot)) return null;
@@ -246,7 +245,6 @@ export async function openOrCreateNativeAgent(
   workspaceId: string;
   agentId: string;
   created: boolean;
-  liveAgentConfig: PetAgentConfig | null;
 }> {
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
 
@@ -271,7 +269,6 @@ export async function openOrCreateNativeAgent(
         workspaceId: bot.workspaceId,
         agentId: existing.id,
         created: false,
-        liveAgentConfig: extractAgentConfigFromSnapshot(snap),
       };
     }
   }
@@ -285,7 +282,6 @@ export async function openOrCreateNativeAgent(
     workspaceId: created.workspaceId,
     agentId: created.agentId,
     created: true,
-    liveAgentConfig: null,
   };
 }
 
@@ -303,7 +299,6 @@ export async function rotateNativeBotSession(
   agentId: string;
   archivedAgentId: string | null;
 }> {
-  if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
 
   let inheritedConfig: PetAgentConfig | null = null;
   let archivedAgentId: string | null = null;
@@ -341,7 +336,6 @@ export async function archiveNativeBotResources(
   bot: StoredBot,
   workspaceMode: NativeWorkspaceMode = NATIVE_WORKSPACE_MODE,
 ): Promise<void> {
-  if (bot.mode !== "native") return;
   if (bot.agentId) {
     await archiveNativeBotAgent(paseo, bot, bot.agentId).catch(() => undefined);
   }

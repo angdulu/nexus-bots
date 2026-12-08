@@ -41,7 +41,7 @@ export const ROLLOVER_WRAPUP_PREFIX = "system:rollover:wrapup:";
 export const ROLLOVER_RESUME_PREFIX = "rollover:resume:";
 export const ROLLOVER_CARD_MAX_BYTES = 16 * 1024;
 
-// Exact overflow pattern shared with discord-bots/src/context-status.js:9.
+// Matches the provider errors that signal context overflow.
 export const OVERFLOW_PATTERN = /prompt is too long|context[_ ]length[_ ]exceeded|exceeds? the (model'?s? )?(maximum )?context|context window|maximum context length|input token count|too many (input )?tokens|ran out of room/i;
 
 export const QUOTA_OR_AUTH_PATTERN = /quota|rate[_ -]?limit|\b429\b|too many requests|usage limit|credit|billing|exhausted|overloaded|capacity|unauthenticated|unauthorized|\b401\b|\b403\b|auth(?:entication)?\s+(?:failed|expired|error)|token expired|login required/i;
@@ -57,7 +57,7 @@ export function isQuotaOrAuthError(error: unknown): boolean {
 }
 
 /**
- * Threshold rules (settled in nexus/projects/discord-multiagent-bots.md #6):
+ * Context thresholds:
  * - <= 200K context window: 78% of max tokens
  * - > 200K context window (e.g. 1M): whichever comes first, 80% of max tokens or 200,000 tokens
  */
@@ -347,6 +347,7 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   if (!isOwnedNativeAgent(snap, bot)) return true;
   const labels = snap.labels ?? {};
   if (labels["paseo.parent-agent-id"]) return true;
+  // Keep historical linked chats out of the bot lifecycle even if their bot ID matches.
   if (labels["discord-channel"] || labels["discord-parent"] || labels["discord-parent-channel"]) return true;
   if (labels["nexus-job"] || labels["paseo.schedule-id"]) return true;
   return false;
@@ -574,7 +575,6 @@ export function createRolloverController(deps: {
     try {
       const store = await deps.storeReady;
       const bot = await store.get(botId);
-      if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
 
       const oldAgentId = bot.agentId;
       if (params.expectedAgentId && oldAgentId !== params.expectedAgentId) {
@@ -807,7 +807,7 @@ export function createRolloverController(deps: {
 
     const store = await deps.storeReady;
     const bot = await store.findByAgentId(event.agent.id);
-    if (!bot || bot.mode !== "native") return;
+    if (!bot) return;
     if (bot.rollover?.enabled === false) return;
     if (rollingOver.has(bot.id)) return;
     if (isInCooldown(bot.id)) return;
@@ -879,7 +879,6 @@ export function createRolloverController(deps: {
     const skipped: string[] = [];
 
     for (const bot of bots) {
-      if (bot.mode !== "native") continue;
       if (filterSlugs && !filterSlugs.has(bot.slug)) continue;
       if (!bot.agentId) {
         skipped.push(bot.slug);

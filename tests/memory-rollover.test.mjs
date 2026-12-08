@@ -3,6 +3,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createPetStore } from "../server/store.ts";
 import { createPetService } from "../index.server.ts";
 import {
   HANDOFF_MAX_BYTES,
@@ -358,7 +359,7 @@ test("handoff formatting: targetAgentId header, <=4 newest turns, <=6 KiB cap, e
   assert.equal(capped.content.includes("\uFFFD"), false);
 });
 
-test("scoping: agent.open.before injects ONLY into native bots, never Discord bots, workspace agents, subagents, or background jobs", async () => {
+test("scoping: agent.open.before injects ONLY into native bots, never legacy linked chats, workspace agents, subagents, or background jobs", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-cwd-")));
@@ -366,15 +367,14 @@ test("scoping: agent.open.before injects ONLY into native bots, never Discord bo
   const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
 
   try {
-    const discordBot = (await service.handleRpc({
+    const legacyBot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Opus", mode: "discord", discordChannelName: "claude" },
+      profile: { name: "Opus", cwd: cwdDir },
     }, paseo)).pet;
     const nativeBot = (await service.handleRpc({
       op: "create",
       profile: {
         name: "Atlas",
-        mode: "native",
         cwd: cwdDir,
         rolePrompt: "Act as a concise research partner.",
       },
@@ -404,7 +404,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never Discord bo
       mcpServers: {},
     }), undefined);
 
-    // 2. Discord bot (Opus) -> undefined even if someone placed metadata on it
+    // A former linked chat still has historical labels even if it has a bot ID.
     assert.equal(await service.handleAgentOpenBefore({
       agentId: "agt_opus_discord",
       workspaceId: "wks_claude",
@@ -414,8 +414,8 @@ test("scoping: agent.open.before injects ONLY into native bots, never Discord bo
       purpose: "interactive",
       title: "Opus",
       background: false,
-      labels: { "discord-channel": "111", [BOT_ID_LABEL_KEY]: discordBot.id },
-      metadata: { [PET_ID_KEY]: discordBot.id },
+      labels: { "discord-channel": "111", [BOT_ID_LABEL_KEY]: legacyBot.id },
+      metadata: { [PET_ID_KEY]: legacyBot.id },
       tools: [],
       env: {},
       mcpServers: {},
@@ -586,7 +586,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", mode: "native", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
+      profile: { name: "Atlas", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
     }, paseo)).pet;
     const opened = await service.handleRpc({ op: "open", id: bot.id }, paseo);
     const oldAgentId = opened.agent.id;
@@ -692,7 +692,7 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", mode: "native", cwd: cwdDir },
+      profile: { name: "Atlas", cwd: cwdDir },
     }, paseo)).pet;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
@@ -797,7 +797,7 @@ test("rollover error handling: quota error aborts without archiving & sets coold
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", mode: "native", cwd: cwdDir },
+      profile: { name: "Atlas", cwd: cwdDir },
     }, paseo)).pet;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
@@ -853,7 +853,7 @@ test("rollover error handling: quota error aborts without archiving & sets coold
   }
 });
 
-test("manual rollover vs plain newSession, plus Discord bot isolation on agent.turn.after", async () => {
+test("manual rollover vs plain newSession; legacy linked chats remain excluded from automatic rollover", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-manual-cwd-")));
@@ -889,10 +889,15 @@ test("manual rollover vs plain newSession, plus Discord bot isolation on agent.t
   try {
     const opus = (await service.handleRpc({
       op: "create",
-      profile: { name: "Opus", mode: "discord", discordChannelName: "claude" },
+      profile: { name: "Opus", cwd: cwdDir },
     }, paseo)).pet;
 
-    // Discord bot at 97.5% context is NEVER rolled over
+    const legacyAgent = state.agents.find((agent) => agent.id === "agt_opus_discord");
+    legacyAgent.labels[BOT_ID_LABEL_KEY] = opus.id;
+    legacyAgent.metadata[PET_ID_KEY] = opus.id;
+    await createPetStore(botsDir).bind(opus.id, { agentId: legacyAgent.id, workspaceId: legacyAgent.workspaceId });
+
+    // Historical link labels still exclude the agent even with a registry binding.
     await service.handleAgentTurnAfter({
       agent: { id: "agt_opus_discord", workspaceId: "wks_discord_claude", parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Opus", background: false, metadata: {} },
       turnId: "t1",
@@ -902,14 +907,10 @@ test("manual rollover vs plain newSession, plus Discord bot isolation on agent.t
     assert.equal(state.runCalls.length, 0);
     assert.equal(state.archivedAgents.length, 0);
 
-    // Manual wrapUp on Discord bot is rejected
-    const discordManual = await service.handleRpc({ op: "newSession", id: opus.id, wrapUp: true }, paseo);
-    assert.equal(discordManual.error, "NOT_NATIVE_BOT");
-
     // Native bot manual rollover runs wrap-up + creates handoff
     const atlas = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", mode: "native", cwd: cwdDir },
+      profile: { name: "Atlas", cwd: cwdDir },
     }, paseo)).pet;
     const firstId = (await service.handleRpc({ op: "open", id: atlas.id }, paseo)).agent.id;
     state.timelines[firstId] = [
@@ -938,7 +939,7 @@ test("manual rollover vs plain newSession, plus Discord bot isolation on agent.t
   }
 });
 
-test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permission/closed/Discord bots, and supports slugs filter", async () => {
+test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permission/closed bots, and supports slugs filter", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-reload-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-reload-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-reload-cwd-")));
@@ -947,18 +948,12 @@ test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permiss
   const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
 
   try {
-    // Discord bot (must never be touched)
-    await service.handleRpc({
-      op: "create",
-      profile: { name: "Opus", mode: "discord", discordChannelName: "claude" },
-    }, paseo);
-
     // Native bots in various states
-    const idleBot = (await service.handleRpc({ op: "create", profile: { name: "IdleBot", mode: "native", cwd: cwdDir } }, paseo)).pet;
-    const runningBot = (await service.handleRpc({ op: "create", profile: { name: "RunningBot", mode: "native", cwd: cwdDir } }, paseo)).pet;
-    const queuedBot = (await service.handleRpc({ op: "create", profile: { name: "QueuedBot", mode: "native", cwd: cwdDir } }, paseo)).pet;
-    const closedBot = (await service.handleRpc({ op: "create", profile: { name: "ClosedBot", mode: "native", cwd: cwdDir } }, paseo)).pet;
-    const permBot = (await service.handleRpc({ op: "create", profile: { name: "PermBot", mode: "native", cwd: cwdDir } }, paseo)).pet;
+    const idleBot = (await service.handleRpc({ op: "create", profile: { name: "IdleBot", cwd: cwdDir } }, paseo)).pet;
+    const runningBot = (await service.handleRpc({ op: "create", profile: { name: "RunningBot", cwd: cwdDir } }, paseo)).pet;
+    const queuedBot = (await service.handleRpc({ op: "create", profile: { name: "QueuedBot", cwd: cwdDir } }, paseo)).pet;
+    const closedBot = (await service.handleRpc({ op: "create", profile: { name: "ClosedBot", cwd: cwdDir } }, paseo)).pet;
+    const permBot = (await service.handleRpc({ op: "create", profile: { name: "PermBot", cwd: cwdDir } }, paseo)).pet;
 
     const idleId = (await service.handleRpc({ op: "open", id: idleBot.id }, paseo)).agent.id;
     const runningId = (await service.handleRpc({ op: "open", id: runningBot.id }, paseo)).agent.id;
@@ -1022,7 +1017,7 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", mode: "native", cwd: cwdDir, rollover: { enabled: false } },
+      profile: { name: "Atlas", cwd: cwdDir, rollover: { enabled: false } },
     }, paseo)).pet;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
@@ -1148,7 +1143,7 @@ test("handoff extraction & rollover handle agent-to-agent prompts (tool_call wit
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "MemTest", mode: "native", cwd: cwdDir },
+      profile: { name: "MemTest", cwd: cwdDir },
     }, paseo)).pet;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     state.timelines[oldAgentId] = liveAgentMessageEntries;
@@ -1256,7 +1251,7 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "RollTest", mode: "native", cwd: cwdDir },
+      profile: { name: "RollTest", cwd: cwdDir },
     }, paseo)).pet;
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);
@@ -1326,7 +1321,7 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "CeilingTest", mode: "native", cwd: cwdDir },
+      profile: { name: "CeilingTest", cwd: cwdDir },
     }, paseo)).pet;
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);

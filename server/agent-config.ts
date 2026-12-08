@@ -6,7 +6,7 @@ export type ResolvedPetConfig = {
   modeId?: string;
 };
 
-// Full-access defaults matching discord-bots/src/paseo-frontend.js:20-24.
+// Default permission mode IDs by provider.
 export const DEFAULT_FULL_ACCESS_MODE: Readonly<Record<string, string>> = {
   claude: "bypassPermissions",
   antigravity: "full-access",

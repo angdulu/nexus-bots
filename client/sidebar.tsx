@@ -33,20 +33,11 @@ function rowMetrics(compact: boolean) {
 }
 
 function formatBotError(code: string | undefined, bot: Pet): string {
-  const ch = bot.discordChannelName ? `#${bot.discordChannelName}` : "channel";
   switch (code) {
-    case "CHANNEL_NOT_CONFIGURED":
-      return `Set a Discord channel in ${bot.name}'s settings first.`;
-    case "CHANNEL_NOT_FOUND":
-      return `No Paseo workspace found for ${ch}. Send a message in Discord first.`;
-    case "CHANNEL_NO_MAIN_TAB":
-      return `No active main chat in ${ch}. Send a message or run /new in Discord.`;
     case "INVALID_WORKING_DIRECTORY":
       return `Working directory for ${bot.name} is invalid. Check bot settings.`;
     case "PET_AGENT_UNAVAILABLE":
       return `No available provider/model found for ${bot.name}.`;
-    case "NOT_NATIVE_BOT":
-      return `${bot.name} is not a Paseo-native bot.`;
     default:
       return (code && errorMessages[code]) || code || "Something went wrong.";
   }
@@ -498,12 +489,8 @@ function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) 
           <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{bot.name}</Text>
         </View>
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
-        {bot.mode === "native" && (
-          <>
-            <MenuItem theme={theme} compact={layout.compact} icon="RotateCcw" label="New session" onPress={() => run("newSession")} />
-            <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
-          </>
-        )}
+        <MenuItem theme={theme} compact={layout.compact} icon="RotateCcw" label="New session" onPress={() => run("newSession")} />
+        <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
       </View>
     );
   };
@@ -546,8 +533,6 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
       if (res.error) throw new Error(res.error);
       return res.pets ?? [];
     },
-    // Bot rows change through petChanges events; this only bounds Discord main-tab drift.
-    staleTime: 15_000,
   });
 
   const briefingsQuery = useQuery<BriefingsData>({
@@ -593,17 +578,13 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   handlersRef.current.open = async (bot: Pet) => {
     const seq = ++latestOpen.current;
     setError("");
-    const optimisticAgentId = bot.resolvedAgentId ?? (bot.mode === "native" ? bot.agentId ?? null : null);
+    const optimisticAgentId = bot.resolvedAgentId ?? bot.agentId;
     if (optimisticAgentId) {
       openScreen({ screenId: "open-chat", params: { agentId: optimisticAgentId, serverId: host.id } });
     }
     try {
       const res = await call({ op: "open", id: bot.id });
       if (seq !== latestOpen.current) return;
-      if (!res.error && !res.agent && res.workspace) {
-        openScreen({ screenId: "open-chat", params: { workspaceId: res.workspace.id, serverId: res.workspace.hostId } });
-        return;
-      }
       if (res.error || !res.agent) {
         setError(formatBotError(res.error, bot));
         return;
@@ -915,7 +896,10 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
           icon={modal.bot ? <Portrait pet={modal.bot} size={22} /> : undefined}
           onOpenChange={(open) => { if (!open) setModal(null); }}
         >
-          <Modal.Content contentContainerStyle={{ paddingHorizontal: layout.compact ? 16 : 24, paddingVertical: 20 }}>
+          <Modal.Content
+            style={{ backgroundColor: theme.colors.surface0 }}
+            contentContainerStyle={{ paddingHorizontal: layout.compact ? 16 : 24, paddingVertical: 16 }}
+          >
             <BotSettings
               key={modal.bot?.id ?? "new"}
               theme={theme}
@@ -923,7 +907,6 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
               hostId={host.id}
               bot={modal.bot}
               onSaved={() => void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL)}
-              onOpenAgent={(agent) => openScreen({ screenId: "open-chat", params: { agentId: agent.id, serverId: agent.hostId } })}
               onClose={() => setModal(null)}
             />
           </Modal.Content>

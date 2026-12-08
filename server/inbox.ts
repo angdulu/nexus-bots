@@ -7,7 +7,7 @@ import {
   INBOX_TRASH_RETENTION_DAYS,
   type Briefing,
 } from "../shared/briefings.ts";
-import { normalizeChannelName } from "../shared/pets.ts";
+import { normalizeBotTarget } from "../shared/pets.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_AGE_MS = INBOX_MAX_AGE_DAYS * DAY_MS;
@@ -110,7 +110,7 @@ export function createInboxStore(root: string, options?: { now?: () => number })
       ) {
         return [];
       }
-      const channel = typeof entry.channel === "string" ? normalizeChannelName(entry.channel) : "";
+      const channel = typeof entry.channel === "string" ? normalizeBotTarget(entry.channel) : "";
       const deletedAt = typeof entry.deletedAt === "string" && !Number.isNaN(Date.parse(entry.deletedAt))
         ? entry.deletedAt
         : undefined;
@@ -140,7 +140,7 @@ export function createInboxStore(root: string, options?: { now?: () => number })
 
     append: (input: BriefingAppendInput) => serialized(async () => {
       const nowMs = now();
-      const channel = input.channel ? normalizeChannelName(input.channel) : "";
+      const channel = input.channel ? normalizeBotTarget(input.channel) : "";
       const item: Briefing = {
         id: randomUUID(),
         ts: new Date(nowMs).toISOString(),

@@ -13,7 +13,6 @@ import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
   archiveNativeBotResources,
-  extractAgentConfigFromSnapshot,
   openOrCreateNativeAgent,
   rotateNativeBotSession,
   validateWorkingDirectory,
@@ -25,19 +24,17 @@ import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./se
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import {
   DEFAULT_BOT_CWD,
-  normalizeChannelName,
+  normalizeBotTarget,
   nativeTurnPushBody,
   notifyRpc,
   petChanges,
   petRpc,
   pushBody,
   type Pet,
-  type PetProfileUpdate,
 } from "./shared/pets.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
-type WorkspaceEntry = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][number];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
 
 const readableErrors = new Set([
@@ -45,10 +42,6 @@ const readableErrors = new Set([
   "BOT_NOT_FOUND",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
-  "CHANNEL_NOT_CONFIGURED",
-  "CHANNEL_NOT_FOUND",
-  "CHANNEL_NO_MAIN_TAB",
-  "NOT_NATIVE_BOT",
   "INVALID_WORKING_DIRECTORY",
   "PET_AGENT_UNAVAILABLE",
   "PET_PROVIDER_UNAVAILABLE",
@@ -69,31 +62,6 @@ const readableErrors = new Set([
   "TODO_LOCK_TIMEOUT",
 ]);
 
-class NoMainTabError extends Error {
-  readonly workspace: WorkspaceEntry;
-  constructor(workspace: WorkspaceEntry) {
-    super("CHANNEL_NO_MAIN_TAB");
-    this.workspace = workspace;
-  }
-}
-
-function recencyKey(item: { updatedAt?: string | null; createdAt?: string | null }): string {
-  return item.updatedAt ?? item.createdAt ?? "";
-}
-
-async function listActiveWorkspaces(paseo: Paseo): Promise<WorkspaceEntry[]> {
-  const found: WorkspaceEntry[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await paseo.workspaces.list({ includeBackground: false, page: { limit: 100, cursor } });
-    for (const ws of page.entries) {
-      if (!ws.archivingAt && !ws.background) found.push(ws);
-    }
-    cursor = page.pageInfo?.nextCursor ?? undefined;
-  } while (cursor);
-  return found;
-}
-
 // Note: includeBackground: true is required so non-background native bot agents inside
 // background workspaces are visible (see Paseo agent/directory.js:69-94). Background helper
 // agents themselves are still excluded via `!agent.background`.
@@ -109,60 +77,6 @@ async function listActiveAgents(paseo: Paseo): Promise<ListedAgent[]> {
     cursor = page.pageInfo?.nextCursor ?? undefined;
   } while (cursor);
   return found;
-}
-
-export function findChannelMainAgent(
-  channelName: string,
-  workspaces: readonly WorkspaceEntry[],
-  agents: readonly ListedAgent[],
-): { workspace: WorkspaceEntry; agent: ListedAgent } {
-  const target = normalizeChannelName(channelName);
-  if (!target) throw new Error("CHANNEL_NOT_CONFIGURED");
-
-  const matchingWorkspaces = workspaces
-    .filter((ws) => {
-      if (ws.archivingAt || ws.background) return false;
-      const meta = ws.metadata ?? {};
-      const discordChannelId = meta["discord-channel"];
-      if (typeof discordChannelId !== "string" || !discordChannelId) return false;
-      return normalizeChannelName(meta["discord-channel-name"]) === target;
-    })
-    .sort((a, b) => recencyKey(b).localeCompare(recencyKey(a)));
-
-  if (!matchingWorkspaces.length) throw new Error("CHANNEL_NOT_FOUND");
-  const workspace = matchingWorkspaces[0];
-  const channelId = String(workspace.metadata?.["discord-channel"] ?? "");
-
-  // Match discord-bots main-tab rules exactly: same workspace, unarchived,
-  // non-background, non-internal, no parent agent, no discord-parent thread label,
-  // and labels["discord-channel"] matches the channel workspace's discord-channel ID.
-  const mainTabs = agents
-    .filter((agent) => {
-      const extra = agent as ListedAgent & { internal?: boolean; parentAgentId?: string | null };
-      if (agent.archivedAt || agent.background || extra.internal) return false;
-      if (agent.workspaceId !== workspace.id) return false;
-      const labels = agent.labels ?? {};
-      if (extra.parentAgentId || labels["paseo.parent-agent-id"]) return false;
-      if (labels["discord-parent"] || labels["discord-parent-channel"]) return false;
-      return labels["discord-channel"] === channelId;
-    })
-    .sort((a, b) => recencyKey(b).localeCompare(recencyKey(a)));
-
-  if (!mainTabs.length) throw new NoMainTabError(workspace);
-  return { workspace, agent: mainTabs[0] };
-}
-
-function matchNativeBot(channel: string, bots: readonly StoredBot[]): StoredBot | undefined {
-  const target = normalizeChannelName(channel);
-  if (!target) return undefined;
-  return bots.find((bot) => {
-    if (bot.mode !== "native") return false;
-    return (
-      normalizeChannelName(bot.slug) === target ||
-      normalizeChannelName(bot.name) === target ||
-      (Boolean(bot.discordChannelName) && normalizeChannelName(bot.discordChannelName) === target)
-    );
-  });
 }
 
 async function resolveActiveAgentById(
@@ -261,39 +175,16 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
 
   async function resolveBotList(paseo: Paseo, bots: StoredBot[]): Promise<Pet[]> {
     if (!bots.length) return [];
-    let workspaces: WorkspaceEntry[] = [];
-    let agents: ListedAgent[] = [];
-    // Workspaces are only needed to find Discord channel main tabs.
-    const needsWorkspaces = bots.some((bot) => bot.mode !== "native");
+    let agents: ListedAgent[];
     try {
-      [workspaces, agents] = await Promise.all([
-        needsWorkspaces ? listActiveWorkspaces(paseo) : Promise.resolve([]),
-        listActiveAgents(paseo),
-      ]);
+      agents = await listActiveAgents(paseo);
     } catch {
-      return bots.map((bot) => ({ ...bot, resolvedAgentId: null, liveAgentConfig: null }));
+      return bots.map((bot) => ({ ...bot, resolvedAgentId: null }));
     }
     const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
     return Promise.all(bots.map(async (bot) => {
-      if (bot.mode === "native") {
-        if (!bot.agentId) return { ...bot, resolvedAgentId: null, liveAgentConfig: null };
-        const active = await resolveActiveAgentById(paseo, bot.agentId, agentsById);
-        return {
-          ...bot,
-          resolvedAgentId: active ? active.id : null,
-          liveAgentConfig: active ? extractAgentConfigFromSnapshot(active) : null,
-        };
-      }
-      try {
-        const { agent } = findChannelMainAgent(bot.discordChannelName, workspaces, agents);
-        return {
-          ...bot,
-          resolvedAgentId: agent.id,
-          liveAgentConfig: extractAgentConfigFromSnapshot(agent),
-        };
-      } catch {
-        return { ...bot, resolvedAgentId: null, liveAgentConfig: null };
-      }
+      const active = bot.agentId ? await resolveActiveAgentById(paseo, bot.agentId, agentsById) : null;
+      return { ...bot, resolvedAgentId: active?.id ?? null };
     }));
   }
 
@@ -301,41 +192,18 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     const store = await storeReady;
     const [bot, hostId] = await Promise.all([store.get(id), currentHostId(paseo)]);
 
-    if (bot.mode === "native") {
-      const result = await openOrCreateNativeAgent(paseo, bot, {
-        hostId,
-        dataRoot: await dataPath,
-        workspaceMode: options?.workspaceMode,
-      });
-      const updated = (result.created || bot.workspaceId !== result.workspaceId || bot.agentId !== result.agentId)
-        ? await store.bind(bot.id, { workspaceId: result.workspaceId, agentId: result.agentId })
-        : bot;
-      if (result.created) notify();
-      return {
-        agent: { kind: "agent" as const, id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) },
-        pet: { ...updated, resolvedAgentId: result.agentId, liveAgentConfig: result.liveAgentConfig },
-      };
-    }
-
-    const [workspaces, agents] = await Promise.all([
-      listActiveWorkspaces(paseo),
-      listActiveAgents(paseo),
-    ]);
-    let found: ReturnType<typeof findChannelMainAgent>;
-    try {
-      found = findChannelMainAgent(bot.discordChannelName, workspaces, agents);
-    } catch (error) {
-      if (!(error instanceof NoMainTabError)) throw error;
-      // No main chat yet (all tabs closed): open the channel workspace itself.
-      return {
-        workspace: { id: error.workspace.id, hostId },
-        pet: { ...bot, resolvedAgentId: null, liveAgentConfig: null },
-      };
-    }
-    const { agent } = found;
+    const result = await openOrCreateNativeAgent(paseo, bot, {
+      hostId,
+      dataRoot: await dataPath,
+      workspaceMode: options?.workspaceMode,
+    });
+    const updated = (result.created || bot.workspaceId !== result.workspaceId || bot.agentId !== result.agentId)
+      ? await store.bind(bot.id, { workspaceId: result.workspaceId, agentId: result.agentId })
+      : bot;
+    if (result.created) notify();
     return {
-      agent: { kind: "agent" as const, id: agent.id, hostId, key: JSON.stringify([hostId, agent.id]) },
-      pet: { ...bot, resolvedAgentId: agent.id, liveAgentConfig: extractAgentConfigFromSnapshot(agent) },
+      agent: { kind: "agent" as const, id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) },
+      pet: { ...updated, resolvedAgentId: result.agentId },
     };
   }
 
@@ -346,12 +214,11 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
       bot = await store.get(input.id);
     } else if (input.agentId) {
       bot = await store.findByAgentId(input.agentId);
-      if (!bot) throw new Error("NOT_NATIVE_BOT");
     } else {
       throw new Error("BOT_NOT_FOUND");
     }
 
-    if (bot.mode !== "native") throw new Error("NOT_NATIVE_BOT");
+    if (!bot) throw new Error("BOT_NOT_FOUND");
     const hostId = await currentHostId(paseo);
 
     if (input.wrapUp) {
@@ -398,51 +265,29 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
         case "list":
           return { pets: await listBotsCoalesced(paseo, store) };
         case "create": {
-          const mode = input.profile.mode ?? "discord";
-          let validatedCwd: string | undefined;
-          if (mode === "native") {
-            validatedCwd = await validateWorkingDirectory(input.profile.cwd ?? DEFAULT_BOT_CWD, root);
-            if (input.profile.agentConfig) {
-              await resolvePetConfig(paseo.providers as ProviderCatalog, validatedCwd, input.profile.agentConfig);
-            }
+          const cwd = await validateWorkingDirectory(input.profile.cwd ?? DEFAULT_BOT_CWD, root);
+          if (input.profile.agentConfig) {
+            await resolvePetConfig(paseo.providers as ProviderCatalog, cwd, input.profile.agentConfig);
           }
-          const bot = await store.create({
-            ...input.profile,
-            ...(validatedCwd ? { cwd: validatedCwd } : {}),
-          });
+          const bot = await store.create({ ...input.profile, cwd });
           notify();
           return { pet: { ...bot, resolvedAgentId: null } };
         }
         case "update": {
           const existing = await store.get(input.id);
-          const nextMode = input.profile.mode ?? existing.mode;
-          const patch: PetProfileUpdate = { ...input.profile };
-          if (existing.mode === "discord" && nextMode === "native" && patch.agentConfig === undefined && !existing.agentConfig) {
-            // Best-effort: inherit provider/model/thinking/mode from the live Discord main agent.
-            try {
-              const [workspaces, agents] = await Promise.all([listActiveWorkspaces(paseo), listActiveAgents(paseo)]);
-              const { agent } = findChannelMainAgent(existing.discordChannelName, workspaces, agents);
-              const detected = extractAgentConfigFromSnapshot(agent);
-              if (detected) patch.agentConfig = detected;
-            } catch { /* user can pick provider/model or rely on default */ }
-          }
-          if (nextMode === "native") {
-            const targetCwd = await validateWorkingDirectory(patch.cwd ?? existing.cwd ?? DEFAULT_BOT_CWD, root);
-            if (patch.cwd !== undefined) patch.cwd = targetCwd;
-            if (patch.agentConfig) {
-              await resolvePetConfig(paseo.providers as ProviderCatalog, targetCwd, patch.agentConfig);
-            }
+          const patch = { ...input.profile };
+          const cwd = await validateWorkingDirectory(patch.cwd ?? existing.cwd, root);
+          if (patch.cwd !== undefined) patch.cwd = cwd;
+          if (patch.agentConfig) {
+            await resolvePetConfig(paseo.providers as ProviderCatalog, cwd, patch.agentConfig);
           }
           const bot = await store.update(input.id, patch);
           notify();
-          return { pet: { ...bot, resolvedAgentId: bot.mode === "native" ? (bot.agentId ?? null) : null } };
+          return { pet: { ...bot, resolvedAgentId: bot.agentId ?? null } };
         }
         case "delete": {
           const bot = await store.get(input.id);
-          if (bot.mode === "native") {
-            await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
-          }
-          // Discord-linked bots remain shortcut-only: NEVER archive or mutate channel workspaces/agents.
+          await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
           await store.remove(input.id);
           notify();
           return {};
@@ -592,32 +437,17 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
 
     const message: PluginNotificationSendInput = { title: input.title.trim(), body: pushBody(input.body) };
     if (input.key) message.key = input.key;
-    let openedAgent = false;
-    if (input.channel) {
-      // Best effort: resolve matching native bot first, then fall back to Discord channel main chat.
+    const target = normalizeBotTarget(input.channel);
+    if (target) {
       try {
-        const [bots, workspaces, agents] = await Promise.all([
-          storeReady.then((s) => s.list()).catch(() => [] as StoredBot[]),
-          listActiveWorkspaces(paseo),
-          listActiveAgents(paseo),
-        ]);
-        const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
-        const nativeBot = matchNativeBot(input.channel, bots);
-        if (nativeBot?.agentId) {
-          const active = await resolveActiveAgentById(paseo, nativeBot.agentId, agentsById);
-          if (active) {
-            message.open = { type: "agent", agentId: active.id };
-            openedAgent = true;
-          }
-        }
-        if (!openedAgent) {
-          const { agent } = findChannelMainAgent(input.channel, workspaces, agents);
-          message.open = { type: "agent", agentId: agent.id };
-          openedAgent = true;
-        }
+        const store = await storeReady;
+        const bots = await store.list();
+        const bot = bots.find((bot) => bot.slug === target || normalizeBotTarget(bot.name) === target);
+        const active = bot?.agentId ? await resolveActiveAgentById(paseo, bot.agentId) : null;
+        if (active) message.open = { type: "agent", agentId: active.id };
       } catch { /* fall back to briefings screen */ }
     }
-    if (!openedAgent && itemId) {
+    if (!message.open && itemId) {
       message.open = { type: "screen", screenId: BRIEFINGS_SCREEN_ID, params: { id: itemId } };
     }
 
@@ -658,7 +488,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           !String(turnId).startsWith("system:rollover:")) {
         const store = await storeReady;
         const bot = await store.findByAgentId(agent.id);
-        if (bot?.mode === "native") {
+        if (bot) {
           const ref = paseo.agents.ref(agent.id);
           const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
           const entries = (page?.entries ?? []) as Array<{ turnId?: string; item?: { type?: string; text?: string; messageId?: string; clientMessageId?: string } }>;

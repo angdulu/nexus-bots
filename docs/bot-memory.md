@@ -1,6 +1,6 @@
 # Paseo Bot Memory & Rollover Contract
 
-This document defines the on-disk storage layout, system-prompt injection contract, rollover behavior, and RPC interface shared between **`paseo-pets`** (Phase P3) and **`discord-bots` nightly memory tidy** (Phase P4).
+This document defines bot storage, memory injection, session rollover, and the nightly memory tidy integration.
 
 ## 1. Storage Layout (Outside `~/.paseo`)
 
@@ -26,7 +26,6 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
   "id": "uuid",
   "slug": "opus",
   "name": "Opus",
-  "mode": "native",
   "cwd": "/home/ubuntu/vault",
   "workspaceId": "wks_...",
   "agentId": "agt_...",
@@ -40,7 +39,7 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
 ```
 
 - `slug` and `memoryFile` remain stable across bot renames.
-- Only bots with `"mode": "native"` participate in memory injection, rollover watching, and `reloadIdleBots`. Discord-mode bots (`"mode": "discord"`), plain workspace agents, subagents, and background/scheduled agents are strictly excluded.
+- Memory injection, rollover, and `reloadIdleBots` are scoped to registered bot chats.
 
 ## 2. Per-Bot Memory File (`memory/<slug>.md`)
 
@@ -72,10 +71,9 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
 - `request.background === true`
 - `request.purpose !== "interactive"`
 - `request.labels["paseo.parent-agent-id"]` is set (child subagent)
-- `request.labels["discord-channel"]`, `"discord-parent"`, or `"discord-parent-channel"` is set (Discord-mode agent)
+- The chat still carries historical channel-link labels.
 - `request.labels["nexus-job"]` or `"paseo.schedule-id"` is set (automated/scheduled job)
 - Neither `request.labels["paseo-pets.bot-id"]` nor `request.metadata["paseo-pets.pet-id"]` identifies a registered bot in `bots.json` (or both exist and disagree)
-- The matched bot has `mode !== "native"`
 
 > **Operational note:** Because `paseo-pets` registers `agent.open.before`, running `paseo plugin reload paseo-pets` causes Paseo to reopen idle agents before their next prompt (running turns are not interrupted).
 
@@ -115,7 +113,7 @@ Reads `agent.lastUsage.contextWindowUsedTokens` and `agent.lastUsage.contextWind
 
 ### Manual rollover
 
-- `BotSettings` → `"Wrap up & roll over"` button (native bots)
+- Bots sidebar → bot menu → `"Wrap up & roll over"`
 - Command Center → `"Wrap up & roll over bot session"` (agent context)
 - Slash command → `/rollover` (agent context)
 - RPC → `invokePluginRpc("paseo-pets", "pets", { op: "newSession", id, wrapUp: true })`
@@ -142,6 +140,6 @@ await daemonClient.invokePluginRpc("paseo-pets", "pets", {
 ```
 
 **Guarantees:**
-- Touches **native bots only** (Discord-mode bots, workspace agents, subagents are never inspected or reloaded).
+- Reloads only eligible chats bound to registered bots.
 - Only calls `agent.reload()` when `status === "idle"`, not currently rolling over, zero pending permissions, zero queued messages, and zero active background work.
 - Never interrupts `running` or `initializing` turns, and never wakes `closed` sessions (which naturally run `agent.open.before` on next open).

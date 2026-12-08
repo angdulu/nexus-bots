@@ -14,7 +14,7 @@ const C = "cccccccc-0000-4000-8000-000000000003";
 const D = "dddddddd-0000-4000-8000-000000000004";
 
 function storedBot(id, name) {
-  return { id, name, mode: "discord", discordChannelName: name.toLowerCase(), portrait: "bean", color: "#83CBAC" };
+  return { id, name, portrait: "bean", color: "#83CBAC" };
 }
 
 async function withBotsFile(entries, run) {
@@ -45,7 +45,7 @@ test("files without manual ordering keep their array order; reorder rewrites it 
 
     const onDisk = JSON.parse(await readFile(join(dir, "bots.json"), "utf8"));
     assert.deepEqual(onDisk.map((bot) => bot.name), ["Sol", "Opus", "Neon"]);
-    assert.equal(onDisk[0].discordChannelName, "sol", "entries are written back whole");
+    assert.equal(onDisk[0].name, "Sol", "entries are written back whole");
     await assert.rejects(stat(join(dir, "bots.json.tmp")), { code: "ENOENT" });
     await assert.rejects(stat(join(dir, "bots.json.lock")), { code: "ENOENT" });
   });

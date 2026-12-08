@@ -3,10 +3,10 @@ import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promise
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetStore, resolveBotsDir } from "../server/store.ts";
-import { DEFAULT_BOT_CWD, normalizeChannelName } from "../shared/pets.ts";
+import { createPetStore, readBotsSnapshot, resolveBotsDir } from "../server/store.ts";
+import { DEFAULT_BOT_CWD } from "../shared/pets.ts";
 
-test("store CRUD normalizes discordChannelName and migrates legacy pets.json losslessly with backup", async () => {
+test("store CRUD migrates legacy pets.json and preserves a backup", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-store-"));
   const legacyDir = await mkdtemp(join(tmpdir(), "paseo-bots-legacy-"));
   const legacyFile = join(legacyDir, "pets.json");
@@ -38,12 +38,10 @@ test("store CRUD normalizes discordChannelName and migrates legacy pets.json los
     const initial = await store.list();
     assert.equal(initial.length, 2);
 
-    // Lossless migration: preserves all fields, migrates as discord mode, clears legacy agentId
+    // Migration keeps supported profile fields and clears the legacy agent binding.
     assert.equal(initial[0].id, "7de67147-bb4c-4c28-abac-b44333078ab1");
     assert.equal(initial[0].slug, "opus");
-    assert.equal(initial[0].mode, "discord");
     assert.equal(initial[0].avatar, "classics/inky");
-    assert.equal(initial[0].discordChannelName, "claude");
     assert.equal(initial[0].cwd, "/home/ubuntu/vault");
     assert.equal(initial[0].agentId, null);
     assert.equal(initial[0].workspaceId, null);
@@ -52,9 +50,7 @@ test("store CRUD normalizes discordChannelName and migrates legacy pets.json los
 
     assert.equal(initial[1].id, "aba45d25-6cbe-4b61-8f30-57656f065b5d");
     assert.equal(initial[1].slug, "neon");
-    assert.equal(initial[1].mode, "discord");
     assert.equal(initial[1].avatarColor, "#8ABCD1");
-    assert.equal(initial[1].discordChannelName, "gemini");
     assert.equal(initial[1].memoryFile, "neon.md");
 
     // New bots.json + memory/ + handoffs/ created
@@ -68,34 +64,28 @@ test("store CRUD normalizes discordChannelName and migrates legacy pets.json los
     const backupRaw = await readFile(`${legacyFile}.migrated.bak`, "utf8");
     assert.equal(backupRaw, legacyPayload);
 
-    // Update channel & native fields; slug and memoryFile remain stable on rename
+    // Slug and memoryFile remain stable on rename.
     const updated = await store.update(initial[0].id, {
       name: "Opus Prime",
-      discordChannelName: " #Claude ",
     });
     assert.equal(updated.name, "Opus Prime");
     assert.equal(updated.slug, "opus");
     assert.equal(updated.memoryFile, "opus.md");
-    assert.equal(updated.discordChannelName, "claude");
 
-    // Creating a native bot requires no discordChannelName and allocates a unique slug
+    // Creating a bot allocates a unique slug.
     const nativeBot = await store.create({
       name: "Atlas",
-      mode: "native",
       avatar: "classics/pinch",
       agentConfig: { provider: "claude", model: "claude-opus-5-5" },
       rolePrompt: "Be concise.",
     });
-    assert.equal(nativeBot.mode, "native");
     assert.equal(nativeBot.slug, "atlas");
     assert.equal(nativeBot.memoryFile, "atlas.md");
-    assert.equal(nativeBot.discordChannelName, "");
     assert.equal(nativeBot.cwd, DEFAULT_BOT_CWD);
     assert.equal(nativeBot.rolePrompt, "Be concise.");
-    assert.equal(normalizeChannelName("##Schedule "), "schedule");
 
     // Duplicate name gets disambiguated slug
-    const duplicate = await store.create({ name: "Atlas", mode: "native" });
+    const duplicate = await store.create({ name: "Atlas" });
     assert.equal(duplicate.slug, "atlas-2");
     assert.equal(duplicate.memoryFile, "atlas-2.md");
 
@@ -125,6 +115,31 @@ test("store CRUD normalizes discordChannelName and migrates legacy pets.json los
   } finally {
     await rm(dir, { recursive: true, force: true });
     await rm(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test("legacy bots.json fields are ignored on read and stripped on write without losing bindings", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bots-compat-"));
+  const store = createPetStore(dir, { legacyFile: null });
+  const id = "7de67147-bb4c-4c28-abac-b44333078ab1";
+  try {
+    const legacyBot = {
+      id, name: "Opus", slug: "opus", mode: "discord", discordChannelName: "claude",
+      workspaceId: "wks_existing", agentId: "agt_existing", memoryFile: "opus.md",
+    };
+    await writeFile(store.paths.file, JSON.stringify([legacyBot]));
+    const [bot] = await readBotsSnapshot(store.paths.file);
+    assert.deepEqual(await store.get(id), bot);
+    assert.equal(bot.workspaceId, legacyBot.workspaceId);
+    assert.equal(bot.agentId, legacyBot.agentId);
+    assert.equal("mode" in bot, false);
+    assert.equal("discordChannelName" in bot, false);
+
+    await store.update(id, { name: "Opus Prime" });
+    const [saved] = JSON.parse(await readFile(store.paths.file, "utf8"));
+    assert.deepEqual(saved, { ...bot, name: "Opus Prime" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

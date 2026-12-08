@@ -216,8 +216,7 @@ export async function clearHandoffFile(handoffsDir: string | undefined, slug: st
 
 /**
  * Strict scoping check for `agent.open.before`.
- * Returns the matching native `StoredBot` ONLY for interactive, non-background, non-subagent,
- * non-Discord, non-scheduled native bots registered in `bots.json`.
+ * Finds the registered bot for an interactive, top-level bot chat.
  */
 export function matchNativeBotForOpen(
   request: Pick<PluginSessionOpenRequest, "background" | "purpose" | "labels" | "metadata">,
@@ -229,7 +228,7 @@ export function matchNativeBotForOpen(
   const labels = request.labels ?? {};
   const metadata = request.metadata ?? {};
 
-  // Never inject into subagents, Discord-linked chats, or automated/scheduled jobs.
+  // Historical channel labels still identify chats outside the bot registry’s ownership.
   if (labels["paseo.parent-agent-id"]) return null;
   if (labels["discord-channel"] || labels["discord-parent"] || labels["discord-parent-channel"]) return null;
   if (labels["nexus-job"] || labels["paseo.schedule-id"]) return null;
@@ -246,8 +245,7 @@ export function matchNativeBotForOpen(
   if (!botId) return null;
 
   const bot = bots.find((item) => item.id === botId);
-  if (!bot || bot.mode !== "native") return null;
-  return bot;
+  return bot ?? null;
 }
 
 export function buildMemorySystemPrompt(input: {

@@ -11,7 +11,7 @@ import {
 } from "../server/native-bots.ts";
 import { BOT_ID_LABEL_KEY, PET_HOST_KEY, PET_ID_KEY } from "../shared/pets.ts";
 
-function createDualModeMockPaseo({ workspaces = [], agents = [], providers } = {}) {
+function createMockPaseo({ workspaces = [], agents = [], providers } = {}) {
   let wsSeq = 0;
   let agtSeq = 0;
   const state = {
@@ -188,70 +188,31 @@ function createDualModeMockPaseo({ workspaces = [], agents = [], providers } = {
   return { paseo, state };
 }
 
-test("dual-mode coexistence: Discord bot stays untouched while native bot creates bg workspace + labeled agent, reuses it, and rolls newSession", async () => {
+test("a bot creates an owned workspace and agent, reopens the agent, and rotates or deletes its session", async () => {
   const dataDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-p1-data-")));
   const botsDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-p1-store-")));
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-p1-cwd-")));
 
-  const discordWs = {
-    id: "wks_discord_claude",
-    workspaceDirectory: workDir,
-    title: "#claude",
-    background: false,
-    archivingAt: null,
-    createdAt: "2026-12-06T10:00:00.000Z",
-    updatedAt: "2026-12-06T12:00:00.000Z",
-    metadata: { "discord-channel": "ch_claude", "discord-channel-name": "claude" },
-  };
-  const discordMain = {
-    id: "agt_discord_main",
-    workspaceId: "wks_discord_claude",
-    cwd: workDir,
-    provider: "claude",
-    model: "claude-opus-5-5",
-    thinkingOptionId: "high",
-    currentModeId: "bypassPermissions",
-    background: false,
-    archivedAt: null,
-    createdAt: "2026-12-06T12:00:00.000Z",
-    updatedAt: "2026-12-06T12:30:00.000Z",
-    labels: { source: "discord", bot: "claude", "discord-channel": "ch_claude", channel: "claude" },
-  };
-
   try {
     assert.equal(NATIVE_WORKSPACE_MODE, "background-per-bot");
-    const mock = createDualModeMockPaseo({ workspaces: [discordWs], agents: [discordMain] });
+    const mock = createMockPaseo();
     const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
     let changeEvents = 0;
     service.subscribe(async () => { changeEvents += 1; });
-
-    // 1. Create Discord-bound Opus + Paseo-native Atlas
-    const opus = (await service.handleRpc({
-      op: "create",
-      profile: { name: "Opus", discordChannelName: "claude" },
-    }, mock.paseo)).pet;
-    assert.equal(opus.mode, "discord");
 
     const atlas = (await service.handleRpc({
       op: "create",
       profile: {
         name: "Atlas",
-        mode: "native",
         cwd: workDir,
         agentConfig: { provider: "antigravity" },
         rolePrompt: "Test persona",
       },
     }, mock.paseo)).pet;
-    assert.equal(atlas.mode, "native");
     assert.equal(atlas.slug, "atlas");
     assert.equal(atlas.memoryFile, "atlas.md");
     assert.equal(mock.state.createdWorkspaces.length, 0);
     assert.equal(mock.state.createdAgents.length, 0);
-
-    // 2. Open Discord Opus -> read-only, zero Paseo mutations
-    const openOpus = await service.handleRpc({ op: "open", id: opus.id }, mock.paseo);
-    assert.equal(openOpus.agent.id, "agt_discord_main");
-    assert.equal(mock.state.createdWorkspaces.length, 0);
 
     // 3. Open native Atlas -> creates background workspace + non-background main agent with exact labels/metadata
     const openAtlas1 = await service.handleRpc({ op: "open", id: atlas.id }, mock.paseo);
@@ -290,12 +251,11 @@ test("dual-mode coexistence: Discord bot stays untouched while native bot create
     assert.equal(mock.state.createdWorkspaces.length, 1);
     assert.equal(mock.state.createdAgents.length, 1);
 
-    // 5. list resolves BOTH Discord Opus and native Atlas (via includeBackground: true!)
+    // List includes agents in bot workspaces.
     const list1 = await service.handleRpc({ op: "list" }, mock.paseo);
     assert.equal(list1.error, undefined);
     assert.equal(mock.state.listAgentsCalls.at(-1).includeBackground, true);
     const byName = new Map(list1.pets.map((p) => [p.name, p]));
-    assert.equal(byName.get("Opus").resolvedAgentId, "agt_discord_main");
     assert.equal(byName.get("Atlas").resolvedAgentId, "agt_native_1");
 
     // 6. newSession: simulate live in-chat model switch on Atlas, write a handoff file, then rotate via agentId
@@ -332,111 +292,14 @@ test("dual-mode coexistence: Discord bot stays untouched while native bot create
     });
     assert.equal(await readFile(handoffFile, "utf8"), "");
 
-    // 7. newSession refuses Discord bots and unknown agents without mutations
-    const badDiscord = await service.handleRpc({ op: "newSession", id: opus.id }, mock.paseo);
-    assert.equal(badDiscord.error, "NOT_NATIVE_BOT");
     const badUnknown = await service.handleRpc({ op: "newSession", agentId: "agt_random" }, mock.paseo);
-    assert.equal(badUnknown.error, "NOT_NATIVE_BOT");
+    assert.equal(badUnknown.error, "BOT_NOT_FOUND");
     assert.equal(mock.state.archivedAgents.length, 1);
 
-    // 8. Delete native Atlas archives its agent & bg workspace; delete Discord Opus mutates NOTHING in Paseo
+    // Deleting the bot archives its owned chat and workspace.
     await service.handleRpc({ op: "delete", id: atlas.id }, mock.paseo);
     assert.deepEqual(mock.state.archivedAgents, ["agt_native_1", "agt_native_2"]);
     assert.deepEqual(mock.state.archivedWorkspaces, ["wks_native_1"]);
-
-    await service.handleRpc({ op: "delete", id: opus.id }, mock.paseo);
-    assert.deepEqual(mock.state.archivedAgents, ["agt_native_1", "agt_native_2"]);
-    assert.deepEqual(mock.state.archivedWorkspaces, ["wks_native_1"]);
-  } finally {
-    await rm(dataDir, { recursive: true, force: true });
-    await rm(botsDir, { recursive: true, force: true });
-    await rm(workDir, { recursive: true, force: true });
-  }
-});
-
-test("switching Discord bot to native inherits live Discord agent config and switching back is non-destructive", async () => {
-  const dataDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-switch-data-")));
-  const botsDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-switch-store-")));
-  const workDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-switch-cwd-")));
-
-  const discordWs = {
-    id: "wks_discord_claude",
-    workspaceDirectory: workDir,
-    title: "#claude",
-    background: false,
-    archivingAt: null,
-    createdAt: "2026-12-06T10:00:00.000Z",
-    updatedAt: "2026-12-06T12:00:00.000Z",
-    metadata: { "discord-channel": "ch_claude", "discord-channel-name": "claude" },
-  };
-  const discordMain = {
-    id: "agt_discord_main",
-    workspaceId: "wks_discord_claude",
-    cwd: workDir,
-    provider: "claude",
-    model: "claude-opus-5-5",
-    thinkingOptionId: "max",
-    currentModeId: "bypassPermissions",
-    background: false,
-    archivedAt: null,
-    createdAt: "2026-12-06T12:00:00.000Z",
-    updatedAt: "2026-12-06T12:30:00.000Z",
-    labels: { source: "discord", bot: "claude", "discord-channel": "ch_claude", channel: "claude" },
-  };
-
-  try {
-    const mock = createDualModeMockPaseo({ workspaces: [discordWs], agents: [discordMain] });
-    const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
-
-    const opus = (await service.handleRpc({
-      op: "create",
-      profile: { name: "Opus", discordChannelName: "claude", cwd: workDir },
-    }, mock.paseo)).pet;
-
-    // list exposes liveAgentConfig from the active Discord main agent
-    const listed = await service.handleRpc({ op: "list" }, mock.paseo);
-    assert.deepEqual(listed.pets[0].liveAgentConfig, {
-      provider: "claude",
-      model: "claude-opus-5-5",
-      thinkingOptionId: "max",
-      modeId: "bypassPermissions",
-    });
-
-    // Switch to native without passing explicit agentConfig -> auto-populates from live Discord agent
-    const switched = await service.handleRpc({
-      op: "update",
-      id: opus.id,
-      profile: { mode: "native" },
-    }, mock.paseo);
-    assert.equal(switched.error, undefined);
-    assert.equal(switched.pet.mode, "native");
-    assert.equal(switched.pet.discordChannelName, "claude");
-    assert.deepEqual(switched.pet.agentConfig, {
-      provider: "claude",
-      model: "claude-opus-5-5",
-      thinkingOptionId: "max",
-      modeId: "bypassPermissions",
-    });
-
-    // Open lazily creates native agent using inherited config; Discord workspace untouched
-    const openedNative = await service.handleRpc({ op: "open", id: opus.id }, mock.paseo);
-    assert.equal(openedNative.agent.id, "agt_native_1");
-    assert.deepEqual(mock.state.createdAgents[0].opts.config, {
-      provider: "claude/claude-opus-5-5",
-      thinkingOptionId: "max",
-      modeId: "bypassPermissions",
-    });
-    assert.equal(mock.state.archivedWorkspaces.length, 0);
-
-    // Switch back to discord -> immediately resolves Discord main tab again
-    const reverted = await service.handleRpc({
-      op: "update",
-      id: opus.id,
-      profile: { mode: "discord" },
-    }, mock.paseo);
-    assert.equal(reverted.error, undefined);
-    const openedDiscord = await service.handleRpc({ op: "open", id: opus.id }, mock.paseo);
-    assert.equal(openedDiscord.agent.id, "agt_discord_main");
   } finally {
     await rm(dataDir, { recursive: true, force: true });
     await rm(botsDir, { recursive: true, force: true });
@@ -450,15 +313,15 @@ test("shared-visible fallback workspace mode reuses one non-background Bots work
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-shared-cwd-")));
 
   try {
-    const mock = createDualModeMockPaseo();
+    const mock = createMockPaseo();
     const service = createPetService(Promise.resolve(dataDir), {
       botsDir,
       legacyPetsFile: null,
       workspaceMode: "shared-visible",
     });
 
-    const botA = (await service.handleRpc({ op: "create", profile: { name: "Alpha", mode: "native", cwd: workDir } }, mock.paseo)).pet;
-    const botB = (await service.handleRpc({ op: "create", profile: { name: "Beta", mode: "native", cwd: workDir } }, mock.paseo)).pet;
+    const botA = (await service.handleRpc({ op: "create", profile: { name: "Alpha", cwd: workDir } }, mock.paseo)).pet;
+    const botB = (await service.handleRpc({ op: "create", profile: { name: "Beta", cwd: workDir } }, mock.paseo)).pet;
 
     await service.handleRpc({ op: "open", id: botA.id }, mock.paseo);
     await service.handleRpc({ op: "open", id: botB.id }, mock.paseo);
@@ -484,7 +347,7 @@ test("agent-options lists available providers, models, thinking options, and mod
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-opts-cwd-")));
 
   try {
-    const mock = createDualModeMockPaseo();
+    const mock = createMockPaseo();
     const service = createPetService(Promise.resolve(dataDir));
 
     const providersRes = await service.handleRpc({ op: "agent-options", cwd: workDir }, mock.paseo);

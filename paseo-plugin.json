@@ -4,5 +4,5 @@
     "paseo": ">=0.19.3"
   },
   "name": "Bots",
-  "description": "Sidebar bot rooms supporting both Discord-linked channels and Paseo-native bots, plus Briefings and To-dos."
+  "description": "Bot chats, Briefings, and To-dos in the Paseo sidebar."
 }

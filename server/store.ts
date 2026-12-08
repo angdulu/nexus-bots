@@ -7,10 +7,8 @@ import {
   defaultPetColor,
   isAvatarId,
   mergeBotOrder,
-  normalizeChannelName,
   portraitChoices,
   slugifyBotName,
-  type BotMode,
   type BotRollover,
   type Pet,
   type PetAgentConfig,
@@ -18,7 +16,7 @@ import {
   type PetProfileUpdate,
 } from "../shared/pets.ts";
 
-export type StoredBot = Omit<Pet, "resolvedAgentId" | "liveAgentConfig">;
+export type StoredBot = Omit<Pet, "resolvedAgentId">;
 
 export type BotLockOptions = {
   staleMs?: number;
@@ -51,10 +49,6 @@ function isHexColor(value: unknown): value is string {
 
 function isPortrait(value: unknown): value is StoredBot["portrait"] {
   return typeof value === "string" && VALID_PORTRAITS.has(value);
-}
-
-function isMode(value: unknown): value is BotMode {
-  return value === "discord" || value === "native";
 }
 
 function sanitizeAgentConfig(raw: unknown): PetAgentConfig | null {
@@ -204,7 +198,6 @@ function parseStoredEntries(
     const name = entry.name.trim();
     const rawSlug = typeof entry.slug === "string" && entry.slug.trim() ? entry.slug.trim() : name;
     const slug = allocateUniqueSlug(rawSlug, id, usedSlugs);
-    const mode: BotMode = fromLegacy ? "discord" : (isMode(entry.mode) ? entry.mode : "discord");
     const rawCwd = typeof entry.cwd === "string" && entry.cwd.trim()
       ? entry.cwd.trim()
       : (typeof entry.workingDirectory === "string" && entry.workingDirectory.trim()
@@ -229,8 +222,6 @@ function parseStoredEntries(
       color: isHexColor(entry.color) ? entry.color : defaultPetColor,
       ...(isAvatarId(entry.avatar) ? { avatar: entry.avatar } : {}),
       ...(isHexColor(entry.avatarColor) ? { avatarColor: entry.avatarColor } : {}),
-      mode,
-      discordChannelName: normalizeChannelName(entry.discordChannelName ?? ""),
       cwd: rawCwd,
       workspaceId,
       agentId,
@@ -367,11 +358,6 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
 
     create: (profile: PetProfileInput) => withStoreLock(async () => {
       const bots = await readLocked();
-      const mode: BotMode = profile.mode ?? "discord";
-      const discordChannelName = normalizeChannelName(profile.discordChannelName ?? "");
-      if (mode === "discord" && !discordChannelName) {
-        throw new Error("CHANNEL_NOT_CONFIGURED");
-      }
       const id = randomUUID();
       const usedSlugs = new Set(bots.map((item) => item.slug));
       const slug = allocateUniqueSlug(profile.name, id, usedSlugs);
@@ -387,8 +373,6 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
         color: profile.color ?? defaultPetColor,
         ...(profile.avatar ? { avatar: profile.avatar } : {}),
         ...(profile.avatarColor ? { avatarColor: profile.avatarColor } : {}),
-        mode,
-        discordChannelName,
         cwd: profile.cwd?.trim() || DEFAULT_BOT_CWD,
         workspaceId: null,
         agentId: null,
@@ -412,10 +396,6 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
       else if (profile.avatar !== undefined) bot.avatar = profile.avatar;
       if (profile.avatarColor === null) delete bot.avatarColor;
       else if (profile.avatarColor !== undefined) bot.avatarColor = profile.avatarColor;
-      if (profile.mode !== undefined) bot.mode = profile.mode;
-      if (profile.discordChannelName !== undefined) {
-        bot.discordChannelName = normalizeChannelName(profile.discordChannelName);
-      }
       if (profile.cwd !== undefined) {
         const nextCwd = profile.cwd.trim();
         if (nextCwd) bot.cwd = nextCwd;
@@ -439,9 +419,6 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
           ...bot.rollover,
           ...profile.rollover,
         });
-      }
-      if (bot.mode === "discord" && !bot.discordChannelName) {
-        throw new Error("CHANNEL_NOT_CONFIGURED");
       }
       await saveLocked(bots);
       return bot;

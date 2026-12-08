@@ -7,21 +7,20 @@ import { createPetService } from "../index.server.ts";
 import { BRIEFINGS_SCREEN_ID } from "../shared/briefings.ts";
 import { PUSH_BODY_MAX, pushBody } from "../shared/pets.ts";
 
-const ws = {
-  id: "wks_claude", background: false, archivingAt: null,
-  createdAt: "2026-12-06T10:00:00.000Z", updatedAt: "2026-12-06T12:00:00.000Z",
-  metadata: { "discord-channel": "ch_claude", "discord-channel-name": "claude" },
-};
-const main = {
-  id: "agt_main", workspaceId: "wks_claude", background: false, archivedAt: null,
-  createdAt: "2026-12-06T12:00:00.000Z", updatedAt: "2026-12-06T12:30:00.000Z",
-  labels: { "discord-channel": "ch_claude" },
+const main = { id: "agt_main", workspaceId: "wks_opus", archivedAt: null };
+const opus = {
+  id: "11111111-1111-4111-8111-111111111111",
+  slug: "opus",
+  name: "Opus Prime",
+  workspaceId: main.workspaceId,
+  agentId: main.id,
 };
 
-function mockPaseo() {
+function mockPaseo(agent = main) {
   return {
-    workspaces: { async list() { return { entries: [ws], pageInfo: { nextCursor: null } }; } },
-    agents: { async list() { return { entries: [{ agent: main }], pageInfo: { nextCursor: null } }; } },
+    agents: { ref(id) {
+      return { async refresh() { return id === agent.id ? { agent } : null; } };
+    } },
   };
 }
 
@@ -51,11 +50,12 @@ async function withService(fn) {
   }
 }
 
-test("notify with a resolved bot channel opens that bot's main chat and persists full briefing", async () => {
-  await withService(async (service) => {
+test("notify with a resolved bot target opens that bot's main chat and persists full briefing", async () => {
+  await withService(async (service, dir) => {
+    await writeFile(join(dir, "bots.json"), JSON.stringify([opus]));
     const fullBody = "  " + "A".repeat(1200) + "  ";
     const r = recorder();
-    const out = await service.handleNotify({ title: "밤 정리", body: fullBody, key: "k1", channel: "claude" }, mockPaseo(), r.notifications);
+    const out = await service.handleNotify({ title: "밤 정리", body: fullBody, key: "k1", channel: "opus" }, mockPaseo(), r.notifications);
     assert.deepEqual(out, { status: "sent" });
     assert.equal(r.sent.length, 1);
     assert.deepEqual(r.sent[0], {
@@ -70,7 +70,7 @@ test("notify with a resolved bot channel opens that bot's main chat and persists
     assert.equal(inbox.items.length, 1);
     assert.equal(inbox.items[0].title, "밤 정리");
     assert.equal(inbox.items[0].body, fullBody);
-    assert.equal(inbox.items[0].channel, "claude");
+    assert.equal(inbox.items[0].channel, "opus");
     assert.equal(inbox.items[0].read, false);
   });
 });
@@ -137,13 +137,14 @@ test("notify still sends push if inbox append fails (no screen open, or agent op
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-notify-fail-"));
   const blocker = join(dir, "not-a-dir");
   await writeFile(blocker, "x", "utf8");
-  const service = createPetService(Promise.resolve(blocker));
+  const service = createPetService(Promise.resolve(blocker), { botsDir: dir });
+  await writeFile(join(dir, "bots.json"), JSON.stringify([opus]));
   try {
     const r = recorder();
     const outNoChannel = await service.handleNotify({ title: "Alert", body: "disk full" }, mockPaseo(), r.notifications);
     assert.deepEqual(outNoChannel, { status: "sent" });
 
-    const outWithChannel = await service.handleNotify({ title: "Bot alert", body: "hi", channel: "claude" }, mockPaseo(), r.notifications);
+    const outWithChannel = await service.handleNotify({ title: "Bot alert", body: "hi", channel: "opus" }, mockPaseo(), r.notifications);
     assert.deepEqual(outWithChannel, { status: "sent" });
 
     assert.deepEqual(r.sent, [
@@ -156,103 +157,35 @@ test("notify still sends push if inbox append fails (no screen open, or agent op
   }
 });
 
-test("notify resolves native bots by slug, name, or discordChannelName before Discord fallback", async () => {
+test("notify resolves the registered bot by slug or display name", async () => {
   await withService(async (service, dir) => {
-    const nativeAgent = {
-      id: "agt_native_opus",
-      workspaceId: "wks_bg_opus",
-      background: false,
-      archivedAt: null,
-      createdAt: "2026-12-07T10:00:00.000Z",
-      updatedAt: "2026-12-07T10:00:00.000Z",
-      metadata: { "paseo-pets.pet-id": "11111111-1111-4111-8111-111111111111" },
-      labels: { source: "paseo-bots", bot: "opus", channel: "Opus", "paseo-pets.bot-id": "11111111-1111-4111-8111-111111111111" },
-    };
-    await writeFile(join(dir, "bots.json"), JSON.stringify([
-      {
-        id: "11111111-1111-4111-8111-111111111111",
-        slug: "opus",
-        name: "Opus Prime",
-        portrait: "bean",
-        color: "#83CBAC",
-        mode: "native",
-        discordChannelName: "claude",
-        cwd: dir,
-        workspaceId: "wks_bg_opus",
-        agentId: "agt_native_opus",
-        memoryFile: "opus.md",
-      },
-    ]));
-
-    let sawIncludeBackground = false;
-    const paseo = {
-      workspaces: { async list() { return { entries: [ws], pageInfo: { nextCursor: null } }; } },
-      agents: {
-        async list(opts = {}) {
-          if (opts.includeBackground) sawIncludeBackground = true;
-          const entries = opts.includeBackground
-            ? [{ agent: main }, { agent: nativeAgent }]
-            : [{ agent: main }];
-          return { entries, pageInfo: { nextCursor: null } };
-        },
-      },
-    };
-
+    await writeFile(join(dir, "bots.json"), JSON.stringify([opus]));
     const r = recorder();
-    // Matches by slug, name, and discordChannelName (preferring native bot over Discord #claude)
-    await service.handleNotify({ title: "By slug", body: "a", channel: "opus" }, paseo, r.notifications);
-    await service.handleNotify({ title: "By name", body: "b", channel: "Opus Prime" }, paseo, r.notifications);
-    await service.handleNotify({ title: "By channel", body: "c", channel: "claude" }, paseo, r.notifications);
-
-    assert.equal(sawIncludeBackground, true);
-    assert.deepEqual(r.sent.map((m) => m.open), [
-      { type: "agent", agentId: "agt_native_opus" },
-      { type: "agent", agentId: "agt_native_opus" },
-      { type: "agent", agentId: "agt_native_opus" },
+    for (const channel of ["opus", "#Opus Prime"]) {
+      await service.handleNotify({ title: "Bot alert", body: "hello", channel }, mockPaseo(), r.notifications);
+    }
+    assert.deepEqual(r.sent.map((message) => message.open), [
+      { type: "agent", agentId: main.id },
+      { type: "agent", agentId: main.id },
     ]);
   });
 });
 
-test("notify falls back to Discord channel or briefings screen when native bot has no active agent", async () => {
+test("notify opens Briefings when the registered bot's chat is unopened or archived", async () => {
   await withService(async (service, dir) => {
-    await writeFile(join(dir, "bots.json"), JSON.stringify([
-      {
-        id: "22222222-2222-4222-8222-222222222222",
-        slug: "atlas",
-        name: "Atlas",
-        portrait: "bean",
-        color: "#83CBAC",
-        mode: "native",
-        discordChannelName: "",
-        cwd: dir,
-        workspaceId: null,
-        agentId: null,
-        memoryFile: "atlas.md",
-      },
-      {
-        id: "33333333-3333-4333-8333-333333333333",
-        slug: "opus",
-        name: "Opus",
-        portrait: "bean",
-        color: "#83CBAC",
-        mode: "native",
-        discordChannelName: "claude",
-        cwd: dir,
-        workspaceId: "wks_bg_opus",
-        agentId: "agt_archived",
-        memoryFile: "opus.md",
-      },
-    ]));
-
+    const atlas = { ...opus, id: "22222222-2222-4222-8222-222222222222", slug: "atlas", name: "Atlas", agentId: null };
+    await writeFile(join(dir, "bots.json"), JSON.stringify([opus, atlas]));
     const r = recorder();
-    // Unopened native bot with no Discord channel -> briefings screen
-    await service.handleNotify({ title: "Atlas alert", body: "hello", channel: "atlas" }, mockPaseo(), r.notifications);
-    // Archived native bot with discordChannelName -> falls back to Discord main tab
-    await service.handleNotify({ title: "Opus alert", body: "hello", channel: "claude" }, mockPaseo(), r.notifications);
-
-    assert.equal(r.sent[0].open.type, "screen");
-    assert.equal(r.sent[0].open.screenId, BRIEFINGS_SCREEN_ID);
-    assert.deepEqual(r.sent[1].open, { type: "agent", agentId: "agt_main" });
+    const paseo = mockPaseo({ ...main, archivedAt: "2026-12-08T03:00:00Z" });
+    for (const channel of ["atlas", "opus"]) {
+      await service.handleNotify({ title: "Bot alert", body: "hello", channel }, paseo, r.notifications);
+    }
+    assert.equal(r.sent.length, 2);
+    for (const { open } of r.sent) {
+      assert.equal(open.type, "screen");
+      assert.equal(open.screenId, BRIEFINGS_SCREEN_ID);
+      assert.ok(open.params.id);
+    }
   });
 });
 
@@ -262,7 +195,7 @@ test("completed native bot turns push the bot name and cleaned final reply witho
     const agentId = "agt_native_done";
     await writeFile(join(dir, "bots.json"), JSON.stringify([{
       id: botId, slug: "atlas", name: "Atlas Current", portrait: "bean", color: "#83CBAC",
-      mode: "native", discordChannelName: "", cwd: dir, workspaceId: "wks_native",
+      cwd: dir, workspaceId: "wks_native",
       agentId, memoryFile: "atlas.md", rollover: { enabled: false },
     }]));
     const r = recorder();
