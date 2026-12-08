@@ -8,7 +8,7 @@ import {
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View, type ViewStyle } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { petChanges, petRpc, type Pet } from "../shared/pets";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
@@ -17,7 +17,7 @@ import { BotSettings, errorMessages } from "./settings";
 import { todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
-import { contextMenuProps } from "./web";
+import { claimPopoverAnchor, contextMenuProps } from "./web";
 
 export function petsListQueryKey(hostId: string) {
   return ["paseo-pets", "list", hostId] as const;
@@ -129,10 +129,36 @@ type BotRowViewProps = {
   statusColor: string | null;
   onOpen(bot: Pet): void;
   onMenu(bot: Pet): void;
+  registerAnchor(botId: string, node: unknown): void;
 };
 
+// An invisible kit SidebarRow over the top of a bot row: the popover anchor (see claimPopoverAnchor).
+// `visibility` also drops it from the tab order and the accessibility tree; it still measures.
+const ANCHOR_PROXY_STYLE = {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  right: 0,
+  opacity: 0,
+  visibility: "hidden",
+} as unknown as ViewStyle;
+const noop = () => {};
+
+const BotAnchorProxy = memo(function BotAnchorProxy({ botId, label, registerAnchor }: {
+  botId: string;
+  label: string;
+  registerAnchor(botId: string, node: unknown): void;
+}) {
+  const ref = useCallback((node: View | null) => registerAnchor(botId, node), [botId, registerAnchor]);
+  return (
+    <View ref={ref} pointerEvents="none" aria-hidden style={ANCHOR_PROXY_STYLE}>
+      <SidebarRow id={`anchor-${botId}`} label={label} onPress={noop} />
+    </View>
+  );
+});
+
 // Pure view: re-renders only when one of its primitive props changes.
-const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, unread, busy, statusColor, onOpen, onMenu }: BotRowViewProps) {
+const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, unread, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
   const [hovered, setHovered] = useState(false);
   const m = rowMetrics(compact);
   const bg = active || hovered ? theme.colors.surface1 : "transparent";
@@ -144,6 +170,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
       onPointerLeave={hoverMenu ? () => setHovered(false) : undefined}
       style={{ ...row, gap: 4, borderRadius: 8, backgroundColor: bg, paddingRight: 8 }}
     >
+      {hoverMenu && <BotAnchorProxy botId={bot.id} label={bot.name} registerAnchor={registerAnchor} />}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={unread ? `${bot.name}, new reply` : bot.name}
@@ -217,6 +244,7 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"
       busy={props.busy}
       onOpen={props.onOpen}
       onMenu={props.onMenu}
+      registerAnchor={props.registerAnchor}
       active={active}
       unread={unread && !active}
       statusColor={statusColor}
@@ -406,8 +434,25 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     else void rotateSession(bot, action === "rollover");
   };
 
+  // Wide web layouts anchor the menu to the bot's row; compact layouts open a bottom sheet.
+  const anchorsRef = useRef(new Map<string, unknown>());
+  const registerAnchor = useCallback((botId: string, node: unknown) => {
+    if (node) anchorsRef.current.set(botId, node);
+    else anchorsRef.current.delete(botId);
+  }, []);
+
   handlersRef.current.menu = (bot: Pet) => {
-    openPopover(makeBotMenu(bot, (target, action) => actionRef.current(target, action)));
+    const menu = makeBotMenu(bot, (target, action) => actionRef.current(target, action));
+    const anchor = hoverMenu ? anchorsRef.current.get(bot.id) : undefined;
+    if (!anchor) {
+      openPopover(menu);
+      return;
+    }
+    // After the current press or contextmenu event has finished dispatching.
+    setTimeout(() => {
+      claimPopoverAnchor(anchor);
+      openPopover(menu);
+    }, 0);
   };
 
   const onOpen = useCallback((bot: Pet) => { void handlersRef.current.open(bot); }, []);
@@ -489,6 +534,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
               busy={busyBotId === bot.id}
               onOpen={onOpen}
               onMenu={onMenu}
+              registerAnchor={registerAnchor}
             />
           ))}
         </View>
