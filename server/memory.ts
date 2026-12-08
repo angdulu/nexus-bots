@@ -105,20 +105,22 @@ export function parseHandoffDocument(raw: string): { targetAgentId: string | nul
 }
 
 function formatSingleTurn(index: number, turn: HandoffTurn): string {
-  return `### Turn ${index}\n**User:** ${turn.user.trim()}\n\n**Assistant:** ${turn.assistant.trim()}`;
+  const user = turn.user.trim();
+  const prompt = user ? `**User:** ${user}\n\n` : "";
+  return `### Turn ${index}\n${prompt}**Assistant:** ${turn.assistant.trim()}`;
 }
 
 function fitTurnText(turn: HandoffTurn, maxBytes: number): HandoffTurn | null {
   const overhead = Buffer.byteLength("### Turn 99\n**User:** \n\n**Assistant:** ", "utf8") + 16;
   const budget = maxBytes - overhead;
   if (budget < 80) return null;
-  const userBudget = Math.floor(budget * 0.35);
+  const userBudget = turn.user.trim() ? Math.floor(budget * 0.35) : 0;
   const assistantBudget = budget - userBudget;
   const userCut = truncateUtf8AtLineBoundary(turn.user.trim(), userBudget);
   const assistantCut = truncateUtf8AtLineBoundary(turn.assistant.trim(), assistantBudget);
   const user = userCut.truncated ? `${userCut.text}…` : userCut.text;
   const assistant = assistantCut.truncated ? `${assistantCut.text}…` : assistantCut.text;
-  if (!user || !assistant) return null;
+  if (!assistant) return null;
   return { user, assistant };
 }
 
@@ -135,7 +137,7 @@ export function formatHandoffDocument(input: {
 }): { content: string; includedTurns: number } {
   const maxBytes = input.maxBytes ?? HANDOFF_MAX_BYTES;
   const recent = input.turns
-    .filter((t) => t.user.trim().length > 0 && t.assistant.trim().length > 0)
+    .filter((turn) => turn.assistant.trim().length > 0)
     .slice(-HANDOFF_MAX_TURNS);
   if (recent.length === 0) {
     return { content: "", includedTurns: 0 };

@@ -1,3 +1,4 @@
+import { extractCompletedTurnsFromTimeline } from "../shared/rollover-turns.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,7 +23,6 @@ import {
   computeRolloverHardCeiling,
   computeRolloverThreshold,
   evaluateRolloverUsage,
-  extractCompletedTurnsFromTimeline,
   isContextOverflowError,
   isQuotaOrAuthError,
 } from "../server/rollover.ts";
@@ -1383,4 +1383,29 @@ test("wrap-up asks for delegated agent IDs, work, status, and outstanding follow
   const prompt = buildWrapUpPrompt({ name: "CeilingTest", slug: "ceilingtest" }, "/tmp/memory.md");
   assert.match(prompt, /delegated worker.*Paseo agent ID, task, status/);
   assert.match(prompt, /verification, reporting, or follow-up still owed in private bot memory/);
+});
+
+test("rollover preserves the final answer from a scheduled turn with no visible prompt", () => {
+  const entries = [
+    { seqStart: 1, turnId: "scheduled", item: { type: "assistant_message", text: "Checking sources." } },
+    { seqStart: 2, turnId: "scheduled", item: { type: "tool_call", callId: "search" } },
+    { seqStart: 3, turnId: "scheduled", item: { type: "assistant_message", text: "Research results" } },
+    {
+      seqStart: 4,
+      turnId: "wrapup",
+      item: { type: "user_message", text: "Wrap up", clientMessageId: `${ROLLOVER_WRAPUP_PREFIX}abc` },
+    },
+    { seqStart: 5, turnId: "wrapup", item: { type: "assistant_message", text: "Saved." } },
+  ];
+
+  const turns = extractCompletedTurnsFromTimeline(entries, 1);
+  assert.deepEqual(turns, [{ user: "", assistant: "Research results", assistantSeqs: [3] }]);
+  const handoff = formatHandoffDocument({
+    targetAgentId: "new",
+    previousAgentId: "old",
+    rolledOverAt: "2026-12-08T18:04:14.777Z",
+    turns,
+  });
+  assert.match(handoff.content, /\*\*Assistant:\*\* Research results/);
+  assert.doesNotMatch(handoff.content, /\*\*User:/);
 });

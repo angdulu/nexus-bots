@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Markdown, StreamedText } from "@getpaseo/plugin/client/ui";
 import type { RolloverTimelineData } from "../shared/pets";
+import { extractCompletedTurnsFromTimeline } from "../shared/rollover-turns";
 import { Label, wrapRow, type Theme } from "./ui";
 
 function SessionLink({ theme, compact, label, onPress }: {
@@ -49,8 +50,8 @@ function MessageBubble({ text, theme, user = false }: { text: string; theme: The
 
 function ArchivedAnswer({ agentId, seqs, preview, theme }: {
   agentId: string;
-  seqs: number[];
-  preview: string;
+  seqs?: number[];
+  preview?: string;
   theme: Theme;
 }) {
   const paseo = usePaseo();
@@ -60,18 +61,24 @@ function ArchivedAnswer({ agentId, seqs, preview, theme }: {
     let active = true;
     void paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 32, wholeTurns: true })
       .then(({ entries }) => {
+        if (!active) return;
+        if (!seqs) {
+          setAnswer(extractCompletedTurnsFromTimeline(entries, 1)[0]?.assistant ?? null);
+          return;
+        }
         const replies = new Map<number, string>();
         for (const { seqStart, item } of entries) {
           if (item.type === "assistant_message") replies.set(seqStart, item.text.trim());
         }
         const texts = seqs.map((seq) => replies.get(seq));
-        if (active && texts.every((text) => text)) setAnswer(texts.join("\n\n"));
+        if (texts.every((text) => text)) setAnswer(texts.join("\n\n"));
       })
       .catch(() => {});
     return () => { active = false; };
   }, [agentId, paseo, seqs]);
 
-  return <MessageBubble text={answer ?? preview} theme={theme} />;
+  const text = answer ?? preview;
+  return text ? <MessageBubble text={text} theme={theme} /> : null;
 }
 
 export function RolloverTimelineCard({
@@ -126,7 +133,7 @@ export function RolloverTimelineCard({
         <View style={{ gap: 16 }}>
           {data.turns.map((turn, index, turns) => (
             <Fragment key={index}>
-              <MessageBubble text={turn.user} theme={theme} user />
+              {turn.user ? <MessageBubble text={turn.user} theme={theme} user /> : null}
               {index === turns.length - 1 && data.latestAnswerSeqs && previousAgentId ? (
                 <ArchivedAnswer agentId={previousAgentId} seqs={data.latestAnswerSeqs} preview={turn.assistant} theme={theme} />
               ) : (
@@ -135,6 +142,8 @@ export function RolloverTimelineCard({
             </Fragment>
           ))}
         </View>
+      ) : previousAgentId ? (
+        <ArchivedAnswer agentId={previousAgentId} theme={theme} />
       ) : null}
     </View>
   );
