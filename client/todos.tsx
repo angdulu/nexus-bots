@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -6,18 +6,22 @@ import { Pressable, Text, View } from "react-native";
 import {
   addDaysKst,
   countUrgentTodos,
+  formatDateInput,
   formatDueLabel,
+  formatShortDate,
   groupTodos,
   isValidDateString,
   kstDateString,
+  monthGrid,
+  nextWeekDateKst,
+  parseDueInput,
+  thisWeekendDateKst,
   todoChanges,
   todosRpc,
-  weekendDateKst,
   type Todo,
   type TodoGroupKey,
 } from "../shared/todos";
 import {
-  Chip,
   EmptyState,
   Hairline,
   InlineInput,
@@ -64,50 +68,271 @@ function formatTodoError(code: string | undefined): string {
   }
 }
 
-function DuePicker({ theme, value, onChange }: { theme: Theme; value: string; onChange(next: string): void }) {
+function DateMenuItem({ theme, icon, title, subtitle, selected, onPress }: {
+  theme: Theme;
+  icon?: string;
+  title: string;
+  subtitle?: string;
+  selected?: boolean;
+  onPress(): void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="menuitem"
+      accessibilityState={{ selected: Boolean(selected) }}
+      accessibilityLabel={subtitle ? `${title}, ${subtitle}` : title}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        ...row,
+        gap: 12,
+        paddingHorizontal: 12,
+        paddingVertical: subtitle ? 7 : 10,
+        borderRadius: 8,
+        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+      })}
+    >
+      <View style={{ width: 18, alignItems: "center" }}>
+        {icon ? <Icon name={icon} size={16} color={theme.colors.foregroundMuted} /> : null}
+      </View>
+      <View style={{ flex: 1, gap: 1 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{title}</Text>
+        {subtitle ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{subtitle}</Text> : null}
+      </View>
+      {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+    </Pressable>
+  );
+}
+
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAY_HEADERS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+const DAY_CELL = 36;
+
+function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string; onPick(date: string): void }) {
+  const today = kstDateString();
+  const initial = isValidDateString(value) ? value : today;
+  const [text, setText] = useState(formatDateInput(initial));
+  const [view, setView] = useState({ year: Number(initial.slice(0, 4)), month: Number(initial.slice(5, 7)) });
+  const [error, setError] = useState("");
+  const typed = parseDueInput(text);
+
+  function shiftMonth(delta: number) {
+    setView(({ year, month }) => {
+      const index = year * 12 + (month - 1) + delta;
+      return { year: Math.floor(index / 12), month: (index % 12) + 1 };
+    });
+  }
+
+  function changeText(next: string) {
+    setText(next);
+    if (error) setError("");
+    const parsed = parseDueInput(next);
+    if (parsed) setView({ year: Number(parsed.slice(0, 4)), month: Number(parsed.slice(5, 7)) });
+  }
+
+  function submitText() {
+    if (typed) onPick(typed);
+    else setError("Use a date like 12/31/2026.");
+  }
+
+  const navButton = (icon: string, label: string, onPress: () => void) => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={6}
+      onPress={onPress}
+      style={({ pressed }) => ({ width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: 14, opacity: pressed ? 0.5 : 1 })}
+    >
+      <Icon name={icon} size={icon === "Dot" ? 22 : 16} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+
+  return (
+    <View style={{ gap: 8, padding: 10 }}>
+      <View style={{ ...row, gap: 8 }}>
+        <InlineInput
+          theme={theme}
+          size={15}
+          value={text}
+          onChangeText={changeText}
+          placeholder="MM/DD/YYYY"
+          maxLength={10}
+          keyboardType="numbers-and-punctuation"
+          returnKeyType="done"
+          onSubmitEditing={submitText}
+          style={{ flex: 1, borderBottomWidth: 1, borderBottomColor: error ? theme.colors.statusDanger : theme.colors.border }}
+        />
+        <TextAction theme={theme} label="Set" disabled={!typed} onPress={submitText} />
+      </View>
+      {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
+      <View style={{ ...row, justifyContent: "space-between", paddingTop: 2 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+          {MONTH_NAMES[view.month - 1]} {view.year}
+        </Text>
+        <View style={{ ...row, gap: 2 }}>
+          {navButton("ChevronLeft", "Previous month", () => shiftMonth(-1))}
+          {navButton("Dot", "This month", () => setView({ year: Number(today.slice(0, 4)), month: Number(today.slice(5, 7)) }))}
+          {navButton("ChevronRight", "Next month", () => shiftMonth(1))}
+        </View>
+      </View>
+      <View style={{ alignSelf: "center" }}>
+        <View style={{ flexDirection: "row" }}>
+          {WEEKDAY_HEADERS.map((day) => (
+            <Text key={day} style={{ width: DAY_CELL, textAlign: "center", color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600", paddingBottom: 4 }}>
+              {day}
+            </Text>
+          ))}
+        </View>
+        {monthGrid(view.year, view.month).map((week) => (
+          <View key={week[0]} style={{ flexDirection: "row" }}>
+            {week.map((date) => {
+              const inMonth = Number(date.slice(5, 7)) === view.month;
+              const selected = date === value;
+              const isToday = date === today;
+              return (
+                <Pressable
+                  key={date}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={formatShortDate(date)}
+                  onPress={() => onPick(date)}
+                  style={({ pressed }) => ({
+                    width: DAY_CELL,
+                    height: 32,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    borderRadius: 8,
+                    backgroundColor: selected ? theme.colors.accent : pressed || isToday ? theme.colors.surface2 : "transparent",
+                  })}
+                >
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      fontWeight: selected || isToday ? "600" : "400",
+                      color: selected
+                        ? theme.colors.accentForeground
+                        : isToday
+                          ? theme.colors.accent
+                          : inMonth
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                      opacity: inMonth || selected ? 1 : 0.5,
+                    }}
+                  >
+                    {Number(date.slice(8, 10))}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+/** Reminders-style date control: an "Add Date" pill that opens a menu; Custom… opens a calendar. */
+function DuePicker({ theme, value, onChange, extra }: {
+  theme: Theme;
+  value: string;
+  onChange(next: string): void;
+  /** Extra pills shown beside the date pill. */
+  extra?: ReactNode;
+}) {
+  const [panel, setPanel] = useState<"closed" | "menu" | "custom">("closed");
+  const trimmed = value.trim();
+  const hasDate = isValidDateString(trimmed);
   const today = kstDateString();
   const presets = [
     { label: "Today", date: today },
     { label: "Tomorrow", date: addDaysKst(today, 1) },
-    { label: "Weekend", date: weekendDateKst() },
+    { label: "This Weekend", date: thisWeekendDateKst() },
+    { label: "Next Week", date: nextWeekDateKst() },
   ];
-  const trimmed = value.trim();
-  const custom = trimmed !== "" && !presets.some((preset) => preset.date === trimmed);
-  const [picking, setPicking] = useState(custom);
+  const presetMatch = presets.some((preset) => preset.date === trimmed);
+
+  function pick(next: string) {
+    onChange(next);
+    setPanel("closed");
+  }
+
+  const pillStyle = (pressed: boolean) => ({
+    ...row,
+    gap: 6,
+    height: 30,
+    paddingHorizontal: 12,
+    borderRadius: 15,
+    backgroundColor: pressed || panel !== "closed" ? theme.colors.surface2 : theme.colors.surface1,
+  });
+
   return (
     <View style={{ gap: 8 }}>
-      <View style={{ ...wrapRow, gap: 6 }}>
-        {presets.map((preset) => (
-          <Chip
-            key={preset.label}
-            theme={theme}
-            label={preset.label}
-            active={trimmed === preset.date}
-            onPress={() => { setPicking(false); onChange(trimmed === preset.date ? "" : preset.date); }}
-          />
-        ))}
-        <Chip
-          theme={theme}
-          icon="Calendar"
-          label={custom && isValidDateString(trimmed) ? formatDueLabel(trimmed) : "Pick date…"}
-          active={custom || picking}
-          onPress={() => setPicking((open) => !open)}
-        />
+      <View style={{ ...wrapRow, gap: 8 }}>
+        <View style={{ ...row, gap: 0 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: panel !== "closed" }}
+            accessibilityLabel={hasDate ? `Due ${formatDueLabel(trimmed)}, change date` : "Add date"}
+            onPress={() => setPanel((open) => (open === "closed" ? "menu" : "closed"))}
+            style={({ pressed }) => pillStyle(pressed)}
+          >
+            <Icon name="Calendar" size={14} color={hasDate ? theme.colors.accent : theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 13, fontWeight: "500", color: hasDate ? theme.colors.accent : theme.colors.foreground }}>
+              {hasDate ? `${formatDueLabel(trimmed)} · ${formatShortDate(trimmed)}` : "Add Date"}
+            </Text>
+          </Pressable>
+          {hasDate && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Remove date"
+              hitSlop={8}
+              onPress={() => pick("")}
+              style={({ pressed }) => ({ width: 26, height: 30, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.5 : 1 })}
+            >
+              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          )}
+        </View>
+        {extra}
       </View>
-      {picking && (
-        <View style={{ ...row, gap: 8 }}>
-          <InlineInput
-            theme={theme}
-            size={14}
-            value={value}
-            onChangeText={onChange}
-            placeholder="YYYY-MM-DD"
-            maxLength={10}
-            autoFocus
-            keyboardType="numbers-and-punctuation"
-            style={{ flex: 1, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}
-          />
-          {trimmed !== "" && <TextAction theme={theme} label="Clear" color={theme.colors.foregroundMuted} onPress={() => onChange("")} />}
+      {panel !== "closed" && (
+        <View
+          style={{
+            width: "100%",
+            maxWidth: 300,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            padding: panel === "menu" ? 4 : 0,
+          }}
+        >
+          {panel === "menu" ? (
+            <View>
+              <DateMenuItem theme={theme} title="None" selected={!hasDate} onPress={() => pick("")} />
+              {presets.map((preset) => (
+                <DateMenuItem
+                  key={preset.label}
+                  theme={theme}
+                  icon="Calendar"
+                  title={preset.label}
+                  subtitle={formatShortDate(preset.date)}
+                  selected={trimmed === preset.date}
+                  onPress={() => pick(preset.date)}
+                />
+              ))}
+              <View style={{ height: 1, backgroundColor: theme.colors.border, marginVertical: 4, marginHorizontal: 12 }} />
+              <DateMenuItem
+                theme={theme}
+                icon="CalendarDays"
+                title="Custom…"
+                subtitle={hasDate && !presetMatch ? formatShortDate(trimmed) : "Use the calendar to pick a date"}
+                selected={hasDate && !presetMatch}
+                onPress={() => setPanel("custom")}
+              />
+            </View>
+          ) : (
+            <CalendarPicker theme={theme} value={trimmed} onPick={pick} />
+          )}
         </View>
       )}
     </View>
@@ -131,9 +356,7 @@ function AddRow({ theme, compact, busy, onAdd }: {
   const [due, setDue] = useState("");
   const [note, setNote] = useState("");
   const [noteOpen, setNoteOpen] = useState(false);
-  const [focused, setFocused] = useState(false);
   const [error, setError] = useState("");
-  const expanded = focused || title !== "" || due !== "" || noteOpen;
 
   function reset() {
     setTitle("");
@@ -161,8 +384,6 @@ function AddRow({ theme, compact, busy, onAdd }: {
           size={m.title}
           value={title}
           onChangeText={(text) => { setTitle(text); if (error) setError(""); }}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
           placeholder="Add a to-do"
           maxLength={100}
           returnKeyType="done"
@@ -172,28 +393,38 @@ function AddRow({ theme, compact, busy, onAdd }: {
         />
         {title.trim() !== "" && <TextAction theme={theme} label="Add" busy={busy} onPress={submit} />}
       </View>
-      {expanded && (
-        <View style={{ paddingLeft: TEXT_INSET, gap: 10, paddingBottom: 8 }}>
-          <DuePicker theme={theme} value={due} onChange={(next) => { setDue(next); if (error) setError(""); }} />
-          {noteOpen ? (
-            <InlineInput
-              theme={theme}
-              size={m.secondary}
-              value={note}
-              onChangeText={setNote}
-              placeholder="Note"
-              multiline
-              maxLength={1000}
-              style={{ borderBottomWidth: 1, borderBottomColor: theme.colors.border, textAlignVertical: "top" }}
-            />
-          ) : (
-            <View style={{ flexDirection: "row" }}>
-              <TextAction theme={theme} label="+ Note" color={theme.colors.foregroundMuted} onPress={() => setNoteOpen(true)} />
-            </View>
+      <View style={{ paddingLeft: TEXT_INSET, gap: 10, paddingBottom: 8 }}>
+        <DuePicker
+          theme={theme}
+          value={due}
+          onChange={(next) => { setDue(next); if (error) setError(""); }}
+          extra={noteOpen ? null : (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Add note"
+              onPress={() => setNoteOpen(true)}
+              style={({ pressed }) => ({ ...row, gap: 6, height: 30, paddingHorizontal: 12, borderRadius: 15, backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1 })}
+            >
+              <Icon name="NotebookPen" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={{ fontSize: 13, fontWeight: "500", color: theme.colors.foreground }}>Note</Text>
+            </Pressable>
           )}
-          {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
-        </View>
-      )}
+        />
+        {noteOpen && (
+          <InlineInput
+            theme={theme}
+            size={m.secondary}
+            value={note}
+            onChangeText={setNote}
+            placeholder="Note"
+            multiline
+            autoFocus
+            maxLength={1000}
+            style={{ borderBottomWidth: 1, borderBottomColor: theme.colors.border, textAlignVertical: "top" }}
+          />
+        )}
+        {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
+      </View>
     </View>
   );
 }

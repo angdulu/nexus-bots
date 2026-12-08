@@ -10,6 +10,12 @@ import {
   formatDueChip,
   groupTodos,
   isValidDateString,
+  formatDateInput,
+  formatShortDate,
+  monthGrid,
+  nextWeekDateKst,
+  parseDueInput,
+  thisWeekendDateKst,
   todosRpc,
   weekendDateKst,
 } from "../shared/todos.ts";
@@ -334,4 +340,33 @@ test("KST grouping, due chips, weekend helper, and date validation", () => {
   assert.equal(isValidDateString("2026-12-11"), true);
   assert.equal(isValidDateString("2026-02-30"), false);
   assert.equal(isValidDateString("12/11"), false);
+});
+
+test("date menu presets, custom input parsing, and month grid", () => {
+  const tue = Date.parse("2026-12-07T19:00:00.000Z"); // Tue 2026-12-08 KST
+  const sat = Date.parse("2026-12-11T19:00:00.000Z"); // Sat 2026-12-12 KST
+  const sun = Date.parse("2026-12-12T19:00:00.000Z"); // Sun 2026-12-13 KST
+  const mon = Date.parse("2026-12-13T19:00:00.000Z"); // Mon 2026-12-14 KST
+  assert.equal(thisWeekendDateKst(tue), "2026-12-12");
+  assert.equal(thisWeekendDateKst(sat), "2026-12-19");
+  assert.equal(thisWeekendDateKst(sun), "2026-12-19");
+  assert.equal(nextWeekDateKst(tue), "2026-12-14");
+  assert.equal(nextWeekDateKst(sun), "2026-12-14");
+  assert.equal(nextWeekDateKst(mon), "2026-12-21");
+  assert.equal(formatShortDate("2026-12-08"), "12/8/26");
+  assert.equal(formatDateInput("2026-12-08"), "12/08/2026");
+
+  assert.equal(parseDueInput("2026-12-31", tue), "2026-12-31");
+  assert.equal(parseDueInput("12/31/2026", tue), "2026-12-31");
+  assert.equal(parseDueInput("1/5/27", tue), "2027-01-05");
+  assert.equal(parseDueInput("12/20", tue), "2026-12-20");
+  assert.equal(parseDueInput("1/5", tue), "2027-01-05"); // past this year -> next year
+  assert.equal(parseDueInput("2/30/2027", tue), null);
+  assert.equal(parseDueInput("tomorrow", tue), null);
+
+  const grid = monthGrid(2026, 12);
+  assert.equal(grid.length, 6);
+  assert.equal(grid[0][0], "2026-11-29");
+  assert.equal(grid[0][2], "2026-12-01");
+  assert.equal(grid[5][6], "2027-01-09");
 });
