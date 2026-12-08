@@ -456,7 +456,7 @@ function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
   }
 
   return (
-    <View style={{ flex: 1, gap: 10, paddingVertical: 4 }}>
+    <View style={{ flex: 1, gap: 10 }}>
       <InlineInput
         theme={theme}
         size={m.title}
@@ -467,7 +467,7 @@ function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
         autoFocus
         returnKeyType="done"
         onSubmitEditing={save}
-        style={{ fontWeight: "500" }}
+        style={{ paddingVertical: 0, minHeight: Math.round(m.title * 1.35) }}
       />
       <InlineInput
         theme={theme}
