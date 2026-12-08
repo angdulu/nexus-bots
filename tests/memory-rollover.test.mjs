@@ -13,6 +13,7 @@ import {
 } from "../server/memory.ts";
 import {
   ROLLOVER_WRAPUP_PREFIX,
+  buildRolloverCardData,
   computeRolloverThreshold,
   evaluateRolloverUsage,
   extractCompletedTurnsFromTimeline,
@@ -640,10 +641,17 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     assert.ok(continued && archived);
     assert.equal(continued.item.kind, ROLLOVER_TIMELINE_KIND);
     assert.equal(continued.item.version, ROLLOVER_TIMELINE_VERSION);
-    assert.equal(rolloverTimelineDataSchema.parse(continued.item.data).direction, "continued");
-    assert.equal(rolloverTimelineDataSchema.parse(continued.item.data).handoffTurns, 4);
-    assert.equal(rolloverTimelineDataSchema.parse(archived.item.data).direction, "archived");
-    assert.equal(rolloverTimelineDataSchema.parse(archived.item.data).nextAgentId, newAgentId);
+    const card = rolloverTimelineDataSchema.parse(continued.item.data);
+    assert.equal(card.direction, "continued");
+    assert.equal(card.previousAgentId, oldAgentId);
+    assert.equal(card.handoffTurns, 4);
+    assert.deepEqual(card.turns, [2, 3, 4, 5].map((n) => ({ user: `Q${n}`, assistant: `A${n}` })));
+    const notice = rolloverTimelineDataSchema.parse(archived.item.data);
+    assert.equal(archived.item.type, "plugin");
+    assert.equal(archived.item.id, "system:rollover:archived");
+    assert.equal(notice.direction, "archived");
+    assert.equal(notice.nextAgentId, newAgentId);
+    assert.equal(notice.turns, undefined);
 
     // bots.json updated with newAgentId & lastRolledOverAt
     const listed = (await service.handleRpc({ op: "list" }, paseo)).pets;
@@ -1145,4 +1153,60 @@ test("handoff extraction & rollover handle agent-to-agent prompts (tool_call wit
     await rm(botsDir, { recursive: true, force: true });
     await rm(cwdDir, { recursive: true, force: true });
   }
+});
+
+test("version 1 rollover item schema accepts saved dividers without preview turns", () => {
+  const saved = {
+    direction: "continued",
+    botId: "bot-b",
+    botName: "Bot",
+    reason: "manual",
+    previousAgentId: "old",
+    nextAgentId: "new",
+    hostId: "srv_test",
+    handoffTurns: 2,
+    wrapUpSummary: "Saved.",
+    usageUsedTokens: 340,
+    usageMaxTokens: 1000000,
+    rolledOverAt: "2026-12-07T18:00:00.000Z",
+  };
+  assert.equal(ROLLOVER_TIMELINE_VERSION, 1);
+  assert.deepEqual(rolloverTimelineDataSchema.parse(saved), saved);
+  assert.equal(rolloverTimelineDataSchema.safeParse({
+    ...saved,
+    turns: Array(5).fill({ user: "Q", assistant: "A" }),
+  }).success, false);
+});
+
+test("rollover card keeps only the packed handoff turns within 6 KiB of serialized JSON", () => {
+  const base = {
+    direction: "continued",
+    botId: "bot-b",
+    botName: "Bot",
+    reason: "manual",
+    previousAgentId: "old",
+    nextAgentId: "new",
+    hostId: "srv_test",
+    rolledOverAt: "2026-12-07T18:00:00.000Z",
+  };
+  const turns = [
+    { user: "Excluded", assistant: "Excluded answer" },
+    { user: "질문" + '🔹"'.repeat(200), assistant: "답변" + '\t\"'.repeat(3300) },
+  ];
+  const handoff = formatHandoffDocument({ ...base, targetAgentId: base.nextAgentId, turns });
+  assert.equal(handoff.includedTurns, 1);
+  assert.match(handoff.content, /답변/);
+  assert.doesNotMatch(handoff.content, /Excluded/);
+
+  const data = buildRolloverCardData({ ...base, handoffTurns: handoff.includedTurns }, handoff.turns);
+  const json = JSON.stringify(data);
+  assert.ok(Buffer.byteLength(json, "utf8") <= HANDOFF_MAX_BYTES);
+  const parsed = rolloverTimelineDataSchema.parse(JSON.parse(json));
+  assert.equal(parsed.turns.length, 1);
+  assert.equal(parsed.turns[0].user, handoff.turns[0].user);
+  assert.ok(handoff.turns[0].assistant.startsWith(parsed.turns[0].assistant.slice(0, -1)));
+  assert.match(parsed.turns[0].assistant, /^답변.*…$/);
+  assert.doesNotMatch(json, /Excluded|�/);
+
+  assert.equal(buildRolloverCardData({ ...base, handoffTurns: 0 }, []).turns, undefined);
 });

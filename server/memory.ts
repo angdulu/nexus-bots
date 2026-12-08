@@ -132,13 +132,13 @@ export function formatHandoffDocument(input: {
   rolledOverAt: string;
   turns: readonly HandoffTurn[];
   maxBytes?: number;
-}): { content: string; includedTurns: number } {
+}): { content: string; includedTurns: number; turns: HandoffTurn[] } {
   const maxBytes = input.maxBytes ?? HANDOFF_MAX_BYTES;
   const recent = input.turns
     .filter((t) => t.user.trim().length > 0 && t.assistant.trim().length > 0)
     .slice(-HANDOFF_MAX_TURNS);
   if (recent.length === 0) {
-    return { content: "", includedTurns: 0 };
+    return { content: "", includedTurns: 0, turns: [] };
   }
 
   const header = [
@@ -151,7 +151,7 @@ export function formatHandoffDocument(input: {
   const headerBytes = Buffer.byteLength(header, "utf8");
   const bodyBudget = maxBytes - headerBytes;
   if (bodyBudget <= 64) {
-    return { content: "", includedTurns: 0 };
+    return { content: "", includedTurns: 0, turns: [] };
   }
 
   // Pack from newest to oldest so the most recent context is always preserved.
@@ -177,17 +177,17 @@ export function formatHandoffDocument(input: {
   }
 
   if (selectedReversed.length === 0) {
-    return { content: "", includedTurns: 0 };
+    return { content: "", includedTurns: 0, turns: [] };
   }
 
   const ordered = selectedReversed.reverse();
   const body = ordered.map((turn, idx) => formatSingleTurn(idx + 1, turn)).join("\n\n");
   const full = `${header}${body}\n`;
   if (Buffer.byteLength(full, "utf8") <= maxBytes) {
-    return { content: full, includedTurns: ordered.length };
+    return { content: full, includedTurns: ordered.length, turns: ordered };
   }
   const safe = truncateUtf8AtLineBoundary(full, maxBytes);
-  return { content: safe.text, includedTurns: ordered.length };
+  return { content: safe.text, includedTurns: ordered.length, turns: ordered };
 }
 
 export async function writeHandoffFile(handoffsDir: string, slug: string, content: string): Promise<string> {

@@ -6,6 +6,7 @@ import {
   type RolloverTimelineData,
 } from "../shared/pets.ts";
 import {
+  HANDOFF_MAX_BYTES,
   HANDOFF_MAX_TURNS,
   MEMORY_SOFT_CAP_BYTES,
   clearHandoffFile,
@@ -230,6 +231,45 @@ export function extractCompletedTurnsFromTimeline(
   return completed.slice(-maxTurns);
 }
 
+function fitPreviewText(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(JSON.stringify(text), "utf8") - 2 <= maxBytes) return text;
+
+  let bytes = Buffer.byteLength("…", "utf8");
+  let end = 0;
+  for (const character of text) {
+    bytes += Buffer.byteLength(JSON.stringify(character), "utf8") - 2;
+    if (bytes > maxBytes) break;
+    end += character.length;
+  }
+  return `${text.slice(0, end).trimEnd()}…`;
+}
+
+export function buildRolloverCardData(
+  data: RolloverTimelineData,
+  turns: readonly HandoffTurn[],
+): RolloverTimelineData {
+  if (!turns.length) return data;
+
+  const card = { ...data, turns: [...turns] };
+  if (Buffer.byteLength(JSON.stringify(card), "utf8") <= HANDOFF_MAX_BYTES) return card;
+
+  // Count JSON field overhead and escapes so quotes and newlines fit the same cap as UTF-8 text.
+  const emptyCard = { ...data, turns: turns.map(() => ({ user: "", assistant: "" })) };
+  const bytesPerTurn = Math.floor(
+    (HANDOFF_MAX_BYTES - Buffer.byteLength(JSON.stringify(emptyCard), "utf8")) / turns.length,
+  );
+  const userBytes = Math.floor(bytesPerTurn / 3);
+  if (userBytes < 3) return data;
+  return {
+    ...data,
+    turns: turns.map(({ user, assistant }) => {
+      const userPreview = fitPreviewText(user, userBytes);
+      const remainingBytes = bytesPerTurn - (Buffer.byteLength(JSON.stringify(userPreview), "utf8") - 2);
+      return { user: userPreview, assistant: fitPreviewText(assistant, remainingBytes) };
+    }),
+  };
+}
+
 type BotStoreHandle = {
   paths: {
     dir: string;
@@ -416,7 +456,7 @@ export function createRolloverController(deps: {
     return { ready: true, snap };
   }
 
-  async function appendRolloverDivider(
+  async function appendRolloverItem(
     paseo: PaseoClient,
     agentId: string,
     data: RolloverTimelineData,
@@ -426,13 +466,13 @@ export function createRolloverController(deps: {
     try {
       await ref.timeline.append({
         type: "plugin",
-        id: `rollover-${data.direction}-${randomUUID()}`,
+        id: `${ROLLOVER_MESSAGE_ID_PREFIX}${data.direction}`,
         kind: ROLLOVER_TIMELINE_KIND,
         version: ROLLOVER_TIMELINE_VERSION,
         data,
       });
     } catch (error) {
-      console.error("Bots rollover timeline divider:", error instanceof Error ? error.message : error);
+      console.error("Bots rollover timeline item:", error instanceof Error ? error.message : error);
     }
   }
 
@@ -596,7 +636,7 @@ export function createRolloverController(deps: {
         workspaceMode,
       });
 
-      const baseDivider = {
+      const baseItem = {
         botId: bot.id,
         botName: bot.name,
         reason: effectiveReason,
@@ -604,18 +644,17 @@ export function createRolloverController(deps: {
         nextAgentId: created.agentId,
         hostId,
         handoffTurns: handoff.includedTurns,
-        wrapUpSummary,
         usageUsedTokens: usage.usedTokens,
         usageMaxTokens: usage.maxTokens,
         rolledOverAt,
       };
 
-      await appendRolloverDivider(paseo, created.agentId, {
-        ...baseDivider,
+      await appendRolloverItem(paseo, created.agentId, buildRolloverCardData({
+        ...baseItem,
         direction: "continued",
-      });
-      await appendRolloverDivider(paseo, oldAgentId, {
-        ...baseDivider,
+      }, handoff.turns));
+      await appendRolloverItem(paseo, oldAgentId, {
+        ...baseItem,
         direction: "archived",
       });
 
