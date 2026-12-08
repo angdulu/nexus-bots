@@ -133,6 +133,9 @@ export function Field({ theme, label, error, ...props }: TextInputProps & { them
           backgroundColor: theme.colors.surface0,
           color: theme.colors.foreground,
           fontSize: 14,
+          // Focus shows on the border; drop the browser's focus rectangle on web.
+          outlineWidth: 0,
+          outlineColor: "transparent",
         }}
       />
       {error && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
@@ -329,7 +332,8 @@ export function InlineInput(props: TextInputProps & { theme: Theme; size?: numbe
     <TextInput
       {...rest}
       placeholderTextColor={theme.colors.foregroundMuted}
-      style={[{ color: theme.colors.foreground, fontSize: size, paddingVertical: 4, paddingHorizontal: 0, minHeight: 28 }, style]}
+      // outlineWidth 0: no browser focus rectangle on web, like Paseo's own inputs (form-field.tsx).
+      style={[{ color: theme.colors.foreground, fontSize: size, paddingVertical: 4, paddingHorizontal: 0, minHeight: 28, outlineWidth: 0, outlineColor: "transparent" }, style]}
     />
   );
 }

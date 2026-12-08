@@ -1,8 +1,8 @@
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   addDaysKst,
   countUrgentTodos,
@@ -50,6 +50,9 @@ export function todosQueryKey(hostId: string) {
 
 // Checkbox (20) + gap (12): where row text starts, so separators line up under titles.
 const TEXT_INSET = 32;
+
+// react-native-web renders a multiline input as a 2-row textarea; start the notes line at one row.
+const SINGLE_LINE_ON_WEB = Platform.OS === "web" ? { numberOfLines: 1 } : {};
 
 function formatTodoError(code: string | undefined): string {
   switch (code) {
@@ -240,13 +243,11 @@ function CalendarPicker({ theme, compact, value, onPick }: { theme: Theme; compa
 }
 
 /** Reminders-style date control: an "Add Date" pill that opens a menu; Custom… opens a calendar. */
-function DuePicker({ theme, compact, value, onChange, extra }: {
+function DuePicker({ theme, compact, value, onChange }: {
   theme: Theme;
   compact: boolean;
   value: string;
   onChange(next: string): void;
-  /** Extra pills shown beside the date pill. */
-  extra?: ReactNode;
 }) {
   const [panel, setPanel] = useState<"closed" | "menu" | "custom">("closed");
   const trimmed = value.trim();
@@ -304,7 +305,6 @@ function DuePicker({ theme, compact, value, onChange, extra }: {
             </Pressable>
           )}
         </View>
-        {extra}
       </View>
       {panel !== "closed" && (
         <View
@@ -369,14 +369,12 @@ function AddRow({ theme, compact, busy, onAdd }: {
   const [title, setTitle] = useState("");
   const [due, setDue] = useState("");
   const [note, setNote] = useState("");
-  const [noteOpen, setNoteOpen] = useState(false);
   const [error, setError] = useState("");
 
   function reset() {
     setTitle("");
     setDue("");
     setNote("");
-    setNoteOpen(false);
     setError("");
   }
 
@@ -407,37 +405,26 @@ function AddRow({ theme, compact, busy, onAdd }: {
         />
         {title.trim() !== "" && <TextAction theme={theme} label="Add" busy={busy} onPress={submit} />}
       </View>
-      <View style={{ paddingLeft: TEXT_INSET, gap: 10, paddingBottom: 8 }}>
+      <View style={{ paddingLeft: TEXT_INSET, gap: 8, paddingBottom: 8 }}>
+        {/* Reminders-style notes line: always there, a muted placeholder, no box. */}
+        <InlineInput
+          theme={theme}
+          size={m.secondary}
+          value={note}
+          onChangeText={setNote}
+          placeholder="Notes"
+          accessibilityLabel="Notes"
+          multiline
+          {...SINGLE_LINE_ON_WEB}
+          maxLength={1000}
+          style={{ color: theme.colors.foregroundMuted, textAlignVertical: "top", minHeight: 20, paddingVertical: 0, marginTop: -6 }}
+        />
         <DuePicker
           theme={theme}
           compact={compact}
           value={due}
           onChange={(next) => { setDue(next); if (error) setError(""); }}
-          extra={noteOpen ? null : (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Add note"
-              onPress={() => setNoteOpen(true)}
-              style={({ pressed }) => ({ ...row, gap: 6, height: 30, paddingHorizontal: 12, borderRadius: 15, backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1 })}
-            >
-              <Icon name="NotebookPen" size={14} color={theme.colors.foregroundMuted} />
-              <Text style={{ fontSize: 13, fontWeight: "500", color: theme.colors.foreground }}>Note</Text>
-            </Pressable>
-          )}
         />
-        {noteOpen && (
-          <InlineInput
-            theme={theme}
-            size={m.secondary}
-            value={note}
-            onChangeText={setNote}
-            placeholder="Note"
-            multiline
-            autoFocus
-            maxLength={1000}
-            style={{ borderBottomWidth: 1, borderBottomColor: theme.colors.border, textAlignVertical: "top" }}
-          />
-        )}
         {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
       </View>
     </View>
@@ -483,7 +470,7 @@ function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
         size={m.secondary}
         value={note}
         onChangeText={setNote}
-        placeholder="Note"
+        placeholder="Notes"
         multiline
         maxLength={1000}
         style={{ color: theme.colors.foregroundMuted, textAlignVertical: "top" }}
