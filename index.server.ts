@@ -298,8 +298,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
 
   async function openBot(paseo: Paseo, id: string) {
     const store = await storeReady;
-    const bot = await store.get(id);
-    const hostId = await currentHostId(paseo);
+    const [bot, hostId] = await Promise.all([store.get(id), currentHostId(paseo)]);
 
     if (bot.mode === "native") {
       const result = await openOrCreateNativeAgent(paseo, bot, {

@@ -249,27 +249,30 @@ export async function openOrCreateNativeAgent(
   liveAgentConfig: PetAgentConfig | null;
 }> {
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
-  const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
 
   if (bot.agentId && bot.workspaceId) {
     const existing = paseo.agents.ref(bot.agentId);
-    const snap = (await existing.refresh().catch(() => null))?.agent;
+    const [cwd, agentRes, ws] = await Promise.all([
+      validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot),
+      existing.refresh().catch(() => null),
+      paseo.workspaces.ref(bot.workspaceId).refresh().catch(() => null),
+    ]);
+    const snap = agentRes?.agent;
     if (
       snap &&
       !snap.archivedAt &&
       snap.workspaceId === bot.workspaceId &&
       snap.cwd === cwd &&
-      isOwnedNativeAgent(snap, bot)
+      isOwnedNativeAgent(snap, bot) &&
+      ws &&
+      workspaceMatchesMode(ws, bot.id, cwd, workspaceMode)
     ) {
-      const ws = await paseo.workspaces.ref(bot.workspaceId).refresh().catch(() => null);
-      if (ws && workspaceMatchesMode(ws, bot.id, cwd, workspaceMode)) {
-        return {
-          workspaceId: bot.workspaceId,
-          agentId: existing.id,
-          created: false,
-          liveAgentConfig: extractAgentConfigFromSnapshot(snap),
-        };
-      }
+      return {
+        workspaceId: bot.workspaceId,
+        agentId: existing.id,
+        created: false,
+        liveAgentConfig: extractAgentConfigFromSnapshot(snap),
+      };
     }
   }
 

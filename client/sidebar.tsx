@@ -593,6 +593,10 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   handlersRef.current.open = async (bot: Pet) => {
     const seq = ++latestOpen.current;
     setError("");
+    const optimisticAgentId = bot.resolvedAgentId ?? (bot.mode === "native" ? bot.agentId ?? null : null);
+    if (optimisticAgentId) {
+      openScreen({ screenId: "open-chat", params: { agentId: optimisticAgentId, serverId: host.id } });
+    }
     try {
       const res = await call({ op: "open", id: bot.id });
       if (seq !== latestOpen.current) return;
@@ -604,7 +608,9 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
         setError(formatBotError(res.error, bot));
         return;
       }
-      openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
+      if (res.agent.id !== optimisticAgentId || res.agent.hostId !== host.id) {
+        openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
+      }
       if (res.agent.id !== bot.resolvedAgentId) {
         void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL);
       }

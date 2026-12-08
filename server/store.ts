@@ -328,6 +328,19 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
     return serialized(() => withBotLock(file, work, options.lock));
   }
 
+  // saveLocked writes via tmp+rename, so normal reads can skip disk lockfile churn once bots.json exists.
+  function readSnapshot(): Promise<StoredBot[]> {
+    return serialized(async () => {
+      try {
+        const raw = await readFile(file, "utf8");
+        return parseStoredEntries(JSON.parse(raw), { fromLegacy: false });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return withBotLock(file, () => readLocked(), options.lock);
+      }
+    });
+  }
+
   function find(bots: StoredBot[], id: string): StoredBot {
     const bot = bots.find((item) => item.id === id);
     if (!bot) throw new Error("BOT_NOT_FOUND");
@@ -343,14 +356,14 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
       legacyFile,
     },
 
-    list: () => withStoreLock(() => readLocked()),
+    list: () => readSnapshot(),
 
-    get: (id: string) => withStoreLock(async () => find(await readLocked(), id)),
+    get: async (id: string) => find(await readSnapshot(), id),
 
-    findByAgentId: (agentId: string) => withStoreLock(async () => {
-      const bots = await readLocked();
+    findByAgentId: async (agentId: string) => {
+      const bots = await readSnapshot();
       return bots.find((item) => item.agentId === agentId);
-    }),
+    },
 
     create: (profile: PetProfileInput) => withStoreLock(async () => {
       const bots = await readLocked();

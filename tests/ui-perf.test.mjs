@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createPetService } from "../index.server.ts";
+import { createPetStore } from "../server/store.ts";
 import {
   briefingPreview,
   formatBriefingClockKst,
@@ -130,4 +131,123 @@ test("briefing inbox sections, clock and preview", () => {
     "알림함에 전문이 저장되는지 확인용이에요. 줄 1 링크 code",
   );
   assert.equal(briefingPreview("# Title\n\n" + "x".repeat(300)).length, 160);
+});
+
+
+test("store reads skip lockfile churn once bots.json exists", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-read-nolock-")));
+  try {
+    const store = createPetStore(dir, { legacyFile: null });
+    const created = await store.create({ name: "Opus", mode: "native" });
+    await store.bind(created.id, { workspaceId: "wks_1", agentId: "agt_1" });
+    // Clear any .lock.released file left by the preceding writes, then verify pure reads leave none.
+    const before = await readdir(dir);
+    for (const entry of before) {
+      if (entry.includes(".lock")) await rm(join(dir, entry), { force: true });
+    }
+    assert.equal((await store.list()).length, 1);
+    assert.equal((await store.get(created.id)).name, "Opus");
+    assert.equal((await store.findByAgentId("agt_1"))?.id, created.id);
+    const after = await readdir(dir);
+    assert.equal(after.some((entry) => entry.includes(".lock")), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("opening an existing native bot refreshes agent and workspace concurrently", async () => {
+  const dataDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-open-par-")));
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-open-cwd-")));
+  try {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const agents = [];
+    const workspaces = [];
+    const paseo = {
+      hosts: { async list() { return { self: { serverId: "srv_test" }, hosts: [] }; } },
+      providers: {
+        async listAvailable() { return { providers: [{ provider: "claude", available: true }] }; },
+        async listModels() { return { models: [{ id: "claude-opus-5-5", label: "Opus", isDefault: true }] }; },
+        async listModes() { return { modes: [{ id: "bypassPermissions", label: "Bypass" }] }; },
+      },
+      workspaces: {
+        async list() { return { entries: [], pageInfo: { nextCursor: null } }; },
+        async create(opts) {
+          const ws = {
+            id: "wks_par",
+            workspaceDirectory: opts.source.path,
+            background: Boolean(opts.background),
+            archivingAt: null,
+            metadata: structuredClone(opts.metadata ?? {}),
+          };
+          workspaces.push(ws);
+          return {
+            id: ws.id,
+            agents: {
+              async create(aOpts) {
+                const agt = {
+                  id: "agt_par",
+                  workspaceId: ws.id,
+                  cwd: ws.workspaceDirectory,
+                  provider: "claude",
+                  model: "claude-opus-5-5",
+                  archivedAt: null,
+                  metadata: structuredClone(aOpts.metadata ?? {}),
+                  labels: structuredClone(aOpts.labels ?? {}),
+                };
+                agents.push(agt);
+                return { id: agt.id };
+              },
+            },
+          };
+        },
+        ref(id) {
+          return {
+            async refresh() {
+              inFlight += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              await wait(30);
+              inFlight -= 1;
+              return workspaces.find((w) => w.id === id) ?? null;
+            },
+          };
+        },
+      },
+      agents: {
+        async list() { return { entries: [], pageInfo: { nextCursor: null } }; },
+        ref(id) {
+          return {
+            id,
+            async refresh() {
+              inFlight += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              await wait(30);
+              inFlight -= 1;
+              const found = agents.find((a) => a.id === id);
+              return found ? { agent: found } : null;
+            },
+          };
+        },
+      },
+    };
+
+    const service = createPetService(Promise.resolve(dataDir));
+    const bot = (await service.handleRpc({
+      op: "create",
+      profile: { name: "Opus", mode: "native", cwd, agentConfig: { provider: "claude" } },
+    }, paseo)).pet;
+    // First open creates workspace + agent.
+    const first = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+    assert.equal(first.agent.id, "agt_par");
+    // Second open refreshes agent + workspace concurrently.
+    inFlight = 0;
+    maxInFlight = 0;
+    const second = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+    assert.equal(second.agent.id, "agt_par");
+    assert.equal(maxInFlight, 2);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
