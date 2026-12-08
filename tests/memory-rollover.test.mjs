@@ -1213,8 +1213,8 @@ test("rollover card keeps the latest answer intact ahead of older turns and coun
     rolledOverAt: "2026-12-07T18:00:00.000Z",
   };
   const latest = {
-    user: "질문",
-    assistant: "답변" + '🔹"'.repeat(2150),
+    user: "Question",
+    assistant: "Answer" + '🔹"'.repeat(2150),
     assistantSeqs: [5],
   };
   const turns = [

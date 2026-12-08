@@ -74,16 +74,24 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
+  async function openRolloverChat(agentId: string, serverId: string) {
+    const target = await client.paseo.agents.ref(agentId).refresh().catch(() => null);
+    const workspaceId = target?.agent.workspaceId;
+    if (workspaceId) {
+      try {
+        // The built-in panel pins the tab so Paseo keeps archived chats visible.
+        client.workspaceLayout(workspaceId).open({ panelId: "paseo/agent", params: { agentId } });
+        client.openScreen({ screenId: "open-chat", params: { workspaceId, serverId } });
+        return;
+      } catch {
+        // Navigation can still load the target if the workspace layout is not ready.
+      }
+    }
+    client.openScreen({ screenId: "open-chat", params: { agentId, serverId } });
+  }
+
   function RolloverItem(props: PluginTimelineItemProps<RolloverTimelineData>) {
-    return (
-      <RolloverTimelineCard
-        {...props}
-        onOpenAgent={(agentId, serverId) => {
-          void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list"] });
-          client.openScreen({ screenId: "open-chat", params: { agentId, serverId } });
-        }}
-      />
-    );
+    return <RolloverTimelineCard {...props} onOpenAgent={(id, serverId) => void openRolloverChat(id, serverId)} />;
   }
 
   async function triggerBotSessionRotation(
