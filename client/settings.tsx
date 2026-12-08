@@ -91,10 +91,10 @@ function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disa
         style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
           ...row,
           justifyContent: "space-between",
-          minHeight: 34,
-          paddingHorizontal: 10,
+          minHeight: 32,
+          paddingHorizontal: 12,
           paddingVertical: 6,
-          borderRadius: 6,
+          borderRadius: 8,
           borderWidth: 1,
           borderColor: expanded ? theme.colors.accent : theme.colors.border,
           backgroundColor: hovered || pressed ? theme.colors.surface1 : theme.colors.surface0,
@@ -112,7 +112,7 @@ function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disa
           keyboardShouldPersistTaps="handled"
           style={{
             maxHeight: 180,
-            borderRadius: 6,
+            borderRadius: 8,
             borderWidth: 1,
             borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface0,
@@ -129,8 +129,8 @@ function Dropdown({ theme, label, value, choices, open, onToggle, onSelect, disa
                 style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
                   ...row,
                   justifyContent: "space-between",
-                  minHeight: 34,
-                  paddingHorizontal: 10,
+                  minHeight: 32,
+                  paddingHorizontal: 12,
                   paddingVertical: 6,
                   backgroundColor: selected ? theme.colors.surface2 : hovered || pressed ? theme.colors.surface1 : "transparent",
                 })}
@@ -350,7 +350,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
                 onPress={() => handleModeChange(choice.id)}
                 style={{
                   flex: 1,
-                  minHeight: 34,
+                  minHeight: 32,
                   paddingHorizontal: 10,
                   borderRadius: 8,
                   borderWidth: 1,
@@ -402,7 +402,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
             autoCorrect={false}
           />
 
-          <View style={{ gap: 8, padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>
+          <View style={{ gap: 8, padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1 }}>
             <View style={{ ...row, justifyContent: "space-between" }}>
               <Label theme={theme} strong size="caption">Model settings</Label>
               {(providersQuery.isFetching || providerDetailsQuery.isFetching) && (
@@ -496,7 +496,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
             maxLength={4000}
           />
 
-          <View style={{ ...row, justifyContent: "space-between", padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>
+          <View style={{ ...row, justifyContent: "space-between", padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1 }}>
             <View style={{ flex: 1, gap: 2 }}>
               <Label theme={theme} strong size="caption">Auto-rollover</Label>
               <Label theme={theme} muted size="caption">
@@ -534,7 +534,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
           </View>
 
           {bot && bot.mode === "native" && (
-            <View style={{ gap: 10, padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>
+            <View style={{ gap: 10, padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface1 }}>
               <View style={{ gap: 2 }}>
                 <Label theme={theme} strong size="caption">Session</Label>
                 <Label theme={theme} muted size="caption">
@@ -640,7 +640,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
           })}
         </View>
 
-        <View style={{ ...wrapRow, gap: 6, padding: 8, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface0 }}>
+        <View style={{ ...wrapRow, gap: 6, padding: 8, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface0 }}>
           {(avatarSets.find((set) => set.id === activeSet) ?? avatarSets[0]).items.map((item) => {
             const selected = avatar === item.id;
             return (
@@ -654,7 +654,7 @@ export function BotSettings({ theme, hostId, bot, onSaved, onOpenAgent, onClose 
                 style={{
                   width: 58,
                   height: 58,
-                  borderRadius: 10,
+                  borderRadius: 8,
                   borderWidth: 2,
                   borderColor: selected ? theme.colors.accent : "transparent",
                   backgroundColor: selected ? theme.colors.surface2 : "transparent",

@@ -124,15 +124,16 @@ export function Field({ theme, label, error, ...props }: TextInputProps & { them
         onFocus={(event) => { setFocused(true); props.onFocus?.(event); }}
         onBlur={(event) => { setFocused(false); props.onBlur?.(event); }}
         style={{
-          minHeight: 36,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
+          minHeight: 32,
+          paddingHorizontal: 12,
+          paddingVertical: 5,
           borderRadius: 8,
           borderWidth: 1,
           borderColor: error ? theme.colors.statusDanger : focused ? theme.colors.accent : theme.colors.border,
           backgroundColor: theme.colors.surface0,
           color: theme.colors.foreground,
           fontSize: 14,
+          lineHeight: 20,
           // Focus shows on the border; drop the browser's focus rectangle on web.
           outlineWidth: 0,
           outlineColor: "transparent",
@@ -167,10 +168,10 @@ export function Button({ theme, label, onPress, icon, primary, danger, disabled,
       style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
         ...row,
         justifyContent: "center",
-        minHeight: 34,
-        minWidth: 34,
-        paddingHorizontal: iconOnly ? 0 : 12,
-        borderRadius: 8,
+        minHeight: 32,
+        minWidth: 32,
+        paddingHorizontal: iconOnly ? 0 : 16,
+        borderRadius: 999,
         borderWidth: 1,
         borderColor: danger && primary ? theme.colors.statusDanger : filled || iconOnly ? "transparent" : outline ? theme.colors.foregroundMuted : theme.colors.border,
         backgroundColor: filled ? theme.colors.accent : pressed || hovered ? theme.colors.surface2 : outline || iconOnly ? "transparent" : theme.colors.surface1,
@@ -178,7 +179,7 @@ export function Button({ theme, label, onPress, icon, primary, danger, disabled,
       })}
     >
       {busy ? <ActivityIndicator size={14} color={tint} /> : icon && <Icon name={icon} size={16} color={tint} />}
-      {!iconOnly && <Text style={{ color: tint, fontSize: 13, fontWeight: primary ? "600" : "500" }}>{label}</Text>}
+      {!iconOnly && <Text style={{ color: tint, fontSize: 14, fontWeight: "500" }}>{label}</Text>}
     </Pressable>
   );
 }
@@ -218,10 +219,10 @@ export function Hairline({ theme, inset = 0 }: { theme: Theme; inset?: number })
 
 export function EmptyState({ theme, icon, title, hint }: { theme: Theme; icon: string; title: string; hint?: string }) {
   return (
-    <View style={{ alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 56, paddingHorizontal: 24 }}>
-      <Icon name={icon} size={28} color={theme.colors.foregroundMuted} />
-      <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600", marginTop: 6 }}>{title}</Text>
-      {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>{hint}</Text> : null}
+    <View style={{ alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 56, paddingHorizontal: 24 }}>
+      <Icon name={icon} size={20} color={theme.colors.foregroundMuted} />
+      <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>{title}</Text>
+      {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, textAlign: "center", maxWidth: 420 }}>{hint}</Text> : null}
     </View>
   );
 }

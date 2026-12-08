@@ -23,7 +23,6 @@ function reasonBadge(reason: RolloverTimelineData["reason"]): string {
 
 export function RolloverTimelineCard({
   theme,
-  layout,
   item,
   onOpenAgent,
 }: PluginTimelineItemProps<RolloverTimelineData> & {
@@ -54,8 +53,8 @@ export function RolloverTimelineCard({
     <View
       style={{
         marginVertical: 8,
-        padding: layout.compact ? 10 : 12,
-        borderRadius: 10,
+        padding: 12,
+        borderRadius: 12,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
