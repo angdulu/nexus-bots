@@ -68,11 +68,13 @@ function formatTodoError(code: string | undefined): string {
   }
 }
 
-function DateMenuItem({ theme, icon, title, subtitle, selected, onPress }: {
+/** One line per option, Paseo menu-row geometry (28pt, 44 touch); the date sits on the right. */
+function DateMenuItem({ theme, compact, icon, title, detail, selected, onPress }: {
   theme: Theme;
+  compact: boolean;
   icon?: string;
   title: string;
-  subtitle?: string;
+  detail?: string;
   selected?: boolean;
   onPress(): void;
 }) {
@@ -80,34 +82,41 @@ function DateMenuItem({ theme, icon, title, subtitle, selected, onPress }: {
     <Pressable
       accessibilityRole="menuitem"
       accessibilityState={{ selected: Boolean(selected) }}
-      accessibilityLabel={subtitle ? `${title}, ${subtitle}` : title}
+      accessibilityLabel={detail ? `${title}, ${detail}` : title}
       onPress={onPress}
-      style={({ pressed }) => ({
+      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
         ...row,
-        gap: 12,
-        paddingHorizontal: 12,
-        paddingVertical: subtitle ? 7 : 10,
-        borderRadius: 8,
-        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+        gap: 8,
+        minHeight: compact ? 44 : 28,
+        marginHorizontal: 4,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 6,
+        backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
       })}
     >
-      <View style={{ width: 18, alignItems: "center" }}>
-        {icon ? <Icon name={icon} size={16} color={theme.colors.foregroundMuted} /> : null}
+      <View style={{ width: 16, alignItems: "center" }}>
+        {icon ? <Icon name={icon} size={14} color={theme.colors.foregroundMuted} /> : null}
       </View>
-      <View style={{ flex: 1, gap: 1 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{title}</Text>
-        {subtitle ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{subtitle}</Text> : null}
+      <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 18 }}>{title}</Text>
+      {detail ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{detail}</Text> : null}
+      <View style={{ width: 14, alignItems: "center" }}>
+        {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
       </View>
-      {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
     </Pressable>
   );
 }
 
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAY_HEADERS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
-const DAY_CELL = 36;
+// Small calendar on wide layouts; touch-sized cells on compact ones.
+const CALENDAR_SIZES = {
+  wide: { cellWidth: 28, cellHeight: 26, day: 12, header: 11, month: 13, nav: 24, input: 13 },
+  compact: { cellWidth: 36, cellHeight: 32, day: 14, header: 12, month: 15, nav: 32, input: 15 },
+} as const;
 
-function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string; onPick(date: string): void }) {
+function CalendarPicker({ theme, compact, value, onPick }: { theme: Theme; compact: boolean; value: string; onPick(date: string): void }) {
+  const s = CALENDAR_SIZES[compact ? "compact" : "wide"];
   const today = kstDateString();
   const initial = isValidDateString(value) ? value : today;
   const [text, setText] = useState(formatDateInput(initial));
@@ -140,18 +149,18 @@ function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string;
       accessibilityLabel={label}
       hitSlop={6}
       onPress={onPress}
-      style={({ pressed }) => ({ width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: 14, opacity: pressed ? 0.5 : 1 })}
+      style={({ pressed }) => ({ width: s.nav, height: s.nav, alignItems: "center", justifyContent: "center", borderRadius: 6, opacity: pressed ? 0.5 : 1 })}
     >
-      <Icon name={icon} size={icon === "Dot" ? 22 : 16} color={theme.colors.foregroundMuted} />
+      <Icon name={icon} size={icon === "Dot" ? 20 : 14} color={theme.colors.foregroundMuted} />
     </Pressable>
   );
 
   return (
-    <View style={{ gap: 8, padding: 10 }}>
+    <View style={{ gap: 6, padding: 8 }}>
       <View style={{ ...row, gap: 8 }}>
         <InlineInput
           theme={theme}
-          size={15}
+          size={s.input}
           value={text}
           onChangeText={changeText}
           placeholder="MM/DD/YYYY"
@@ -164,8 +173,8 @@ function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string;
         <TextAction theme={theme} label="Set" disabled={!typed} onPress={submitText} />
       </View>
       {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
-      <View style={{ ...row, justifyContent: "space-between", paddingTop: 2 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+      <View style={{ ...row, justifyContent: "space-between" }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: s.month, fontWeight: "600", paddingLeft: 4 }}>
           {MONTH_NAMES[view.month - 1]} {view.year}
         </Text>
         <View style={{ ...row, gap: 2 }}>
@@ -177,7 +186,7 @@ function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string;
       <View style={{ alignSelf: "center" }}>
         <View style={{ flexDirection: "row" }}>
           {WEEKDAY_HEADERS.map((day) => (
-            <Text key={day} style={{ width: DAY_CELL, textAlign: "center", color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600", paddingBottom: 4 }}>
+            <Text key={day} style={{ width: s.cellWidth, textAlign: "center", color: theme.colors.foregroundMuted, fontSize: s.header, fontWeight: "500", paddingBottom: 2 }}>
               {day}
             </Text>
           ))}
@@ -196,17 +205,17 @@ function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string;
                   accessibilityLabel={formatShortDate(date)}
                   onPress={() => onPick(date)}
                   style={({ pressed }) => ({
-                    width: DAY_CELL,
-                    height: 32,
+                    width: s.cellWidth,
+                    height: s.cellHeight,
                     alignItems: "center",
                     justifyContent: "center",
-                    borderRadius: 8,
+                    borderRadius: 6,
                     backgroundColor: selected ? theme.colors.accent : pressed || isToday ? theme.colors.surface2 : "transparent",
                   })}
                 >
                   <Text
                     style={{
-                      fontSize: 14,
+                      fontSize: s.day,
                       fontWeight: selected || isToday ? "600" : "400",
                       color: selected
                         ? theme.colors.accentForeground
@@ -231,8 +240,9 @@ function CalendarPicker({ theme, value, onPick }: { theme: Theme; value: string;
 }
 
 /** Reminders-style date control: an "Add Date" pill that opens a menu; Custom… opens a calendar. */
-function DuePicker({ theme, value, onChange, extra }: {
+function DuePicker({ theme, compact, value, onChange, extra }: {
   theme: Theme;
+  compact: boolean;
   value: string;
   onChange(next: string): void;
   /** Extra pills shown beside the date pill. */
@@ -255,17 +265,19 @@ function DuePicker({ theme, value, onChange, extra }: {
     setPanel("closed");
   }
 
+  // Paseo's small pill button: 28pt tall (32 touch), 12pt text.
+  const pillHeight = compact ? 32 : 28;
   const pillStyle = (pressed: boolean) => ({
     ...row,
     gap: 6,
-    height: 30,
+    height: pillHeight,
     paddingHorizontal: 12,
-    borderRadius: 15,
+    borderRadius: pillHeight / 2,
     backgroundColor: pressed || panel !== "closed" ? theme.colors.surface2 : theme.colors.surface1,
   });
 
   return (
-    <View style={{ gap: 8 }}>
+    <View style={{ gap: 6 }}>
       <View style={{ ...wrapRow, gap: 8 }}>
         <View style={{ ...row, gap: 0 }}>
           <Pressable
@@ -275,8 +287,8 @@ function DuePicker({ theme, value, onChange, extra }: {
             onPress={() => setPanel((open) => (open === "closed" ? "menu" : "closed"))}
             style={({ pressed }) => pillStyle(pressed)}
           >
-            <Icon name="Calendar" size={14} color={hasDate ? theme.colors.accent : theme.colors.foregroundMuted} />
-            <Text style={{ fontSize: 13, fontWeight: "500", color: hasDate ? theme.colors.accent : theme.colors.foreground }}>
+            <Icon name="Calendar" size={compact ? 14 : 12} color={hasDate ? theme.colors.accent : theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: compact ? 14 : 12, fontWeight: "500", color: hasDate ? theme.colors.accent : theme.colors.foreground }}>
               {hasDate ? `${formatDueLabel(trimmed)} · ${formatShortDate(trimmed)}` : "Add Date"}
             </Text>
           </Pressable>
@@ -286,7 +298,7 @@ function DuePicker({ theme, value, onChange, extra }: {
               accessibilityLabel="Remove date"
               hitSlop={8}
               onPress={() => pick("")}
-              style={({ pressed }) => ({ width: 26, height: 30, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.5 : 1 })}
+              style={({ pressed }) => ({ width: 24, height: pillHeight, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.5 : 1 })}
             >
               <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
             </Pressable>
@@ -298,40 +310,42 @@ function DuePicker({ theme, value, onChange, extra }: {
         <View
           style={{
             width: "100%",
-            maxWidth: 300,
-            borderRadius: 12,
+            maxWidth: compact ? 300 : 240,
+            borderRadius: 8,
             borderWidth: 1,
             borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface1,
-            padding: panel === "menu" ? 4 : 0,
+            paddingVertical: panel === "menu" ? 4 : 0,
           }}
         >
           {panel === "menu" ? (
             <View>
-              <DateMenuItem theme={theme} title="None" selected={!hasDate} onPress={() => pick("")} />
+              <DateMenuItem theme={theme} compact={compact} title="None" selected={!hasDate} onPress={() => pick("")} />
               {presets.map((preset) => (
                 <DateMenuItem
                   key={preset.label}
                   theme={theme}
+                  compact={compact}
                   icon="Calendar"
                   title={preset.label}
-                  subtitle={formatShortDate(preset.date)}
+                  detail={formatShortDate(preset.date)}
                   selected={trimmed === preset.date}
                   onPress={() => pick(preset.date)}
                 />
               ))}
-              <View style={{ height: 1, backgroundColor: theme.colors.border, marginVertical: 4, marginHorizontal: 12 }} />
+              <View style={{ height: 1, backgroundColor: theme.colors.border, marginVertical: 4 }} />
               <DateMenuItem
                 theme={theme}
+                compact={compact}
                 icon="CalendarDays"
                 title="Custom…"
-                subtitle={hasDate && !presetMatch ? formatShortDate(trimmed) : "Use the calendar to pick a date"}
+                detail={hasDate && !presetMatch ? formatShortDate(trimmed) : undefined}
                 selected={hasDate && !presetMatch}
                 onPress={() => setPanel("custom")}
               />
             </View>
           ) : (
-            <CalendarPicker theme={theme} value={trimmed} onPick={pick} />
+            <CalendarPicker theme={theme} compact={compact} value={trimmed} onPick={pick} />
           )}
         </View>
       )}
@@ -396,6 +410,7 @@ function AddRow({ theme, compact, busy, onAdd }: {
       <View style={{ paddingLeft: TEXT_INSET, gap: 10, paddingBottom: 8 }}>
         <DuePicker
           theme={theme}
+          compact={compact}
           value={due}
           onChange={(next) => { setDue(next); if (error) setError(""); }}
           extra={noteOpen ? null : (
@@ -473,7 +488,7 @@ function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
         maxLength={1000}
         style={{ color: theme.colors.foregroundMuted, textAlignVertical: "top" }}
       />
-      <DuePicker theme={theme} value={due} onChange={setDue} />
+      <DuePicker theme={theme} compact={compact} value={due} onChange={setDue} />
       {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
       <View style={{ ...row, justifyContent: "flex-end", gap: 16, paddingBottom: 4 }}>
         <TextAction theme={theme} label="Cancel" color={theme.colors.foregroundMuted} disabled={busy} onPress={onCancel} />
