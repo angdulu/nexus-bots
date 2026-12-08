@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { Markdown } from "@getpaseo/plugin/client/ui";
+import { briefingPreview } from "../shared/briefings";
 import type { RolloverTimelineData } from "../shared/pets";
 import { Label, wrapRow, type Theme } from "./ui";
 
@@ -36,17 +38,17 @@ function bubbleStyle(theme: Theme, user = false) {
   };
 }
 
-function TurnBubble({ text, user = false, theme }: { text: string; user?: boolean; theme: Theme }) {
+function UserPrompt({ text, theme }: { text: string; theme: Theme }) {
   const [expanded, setExpanded] = useState(false);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${user ? "You" : "Assistant"}. ${text}`}
+      accessibilityLabel={`You. ${text}`}
       accessibilityHint={expanded ? "Collapse message" : "Expand message"}
       accessibilityState={{ expanded }}
       onPress={() => setExpanded((value) => !value)}
-      style={bubbleStyle(theme, user)}
+      style={bubbleStyle(theme, true)}
     >
       <Text numberOfLines={expanded ? undefined : 3} style={{ color: theme.colors.foreground, fontSize: 13 }}>
         {text}
@@ -55,10 +57,37 @@ function TurnBubble({ text, user = false, theme }: { text: string; user?: boolea
   );
 }
 
+function EarlierAnswer({ text, theme, compact }: { text: string; theme: Theme; compact: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const preview = expanded ? "" : briefingPreview(text, Number.POSITIVE_INFINITY) || text;
+
+  return (
+    <View style={bubbleStyle(theme)}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={expanded ? "Show less of the assistant answer" : `Assistant. ${preview}`}
+        accessibilityHint={expanded ? undefined : "Expand answer"}
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((value) => !value)}
+        style={expanded ? { justifyContent: "center", minHeight: compact ? 44 : 28 } : undefined}
+      >
+        {expanded ? (
+          <Text style={{ color: theme.colors.accent, fontSize: 13 }}>Show less</Text>
+        ) : (
+          <Text numberOfLines={3} style={{ color: theme.colors.foreground, fontSize: 13 }}>
+            {preview}
+          </Text>
+        )}
+      </Pressable>
+      {expanded ? <Markdown>{text}</Markdown> : null}
+    </View>
+  );
+}
+
 function LatestAnswer({ text, theme }: { text: string; theme: Theme }) {
   return (
     <View style={bubbleStyle(theme)}>
-      <Text selectable style={{ color: theme.colors.foreground, fontSize: 13 }}>{text}</Text>
+      <Markdown>{text}</Markdown>
     </View>
   );
 }
@@ -140,9 +169,9 @@ export function RolloverTimelineCard({
 
       {data.turns?.map((turn, index, turns) => (
         <View key={index} style={{ gap: 4 }}>
-          <TurnBubble text={turn.user} user theme={theme} />
+          <UserPrompt text={turn.user} theme={theme} />
           {index < turns.length - 1 ? (
-            <TurnBubble text={turn.assistant} theme={theme} />
+            <EarlierAnswer text={turn.assistant} theme={theme} compact={layout.compact} />
           ) : data.latestAnswerSeqs && previousAgentId ? (
             <ArchivedAnswer agentId={previousAgentId} seqs={data.latestAnswerSeqs} preview={turn.assistant} theme={theme} />
           ) : (
