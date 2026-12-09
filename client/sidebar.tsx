@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useAgent,
+  useAgents,
   useComposers,
   useRpc,
   type PluginPopoverProps,
@@ -43,7 +44,11 @@ function formatBotError(code: string | undefined, bot: Pet): string {
   }
 }
 
-type BotState = { statusColor: string | null; unread: boolean };
+type BotState = { statusColor: string | null; running: boolean; unread: boolean };
+
+function isRunning(status: string | undefined) {
+  return status === "running" || status === "initializing";
+}
 
 // Paseo's own "finished, not yet viewed" attention flag doubles as the unread signal.
 // It is a boolean (no message count); Paseo clears it when the chat is opened.
@@ -53,17 +58,23 @@ function useBotState(agentId: string, hostId: string, theme: Theme): BotState {
     attentionReason: agent.attentionReason,
     requiresAttention: !agent.background && agent.requiresAttention,
   }));
-  if (!agentId) return { statusColor: null, unread: false };
-  const running = state?.status === "running" || state?.status === "initializing";
+  const activeChildren = useAgents({
+    where: (agent) => {
+      if (!agentId || !isRunning(agent.status)) return false;
+      if (agent.parentAgent) {
+        return agent.parentAgent.hostId === hostId && agent.parentAgent.id === agentId;
+      }
+      return agent.hostId === hostId && agent.parentAgentId === agentId;
+    },
+  });
+  const running = isRunning(state?.status) || activeChildren.length > 0;
   const statusColor = state?.attentionReason === "permission"
     ? theme.colors.statusWarning
     : state?.requiresAttention && state.attentionReason === "error"
       ? theme.colors.statusDanger
-      : running
-        ? theme.colors.accent
-        : null;
-  const unread = Boolean(state?.requiresAttention && state.attentionReason === "finished");
-  return { statusColor, unread };
+      : null;
+  const unread = Boolean(!running && state?.requiresAttention && state.attentionReason === "finished");
+  return { statusColor, running, unread };
 }
 
 const BotAvatar = memo(function BotAvatar({ bot, size, theme, statusColor, backdrop }: {
@@ -119,6 +130,7 @@ type BotRowViewProps = {
   dragging: boolean;
   dragActive: boolean;
   unread: boolean;
+  running: boolean;
   busy: boolean;
   statusColor: string | null;
   onOpen(bot: Pet): void;
@@ -152,7 +164,7 @@ const BotAnchorProxy = memo(function BotAnchorProxy({ botId, label, registerAnch
 });
 
 // Pure view: re-renders only when one of its primitive props changes.
-const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, unread, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
+const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, unread, running, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
   const [hovered, setHovered] = useState(false);
   useEffect(() => {
     if (dragActive) setHovered(false);
@@ -171,7 +183,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
       {hoverMenu && <BotAnchorProxy botId={bot.id} label={bot.name} registerAnchor={registerAnchor} />}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={unread ? `${bot.name}, new reply` : bot.name}
+        accessibilityLabel={running ? `${bot.name}, working` : unread ? `${bot.name}, new reply` : bot.name}
         accessibilityHint="Long-press for settings and session actions"
         accessibilityActions={[{ name: "longpress", label: "Bot actions" }]}
         onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") onMenu(bot); }}
@@ -198,9 +210,15 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
         </Text>
         {busy ? (
           <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-        ) : unread ? (
-          <View accessible={false} style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: theme.colors.accent }} />
-        ) : null}
+        ) : (running || unread) && (
+          <View style={{ width: 16, alignItems: "center" }}>
+            {running ? (
+              <ActivityIndicator accessible={false} size={16} color={theme.colors.accent} />
+            ) : (
+              <View accessible={false} style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: theme.colors.accent }} />
+            )}
+          </View>
+        )}
       </Pressable>
       {hoverMenu && showHover && !busy && (
         <Pressable
@@ -226,13 +244,13 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
 
 // Owns the fast-changing subscriptions (composer focus, agent status) so that keystrokes or
 // streaming tokens re-render only this thin wrapper; BotRowView bails out unless a value changed.
-function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"> & { hostId: string }) {
+function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "running" | "statusColor"> & { hostId: string }) {
   const { bot, hostId, theme } = props;
   const agentId = bot.resolvedAgentId ?? "";
   const [botComposer] = useComposers({ agentId });
   const [focusedComposer] = useComposers({ focused: true });
   const active = Boolean(agentId && focusedComposer && botComposer === focusedComposer);
-  const { statusColor, unread } = useBotState(agentId, hostId, theme);
+  const { statusColor, running, unread } = useBotState(agentId, hostId, theme);
   return (
     <BotRowView
       bot={bot}
@@ -246,6 +264,7 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "statusColor"
       onMenu={props.onMenu}
       registerAnchor={props.registerAnchor}
       active={active}
+      running={running}
       unread={unread && !active}
       statusColor={statusColor}
     />
