@@ -97,16 +97,13 @@ export default function contribute(client: PluginClientContext) {
     return <RolloverTimelineCard {...props} onOpenAgent={(id, serverId) => void openRolloverChat(id, serverId)} />;
   }
 
-  async function triggerBotSessionRotation(
-    { agent, rpc, openScreen }: PluginAgentCommandContext,
-    wrapUp: boolean,
-  ) {
+  async function triggerBotRollover({ agent, rpc, openScreen }: PluginAgentCommandContext) {
     const botId = resolveAgentBotId(agent);
     const res = await rpc(botRpc, {
       op: "newSession",
       ...(botId ? { id: botId } : {}),
       agentId: agent.id,
-      ...(wrapUp ? { wrapUp: true } : {}),
+      wrapUp: true,
     });
     if (res.agent) {
       void queryClient.invalidateQueries({ queryKey: ["nexus-bots", "list"] });
@@ -156,36 +153,20 @@ export default function contribute(client: PluginClientContext) {
     schema: rolloverTimelineDataSchema,
     Component: RolloverItem,
   });
-  const removeNewSessionCommand = client.addCommandCenterItem({
-    id: "new-bot-session",
-    title: "New bot session",
-    icon: "RotateCcw",
-    keywords: ["new", "reset", "bot", "session", "clear"],
-    context: "agent",
-    onSelect: (ctx) => triggerBotSessionRotation(ctx, false),
-  });
   const removeRolloverCommand = client.addCommandCenterItem({
     id: "wrap-up-rollover-bot-session",
     title: "Wrap up & roll over bot session",
     icon: "ArrowRight",
     keywords: ["wrap", "rollover", "memory", "bot", "session"],
     context: "agent",
-    onSelect: (ctx) => triggerBotSessionRotation(ctx, true),
-  });
-  // Verified against live Claude (82 cmds) & Antigravity (27 cmds) agent.commands(): neither defines /new.
-  const removeNewSlash = client.addSlashCommand({
-    name: "new",
-    description: "Start a fresh session for this native bot",
-    argumentHint: "",
-    context: "agent",
-    onSubmit: (ctx) => triggerBotSessionRotation(ctx, false),
+    onSelect: triggerBotRollover,
   });
   const removeRolloverSlash = client.addSlashCommand({
     name: "rollover",
     description: "Save memory and roll over this native bot to a fresh session",
     argumentHint: "",
     context: "agent",
-    onSubmit: (ctx) => triggerBotSessionRotation(ctx, true),
+    onSubmit: triggerBotRollover,
   });
 
   return () => {
@@ -197,9 +178,7 @@ export default function contribute(client: PluginClientContext) {
     removeBriefingsScreen();
     removeTodosScreen();
     removeRolloverRenderer();
-    removeNewSessionCommand();
     removeRolloverCommand();
-    removeNewSlash();
     removeRolloverSlash();
     queryClient.clear();
   };

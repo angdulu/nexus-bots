@@ -59,7 +59,7 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `nexus-bots` nor nightl
 - `agent.open.before` parses this header and injects the handoff body **only** when `request.agentId === targetAgentId`. Any other agent (or missing/mismatched header) ignores the file completely.
 - **Size cap:** **6 KiB** (`6,144` UTF-8 bytes), packing from newest turn to oldest so recent turns are preserved first.
 - **Filtering:** turns whose user prompt `clientMessageId` or `messageId` starts with `system:rollover:` are excluded from handoffs (and skipped by `paseo-export.js`).
-- **Retention & clearing:** `handoffs/<slug>.md` is retained on disk across resumes of `targetAgentId` (not deleted on first open) until overwritten by the next rollover or cleared to `""` by a plain `"New session"` (`wrapUp: false`). Because it is strictly gated by `targetAgentId`, no other agent ever reads it.
+- **Retention & clearing:** `handoffs/<slug>.md` is retained on disk across resumes of `targetAgentId` (not deleted on first open) until the next rollover. Because it is strictly gated by `targetAgentId`, no other agent ever reads it.
 
 ## 4. Memory Injection (`agent.open.before`)
 

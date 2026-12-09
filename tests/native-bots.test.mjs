@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -188,7 +188,7 @@ function createMockPaseo({ workspaces = [], agents = [], providers } = {}) {
   return { paseo, state };
 }
 
-test("a bot creates an owned workspace and agent, reopens the agent, and rotates or deletes its session", async () => {
+test("a bot creates an owned workspace and agent, reopens the agent, and archives it on deletion", async () => {
   const dataDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-p1-data-")));
   const botsDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-p1-store-")));
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-p1-cwd-")));
@@ -258,47 +258,11 @@ test("a bot creates an owned workspace and agent, reopens the agent, and rotates
     const byName = new Map(list1.bots.map((p) => [p.name, p]));
     assert.equal(byName.get("Atlas").resolvedAgentId, "agt_native_1");
 
-    // 6. newSession: simulate live in-chat model switch on Atlas, write a handoff file, then rotate via agentId
-    const liveAtlas = mock.state.agents.find((a) => a.id === "agt_native_1");
-    liveAtlas.provider = "claude";
-    liveAtlas.model = "claude-sonnet-5-5";
-    liveAtlas.thinkingOptionId = "medium";
-    liveAtlas.currentModeId = "bypassPermissions";
-
-    const handoffFile = join(botsDir, "handoffs", "atlas.md");
-    await writeFile(handoffFile, "<!-- targetAgentId: agt_native_1 -->\nold turns");
-
+    // Deleting the bot archives its owned chat and workspace and notifies subscribers.
     const changesBefore = changeEvents;
-    const rotated = await service.handleRpc({ op: "newSession", agentId: "agt_native_1" }, mock.paseo);
-    assert.equal(rotated.error, undefined);
-    assert.equal(rotated.agent.id, "agt_native_2");
-    assert.deepEqual(mock.state.archivedAgents, ["agt_native_1"]);
-    assert.equal(mock.state.createdWorkspaces.length, 1); // reuses same workspace
-    assert.equal(mock.state.createdAgents.length, 2);
-    assert.ok(changeEvents > changesBefore);
-
-    // Inherited the live switched provider/model/thinking/mode and preserved labels
-    const rotatedAgt = mock.state.createdAgents[1];
-    assert.deepEqual(rotatedAgt.opts.config, {
-      provider: "claude/claude-sonnet-5-5",
-      thinkingOptionId: "medium",
-      modeId: "bypassPermissions",
-    });
-    assert.deepEqual(rotatedAgt.opts.labels, {
-      source: "paseo-bots",
-      bot: "atlas",
-      channel: "Atlas",
-      [BOT_ID_LABEL_KEY]: atlas.id,
-    });
-    assert.equal(await readFile(handoffFile, "utf8"), "");
-
-    const badUnknown = await service.handleRpc({ op: "newSession", agentId: "agt_random" }, mock.paseo);
-    assert.equal(badUnknown.error, "BOT_NOT_FOUND");
-    assert.equal(mock.state.archivedAgents.length, 1);
-
-    // Deleting the bot archives its owned chat and workspace.
     await service.handleRpc({ op: "delete", id: atlas.id }, mock.paseo);
-    assert.deepEqual(mock.state.archivedAgents, ["agt_native_1", "agt_native_2"]);
+    assert.ok(changeEvents > changesBefore);
+    assert.deepEqual(mock.state.archivedAgents, ["agt_native_1"]);
     assert.deepEqual(mock.state.archivedWorkspaces, ["wks_native_1"]);
   } finally {
     await rm(dataDir, { recursive: true, force: true });

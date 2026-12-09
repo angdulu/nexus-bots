@@ -503,7 +503,7 @@ function MenuItem({ theme, compact, icon, label, onPress, busy = false }: {
   );
 }
 
-type BotAction = "settings" | "newSession" | "rollover";
+type BotAction = "settings" | "rollover";
 
 function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) {
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
@@ -566,7 +566,6 @@ function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) 
           </View>
         )}
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
-        <MenuItem theme={theme} compact={layout.compact} icon="RotateCcw" label="New session" onPress={() => run("newSession")} />
         <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
       </View>
     );
@@ -695,11 +694,11 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     }
   };
 
-  async function rotateSession(bot: Bot, wrapUp: boolean) {
+  async function rollOver(bot: Bot) {
     setError("");
     setBusyBotId(bot.id);
     try {
-      const res = await call({ op: "newSession", id: bot.id, ...(wrapUp ? { wrapUp: true } : {}) });
+      const res = await call({ op: "newSession", id: bot.id, wrapUp: true });
       if (res.error || !res.agent) {
         setError(formatBotError(res.error, bot));
         return;
@@ -716,7 +715,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   const actionRef = useRef<(bot: Bot, action: BotAction) => void>(() => {});
   actionRef.current = (bot, action) => {
     if (action === "settings") setModal({ bot });
-    else void rotateSession(bot, action === "rollover");
+    else void rollOver(bot);
   };
 
   // Wide web layouts anchor the menu to the bot's row; compact layouts open a bottom sheet.

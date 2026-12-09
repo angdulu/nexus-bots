@@ -11,7 +11,6 @@ import {
   type BotAgentConfig,
 } from "../shared/bots.ts";
 import { resolveBotConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedBotConfig } from "./agent-config.ts";
-import { clearHandoffFile } from "./memory.ts";
 import type { StoredBot } from "./store.ts";
 
 export type PaseoClient = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
@@ -280,52 +279,6 @@ export async function openOrCreateNativeAgent(
     workspaceId: created.workspaceId,
     agentId: created.agentId,
     created: true,
-  };
-}
-
-export async function rotateNativeBotSession(
-  paseo: PaseoClient,
-  bot: StoredBot,
-  options: {
-    hostId: string;
-    dataRoot: string;
-    handoffsDir?: string;
-    workspaceMode?: NativeWorkspaceMode;
-  },
-): Promise<{
-  workspaceId: string;
-  agentId: string;
-  archivedAgentId: string | null;
-}> {
-
-  let inheritedConfig: BotAgentConfig | null = null;
-  let archivedAgentId: string | null = null;
-
-  if (bot.agentId) {
-    const oldRef = paseo.agents.ref(bot.agentId);
-    const snap = (await oldRef.refresh().catch(() => null))?.agent;
-    if (snap && isOwnedNativeAgent(snap, bot)) {
-      inheritedConfig = extractAgentConfigFromSnapshot(snap);
-      if (!snap.archivedAt) {
-        await oldRef.archive();
-        archivedAgentId = oldRef.id;
-      }
-    }
-  }
-
-  await clearHandoffFile(options.handoffsDir, bot.slug);
-
-  const created = await createNativeBotAgent(paseo, bot, {
-    hostId: options.hostId,
-    dataRoot: options.dataRoot,
-    inheritedConfig,
-    workspaceMode: options.workspaceMode,
-  });
-
-  return {
-    workspaceId: created.workspaceId,
-    agentId: created.agentId,
-    archivedAgentId,
   };
 }
 

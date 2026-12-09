@@ -14,7 +14,6 @@ import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
   archiveNativeBotResources,
-  rotateNativeBotSession,
   validateWorkingDirectory,
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
@@ -236,7 +235,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     };
   }
 
-  async function newSession(paseo: Paseo, input: { id?: string; agentId?: string; wrapUp?: boolean }) {
+  async function rollOverBot(paseo: Paseo, input: { id?: string; agentId?: string }) {
     const store = await storeReady;
     let bot: StoredBot | undefined;
     if (input.id) {
@@ -250,28 +249,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     if (!bot) throw new Error("BOT_NOT_FOUND");
     const hostId = await currentHostId(paseo);
 
-    if (input.wrapUp) {
-      const rolled = await rollover.manualRollover(paseo, bot.id);
-      return {
-        agent: { kind: "agent" as const, id: rolled.agentId, hostId, key: JSON.stringify([hostId, rolled.agentId]) },
-        bot: { ...rolled.bot, resolvedAgentId: rolled.agentId },
-      };
-    }
-
-    const { updated, agentId } = await retireBotAgent(bot, async () => {
-      const rotated = await rotateNativeBotSession(paseo, bot, {
-        hostId,
-        dataRoot: await dataPath,
-        handoffsDir: store.paths.handoffsDir,
-        workspaceMode: options?.workspaceMode,
-      });
-      const updated = await store.bind(bot.id, { workspaceId: rotated.workspaceId, agentId: rotated.agentId });
-      return { updated, agentId: rotated.agentId };
-    });
-    notify();
+    const rolled = await rollover.manualRollover(paseo, bot.id);
     return {
-      agent: { kind: "agent" as const, id: agentId, hostId, key: JSON.stringify([hostId, agentId]) },
-      bot: { ...updated, resolvedAgentId: agentId },
+      agent: { kind: "agent" as const, id: rolled.agentId, hostId, key: JSON.stringify([hostId, rolled.agentId]) },
+      bot: { ...rolled.bot, resolvedAgentId: rolled.agentId },
     };
   }
 
@@ -338,7 +319,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           return await openBot(paseo, bot.id);
         }
         case "newSession":
-          return await newSession(paseo, input);
+          return await rollOverBot(paseo, input);
         case "reloadIdleBots":
           return await rollover.reloadIdleBots(paseo, { slugs: input.slugs });
         case "agent-options": {

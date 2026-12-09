@@ -195,7 +195,7 @@ export const botRpc = defineRpc({
       op: z.literal("newSession"),
       id: botId.optional(),
       agentId: shortId.optional(),
-      wrapUp: z.boolean().optional(),
+      wrapUp: z.literal(true),
     }),
     z.object({
       op: z.literal("reloadIdleBots"),

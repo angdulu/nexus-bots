@@ -855,7 +855,7 @@ test("rollover error handling: quota error aborts without archiving & sets coold
   }
 });
 
-test("manual rollover vs plain newSession; legacy linked chats remain excluded from automatic rollover", async () => {
+test("manual rollover requires wrap-up; legacy linked chats remain excluded from automatic rollover", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-manual-cwd-")));
@@ -912,9 +912,13 @@ test("manual rollover vs plain newSession; legacy linked chats remain excluded f
     // Native bot manual rollover runs wrap-up + creates handoff
     const atlas = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", cwd: cwdDir },
+      profile: { name: "Atlas", cwd: cwdDir, agentConfig: { provider: "antigravity" } },
     }, paseo)).bot;
     const firstId = (await service.handleRpc({ op: "open", id: atlas.id }, paseo)).agent.id;
+    const liveAtlas = state.agents.find((agent) => agent.id === firstId);
+    liveAtlas.provider = "claude";
+    liveAtlas.model = "claude-sonnet-5-5";
+    liveAtlas.currentModeId = "bypassPermissions";
     state.timelines[firstId] = [
       { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "Manual wrap test" } },
       { seqStart: 2, turnId: "t1", item: { type: "assistant_message", text: "Manual reply" } },
@@ -924,15 +928,18 @@ test("manual rollover vs plain newSession; legacy linked chats remain excluded f
     assert.equal(state.runCalls.length, 1);
     const secondId = rolled.agent.id;
     assert.notEqual(secondId, firstId);
+    assert.equal(state.createdAgents[1].workspaceId, liveAtlas.workspaceId);
+    assert.deepEqual(state.createdAgents[1].opts.config, {
+      provider: "claude/claude-sonnet-5-5",
+      modeId: "bypassPermissions",
+    });
+    assert.deepEqual(state.createdAgents[1].opts.labels, liveAtlas.labels);
+    assert.deepEqual(state.archivedAgents, [firstId]);
     const handoffAfterRollover = await readFile(join(botsDir, "handoffs", "atlas.md"), "utf8");
     assert.equal(parseHandoffDocument(handoffAfterRollover).targetAgentId, secondId);
 
-    // Plain newSession (wrapUp omitted/false) skips wrap-up and clears handoff
-    const reset = await service.handleRpc({ op: "newSession", id: atlas.id }, paseo);
-    assert.equal(reset.error, undefined);
-    assert.equal(state.runCalls.length, 1); // unchanged
-    const handoffAfterReset = await readFile(join(botsDir, "handoffs", "atlas.md"), "utf8");
-    assert.equal(handoffAfterReset, "");
+    assert.equal(botRpc.input.safeParse({ op: "newSession", id: atlas.id }).success, false);
+    assert.equal(botRpc.input.safeParse({ op: "newSession", id: atlas.id, wrapUp: false }).success, false);
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
