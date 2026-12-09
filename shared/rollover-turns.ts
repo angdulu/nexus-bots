@@ -73,12 +73,21 @@ export function extractCompletedTurnsFromTimeline(
     }
   }
 
-  type Bucket = { order: number; user: string[]; assistant: string[]; assistantSeqs: number[] };
+  type Bucket = { order: number; user: string[]; assistant: string[]; assistantSeqs: number[]; afterTool?: boolean };
 
+  // Paseo shows only the messages after the last tool call as the answer; earlier ones are progress notes.
   function addAssistant(bucket: Bucket, text: string, seq: number | undefined) {
+    if (bucket.afterTool) {
+      bucket.assistant = [];
+      bucket.assistantSeqs = [];
+      bucket.afterTool = false;
+    }
     bucket.assistant.push(text);
     if (typeof seq === "number") bucket.assistantSeqs.push(seq);
   }
+  const markToolCall = (bucket: Bucket | null | undefined) => {
+    if (bucket && bucket.assistant.length) bucket.afterTool = true;
+  };
   const byTurnId = new Map<string, Bucket>();
   const sequential: Bucket[] = [];
   let currentSequential: Bucket | null = null;
@@ -90,7 +99,13 @@ export function extractCompletedTurnsFromTimeline(
     if (!item) continue;
     const prompt = extractPromptText(item);
     const isAssistant = item.type === "assistant_message";
-    if (!prompt.isPrompt && !isAssistant) continue;
+    if (!prompt.isPrompt && !isAssistant) {
+      if (item.type === "tool_call") {
+        if (entry.turnId) markToolCall(byTurnId.get(entry.turnId));
+        else if (!skipSequential) markToolCall(currentSequential);
+      }
+      continue;
+    }
     const text = isAssistant ? (typeof item.text === "string" ? item.text.trim() : "") : prompt.text;
 
     if (entry.turnId) {

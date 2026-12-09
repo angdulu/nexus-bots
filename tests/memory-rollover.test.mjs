@@ -1507,3 +1507,24 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     });
   });
 }
+
+test("rollover turns keep only the answer after the last tool call", () => {
+  const entries = [
+    { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "fix it" } },
+    { seqStart: 2, turnId: "t1", item: { type: "assistant_message", text: "Checking the code." } },
+    { seqStart: 3, turnId: "t1", item: { type: "tool_call", callId: "c1" } },
+    { seqStart: 4, turnId: "t1", item: { type: "assistant_message", text: "Deploying now." } },
+    { seqStart: 5, turnId: "t1", item: { type: "tool_call", callId: "c2" } },
+    { seqStart: 6, turnId: "t1", item: { type: "assistant_message", text: "Fixed and deployed." } },
+    { seqStart: 7, turnId: "t1", item: { type: "assistant_message", text: "Saved to the log." } },
+    { seqStart: 8, item: { type: "user_message", text: "and this?" } },
+    { seqStart: 9, item: { type: "assistant_message", text: "Looking." } },
+    { seqStart: 10, item: { type: "tool_call", callId: "c3" } },
+    { seqStart: 11, item: { type: "assistant_message", text: "Done." } },
+  ];
+  const turns = extractCompletedTurnsFromTimeline(entries, 4);
+  assert.deepEqual(turns, [
+    { user: "fix it", assistant: "Fixed and deployed.\n\nSaved to the log.", assistantSeqs: [6, 7] },
+    { user: "and this?", assistant: "Done.", assistantSeqs: [11] },
+  ]);
+});
