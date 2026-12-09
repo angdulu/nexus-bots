@@ -125,3 +125,49 @@ export function contextMenuProps(onOpen: () => void): Record<string, unknown> {
     },
   };
 }
+
+type RowPointerEvent = { clientX: number; clientY: number; pointerType: string };
+type RowElement = {
+  id: string;
+  closest(selector: string): RowElement | null;
+};
+type RowPointerContainer = {
+  ownerDocument: { elementFromPoint(x: number, y: number): RowElement | null };
+  contains(element: RowElement): boolean;
+  addEventListener(type: string, listener: (event: RowPointerEvent) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: RowPointerEvent) => void, capture?: boolean): void;
+};
+
+/** Recheck the row under the last pointer position when a list changes without pointer movement. */
+export function trackRowUnderPointer(node: unknown, idPrefix: string, onRow: (id: string | null) => void) {
+  const container = node as RowPointerContainer | null;
+  if (Platform.OS !== "web" || !container?.ownerDocument) return;
+
+  let position: { x: number; y: number } | null = null;
+  const selector = `[id^="${idPrefix}"]`;
+  const refresh = () => {
+    const hit = position && container.ownerDocument.elementFromPoint(position.x, position.y)?.closest(selector);
+    onRow(hit && container.contains(hit) ? hit.id.slice(idPrefix.length) : null);
+  };
+  const move = (event: RowPointerEvent) => {
+    if (event.pointerType === "touch") return;
+    position = { x: event.clientX, y: event.clientY };
+    refresh();
+  };
+  const leave = () => {
+    position = null;
+    refresh();
+  };
+  const pointerEvents = ["pointerover", "pointermove", "pointerdown"];
+  for (const event of pointerEvents) container.addEventListener(event, move, true);
+  container.addEventListener("pointerleave", leave);
+  container.addEventListener("scroll", refresh, true);
+  return {
+    refresh,
+    dispose() {
+      for (const event of pointerEvents) container.removeEventListener(event, move, true);
+      container.removeEventListener("pointerleave", leave);
+      container.removeEventListener("scroll", refresh, true);
+    },
+  };
+}

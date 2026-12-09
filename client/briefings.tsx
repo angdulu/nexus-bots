@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -26,10 +26,10 @@ import {
   StatusBanner,
   TextAction,
   row,
-  useRowHover,
   type Theme,
 } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
+import { trackRowUnderPointer } from "./web";
 
 export type BriefingsData = {
   items: Briefing[];
@@ -47,6 +47,7 @@ export function briefingsQueryKey(hostId: string) {
 const LIST_PANE_WIDTH = 360;
 const ROW_RADIUS = 8;
 const ROW_PAD_X = 12;
+const ROW_ID_PREFIX = "paseo-pets-briefing-row-";
 
 type BriefingActions = {
   onOpen(id: string): void;
@@ -55,21 +56,20 @@ type BriefingActions = {
   onPurge(id: string): void;
 };
 
-const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable, selected, actions }: {
+const BriefingRow = memo(function BriefingRow({ item, theme, compact, hovered, selected, actions }: {
   item: Briefing;
   theme: Theme;
   compact: boolean;
-  hoverable: boolean;
+  hovered: boolean;
   selected: boolean;
   actions: BriefingActions;
 }) {
-  const { hovered, hoverProps } = useRowHover(hoverable);
   const time = formatBriefingClockKst(item.ts);
   const preview = briefingPreview(item.body);
   const secondary = `${item.channel ? `#${item.channel}${preview ? " · " : ""}` : ""}${preview}`;
   return (
     <View
-      {...hoverProps}
+      nativeID={ROW_ID_PREFIX + item.id}
       style={{
         borderRadius: ROW_RADIUS,
         marginBottom: compact ? 4 : 2,
@@ -95,14 +95,14 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable,
           {!item.read && <View accessible={false} style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: theme.colors.accent }} />}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ ...row, gap: 8, paddingRight: compact ? 36 : 28 }}>
+          <View style={{ ...row, gap: 8, paddingRight: hovered ? 32 : 0 }}>
             <Text
               numberOfLines={1}
               style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: item.read ? "400" : "600" }}
             >
               {item.title}
             </Text>
-            {time ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{time}</Text> : null}
+            {time && !hovered ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{time}</Text> : null}
           </View>
           {secondary ? (
             <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 }}>{secondary}</Text>
@@ -110,29 +110,32 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable,
         </View>
       </Pressable>
       {/* Sibling of the row's button (web cannot nest buttons), level with the title line. */}
-      <View style={{ position: "absolute", top: compact ? 4 : 6, right: 8 }}>
-        <RowIconButton theme={theme} compact={compact} icon="Trash2" label={`Delete ${item.title}`} onPress={() => actions.onDelete(item.id)} />
-      </View>
+      {hovered && (
+        <View style={{ ...row, gap: 2, position: "absolute", top: 6, right: 8 }}>
+          <RowIconButton theme={theme} icon="Trash2" label={`Delete ${item.title}`} onPress={() => actions.onDelete(item.id)} />
+        </View>
+      )}
     </View>
   );
 });
 
-const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selected, busy, actions }: {
+const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, hovered, selected, busy, actions }: {
   item: Briefing;
   theme: Theme;
   compact: boolean;
   hoverable: boolean;
+  hovered: boolean;
   selected: boolean;
   busy: boolean;
   actions: BriefingActions;
 }) {
-  const { hovered, hoverProps } = useRowHover(hoverable);
+  const showActions = !hoverable || hovered;
   const deletedTime = formatBriefingTimeKst(item.deletedAt ?? item.ts);
   const preview = briefingPreview(item.body);
   const secondary = `${item.channel ? `#${item.channel}${preview ? " · " : ""}` : ""}${preview}`;
   return (
     <View
-      {...hoverProps}
+      nativeID={ROW_ID_PREFIX + item.id}
       style={{
         borderRadius: ROW_RADIUS,
         marginBottom: compact ? 4 : 2,
@@ -155,14 +158,14 @@ const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selec
         })}
       >
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ ...row, gap: 8, paddingRight: compact ? 72 : 56 }}>
+          <View style={{ ...row, gap: 8, paddingRight: showActions ? (compact ? 72 : 56) : 0 }}>
             <Text
               numberOfLines={1}
               style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: "400" }}
             >
               {item.title}
             </Text>
-            {deletedTime ? (
+            {deletedTime && !showActions ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{deletedTime}</Text>
             ) : null}
           </View>
@@ -171,25 +174,27 @@ const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selec
           ) : null}
         </View>
       </Pressable>
-      <View style={{ ...row, gap: 2, position: "absolute", top: compact ? 4 : 6, right: 8 }}>
-        <RowIconButton
-          theme={theme}
-          compact={compact}
-          icon="RotateCcw"
-          label={`Restore ${item.title}`}
-          disabled={busy}
-          onPress={() => actions.onRestore(item.id)}
-        />
-        <RowIconButton
-          theme={theme}
-          compact={compact}
-          icon="Trash2"
-          label={`Delete permanently ${item.title}`}
-          color={theme.colors.statusDanger}
-          disabled={busy}
-          onPress={() => actions.onPurge(item.id)}
-        />
-      </View>
+      {showActions && (
+        <View style={{ ...row, gap: 2, position: "absolute", top: compact ? 4 : 6, right: 8 }}>
+          <RowIconButton
+            theme={theme}
+            compact={compact}
+            icon="RotateCcw"
+            label={`Restore ${item.title}`}
+            disabled={busy}
+            onPress={() => actions.onRestore(item.id)}
+          />
+          <RowIconButton
+            theme={theme}
+            compact={compact}
+            icon="Trash2"
+            label={`Delete permanently ${item.title}`}
+            color={theme.colors.statusDanger}
+            disabled={busy}
+            onPress={() => actions.onPurge(item.id)}
+          />
+        </View>
+      )}
     </View>
   );
 });
@@ -266,6 +271,9 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
   const [actionError, setActionError] = useState("");
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const autoReadRef = useRef("");
+  const listPaneRef = useRef<View>(null);
+  const refreshHoveredRow = useRef<(() => void) | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!confirmEmpty) return;
@@ -452,6 +460,23 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
   const twoPane = !layout.compact;
   const hoverable = twoPane && Platform.OS === "web";
 
+  useLayoutEffect(() => {
+    if (!hoverable) {
+      setHoveredId(null);
+      return;
+    }
+    const tracker = trackRowUnderPointer(listPaneRef.current, ROW_ID_PREFIX, setHoveredId);
+    refreshHoveredRow.current = tracker?.refresh ?? null;
+    return () => {
+      tracker?.dispose();
+      refreshHoveredRow.current = null;
+    };
+  }, [hoverable]);
+
+  useLayoutEffect(() => {
+    refreshHoveredRow.current?.();
+  }, [listQuery.data, viewTrash, errorText]);
+
   // Compact: the detail replaces the list, with a back link.
   if (!twoPane && openItem) {
     return (
@@ -535,6 +560,7 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
                   theme={theme}
                   compact={layout.compact}
                   hoverable={hoverable}
+                  hovered={hoverable && item.id === hoveredId}
                   selected={twoPane && item.id === openItem?.id}
                   busy={trashBusy}
                   actions={actions}
@@ -592,7 +618,7 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
                       item={item}
                       theme={theme}
                       compact={layout.compact}
-                      hoverable={hoverable}
+                      hovered={hoverable && item.id === hoveredId}
                       selected={twoPane && item.id === openItem?.id}
                       actions={actions}
                     />
@@ -657,7 +683,7 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
   return (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }}>
       <BriefingsLiveSync queryKey={queryKey} />
-      <View style={{ width: LIST_PANE_WIDTH, borderRightWidth: 1, borderRightColor: theme.colors.border }}>
+      <View ref={listPaneRef} style={{ width: LIST_PANE_WIDTH, borderRightWidth: 1, borderRightColor: theme.colors.border }}>
         {list}
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>
