@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  openExternalUrl,
   useAgent,
   useAgents,
   useComposers,
@@ -11,6 +12,7 @@ import {
 import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
+import { browserLiveViewRpc } from "../shared/browser";
 import { mergeBotOrder, petChanges, petRpc, type Pet } from "../shared/pets";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
@@ -458,17 +460,20 @@ function orderBots(bots: readonly Pet[], order: readonly string[]): Pet[] {
 
 const MENU_INSET = 4;
 
-function MenuItem({ theme, compact, icon, label, onPress }: {
+function MenuItem({ theme, compact, icon, label, onPress, busy = false }: {
   theme: Theme;
   compact: boolean;
   icon: string;
   label: string;
   onPress(): void;
+  busy?: boolean;
 }) {
   return (
     <Pressable
       accessibilityRole="menuitem"
       accessibilityLabel={label}
+      accessibilityState={{ busy, disabled: busy }}
+      disabled={busy}
       onPress={onPress}
       style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
         ...row,
@@ -481,7 +486,9 @@ function MenuItem({ theme, compact, icon, label, onPress }: {
         backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
       })}
     >
-      <Icon name={icon} size={compact ? 18 : 16} color={theme.colors.foregroundMuted} />
+      {busy
+        ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+        : <Icon name={icon} size={compact ? 18 : 16} color={theme.colors.foregroundMuted} />}
       <Text style={{ color: theme.colors.foreground, fontSize: compact ? 16 : 14 }}>{label}</Text>
     </Pressable>
   );
@@ -493,6 +500,28 @@ function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) 
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
     const run = (action: BotAction) => { close(); onAction(bot, action); };
     const compact = layout.compact;
+    const startLiveView = useRpc(browserLiveViewRpc);
+    const [openingBrowser, setOpeningBrowser] = useState(false);
+    const [browserError, setBrowserError] = useState("");
+
+    async function viewBrowser() {
+      setOpeningBrowser(true);
+      setBrowserError("");
+      try {
+        const result = await startLiveView({});
+        if ("error" in result) {
+          setBrowserError(result.error);
+          return;
+        }
+        await openExternalUrl(result.url);
+        close();
+      } catch {
+        setBrowserError("Could not open browser live view.");
+      } finally {
+        setOpeningBrowser(false);
+      }
+    }
+
     return (
       <View style={compact
         ? { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 8 }
@@ -514,6 +543,19 @@ function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) 
             fontWeight: compact ? "600" : "500",
           }}>{bot.name}</Text>
         </View>
+        <MenuItem
+          theme={theme}
+          compact={compact}
+          icon="Monitor"
+          label={openingBrowser ? "Opening browser…" : "View browser"}
+          busy={openingBrowser}
+          onPress={() => void viewBrowser()}
+        />
+        {browserError !== "" && (
+          <View accessibilityRole="alert" style={{ paddingHorizontal: compact ? 12 : MENU_INSET + 9 }}>
+            <StatusBanner theme={theme} text={browserError} />
+          </View>
+        )}
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
         <MenuItem theme={theme} compact={layout.compact} icon="RotateCcw" label="New session" onPress={() => run("newSession")} />
         <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />

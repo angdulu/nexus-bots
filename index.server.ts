@@ -9,6 +9,7 @@ import type {
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import { listPetAgentOptions, resolvePetConfig, type ProviderCatalog } from "./server/agent-config.ts";
+import { startBrowserLiveView } from "./server/browser.ts";
 import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
@@ -21,6 +22,7 @@ import { createRolloverController, type RolloverControllerOptions } from "./serv
 import { createPetStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
+import { browserLiveViewRpc } from "./shared/browser.ts";
 import {
   DEFAULT_BOT_CWD,
   PET_ID_KEY,
@@ -598,6 +600,7 @@ export default function contribute(server: PluginServerContext) {
     legacyPetsFile: join(root, "pets.json"),
   });
 
+  server.handle(browserLiveViewRpc, () => startBrowserLiveView());
   server.handle(petRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
