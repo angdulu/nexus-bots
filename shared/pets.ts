@@ -172,6 +172,15 @@ const agentOptions = z.object({
 });
 export type PetAgentOptions = z.infer<typeof agentOptions>;
 
+export const RECENT_BOT_CLOSE_MS = 30_000;
+
+const closedBotSchema = z.object({
+  botId,
+  agentId: shortId,
+  expiresAt: z.number(),
+});
+export type ClosedBot = z.infer<typeof closedBotSchema>;
+
 export const petRpc = defineRpc({
   name: "pets",
   input: z.discriminatedUnion("op", [
@@ -180,6 +189,7 @@ export const petRpc = defineRpc({
     z.object({ op: z.literal("update"), id: botId, profile: petProfileUpdate }),
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
+    z.object({ op: z.literal("reopenRecent"), agentId: shortId }),
     z.object({ op: z.literal("reorder"), ids: z.array(botId).max(500) }),
     z.object({
       op: z.literal("newSession"),
@@ -212,7 +222,7 @@ export const petRpc = defineRpc({
 export const petChanges = defineSubscription({
   name: "pet-changes",
   input: z.object({}),
-  event: z.object({ changed: z.literal(true) }),
+  event: z.object({ changed: z.literal(true), closedBot: closedBotSchema.optional() }),
 });
 
 // Push to every Paseo client (phone via Expo). Called by VPS scripts (briefings, alerts)

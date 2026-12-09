@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   PluginAgentCommandContext,
   PluginClientContext,
+  PluginGlobalCommandContext,
   PluginScreenProps,
   PluginSidebarItemProps,
   PluginTimelineItemProps,
@@ -17,7 +18,9 @@ import {
   PET_ID_KEY,
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
+  petChanges,
   petRpc,
+  type ClosedBot,
   rolloverTimelineDataSchema,
   type RolloverTimelineData,
 } from "./shared/pets";
@@ -111,6 +114,38 @@ export default function contribute(client: PluginClientContext) {
     }
   }
 
+  let closedBot: ClosedBot | undefined;
+  let reopening = false;
+  const removeClosedBotSubscription = client.subscribe(petChanges, {}, (event) => {
+    closedBot = event.closedBot;
+  });
+
+  // The v0.20.2 dispatcher honors a synchronous decline from a plugin action.
+  // Keep the host's New agent binding available when there is no bot to reopen.
+  const reopenClosedBot: (ctx: PluginGlobalCommandContext) => void = ({ rpc, openScreen }) => {
+    if (reopening) return;
+    if (!closedBot || closedBot.expiresAt <= Date.now()) return { handled: false } as const;
+    const agentId = closedBot.agentId;
+    reopening = true;
+    return rpc(petRpc, { op: "reopenRecent", agentId })
+      .then((res) => {
+        if (res.error) throw new Error(res.error);
+        if (closedBot?.agentId === agentId) closedBot = undefined;
+        if (res.agent) {
+          openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
+        }
+      })
+      .finally(() => { reopening = false; });
+  };
+
+  const removeReopenAction = client.addAction({
+    id: "reopen-closed-bot",
+    title: "Reopen closed bot",
+    context: "global",
+    run: reopenClosedBot,
+  });
+  const removeReopenBinding = client.addKeybinding({ action: "reopen-closed-bot", combo: "Cmd+Shift+A" });
+
   const removeSidebar = client.addSidebarHeaderItem({ id: "pets", title: "Bots", Component: Sidebar });
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
   const removeBriefingsScreen = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefings", Component: Briefings });
@@ -154,6 +189,9 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
+    removeClosedBotSubscription();
+    removeReopenBinding();
+    removeReopenAction();
     removeSidebar();
     removeOpenChatScreen();
     removeBriefingsScreen();

@@ -189,9 +189,9 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /\.reload\s*\(/,
   ];
 
-  // Allowed ONLY in index.server.ts to register the two native-bot lifecycle hooks.
+  // Allowed ONLY in index.server.ts for native-bot lifecycle hooks.
   const hookRegistrationPattern = /\baddHook\s*\(/;
-  const allowedHooks = new Set(["agent.open.before", "agent.turn.after"]);
+  const allowedHooks = new Set(["agent.open.before", "agent.archive.after", "agent.turn.after"]);
 
   for (const rel of allServerFiles) {
     const content = await readFile(join(root, rel), "utf8");

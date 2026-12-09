@@ -23,12 +23,15 @@ import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./se
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import {
   DEFAULT_BOT_CWD,
+  PET_ID_KEY,
+  RECENT_BOT_CLOSE_MS,
   normalizeBotTarget,
   nativeTurnPushBody,
   notifyRpc,
   petChanges,
   petRpc,
   pushBody,
+  type ClosedBot,
   type Pet,
 } from "./shared/pets.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
@@ -121,6 +124,36 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   const todoListeners = new Set<() => Promise<void>>();
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
+  const now = options?.now ?? Date.now;
+  let closedBot: ClosedBot | undefined;
+  const retiringAgents = new Set<string>();
+
+  function recentClosedBot(): ClosedBot | undefined {
+    return closedBot && closedBot.expiresAt > now() ? closedBot : undefined;
+  }
+
+  async function handleAgentArchiveAfter({ agent, archivedAt }: PluginHookEvents["agent.archive.after"]) {
+    const botId = agent.metadata[PET_ID_KEY];
+    if (typeof botId !== "string" || agent.background || agent.parentAgentId || retiringAgents.has(agent.id)) return;
+    const expiresAt = Date.parse(archivedAt) + RECENT_BOT_CLOSE_MS;
+    if (!(expiresAt > now())) return;
+    const bot = await (await storeReady).findByAgentId(agent.id);
+    if (bot?.id !== botId || bot.workspaceId !== agent.workspaceId || retiringAgents.has(agent.id)) return;
+    if (closedBot && closedBot.expiresAt > expiresAt) return;
+    closedBot = { botId, agentId: agent.id, expiresAt };
+    notify();
+  }
+
+  async function retireBotAgent<T>(bot: StoredBot, operation: () => Promise<T>): Promise<T> {
+    if (bot.agentId) retiringAgents.add(bot.agentId);
+    try {
+      const result = await operation();
+      if (closedBot?.botId === bot.id) closedBot = undefined;
+      return result;
+    } finally {
+      if (bot.agentId) retiringAgents.delete(bot.agentId);
+    }
+  }
 
   // Several clients (sidebar on each device, screens) ask for the list at once after a change
   // event; share one resolution per burst instead of walking Paseo's agents once per caller.
@@ -188,7 +221,12 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   }
 
   async function openBot(paseo: Paseo, id: string) {
+    const previousClose = closedBot;
     const result = await rollover.openBot(paseo, id, options?.workspaceMode);
+    if (closedBot === previousClose && closedBot?.botId === id && closedBot.agentId !== result.agentId) {
+      closedBot = undefined;
+      notify();
+    }
     const { hostId } = result;
     return {
       agent: { kind: "agent" as const, id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) },
@@ -218,20 +256,20 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
       };
     }
 
-    const rotated = await rotateNativeBotSession(paseo, bot, {
-      hostId,
-      dataRoot: await dataPath,
-      handoffsDir: store.paths.handoffsDir,
-      workspaceMode: options?.workspaceMode,
-    });
-    const updated = await store.bind(bot.id, {
-      workspaceId: rotated.workspaceId,
-      agentId: rotated.agentId,
+    const { updated, agentId } = await retireBotAgent(bot, async () => {
+      const rotated = await rotateNativeBotSession(paseo, bot, {
+        hostId,
+        dataRoot: await dataPath,
+        handoffsDir: store.paths.handoffsDir,
+        workspaceMode: options?.workspaceMode,
+      });
+      const updated = await store.bind(bot.id, { workspaceId: rotated.workspaceId, agentId: rotated.agentId });
+      return { updated, agentId: rotated.agentId };
     });
     notify();
     return {
-      agent: { kind: "agent" as const, id: rotated.agentId, hostId, key: JSON.stringify([hostId, rotated.agentId]) },
-      pet: { ...updated, resolvedAgentId: rotated.agentId },
+      agent: { kind: "agent" as const, id: agentId, hostId, key: JSON.stringify([hostId, agentId]) },
+      pet: { ...updated, resolvedAgentId: agentId },
     };
   }
 
@@ -276,8 +314,10 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
         }
         case "delete": {
           const bot = await store.get(input.id);
-          await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
-          await store.remove(input.id);
+          await retireBotAgent(bot, async () => {
+            await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
+            await store.remove(input.id);
+          });
           notify();
           return {};
         }
@@ -288,6 +328,13 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
         }
         case "open":
           return await openBot(paseo, input.id);
+        case "reopenRecent": {
+          const recent = recentClosedBot();
+          if (recent?.agentId !== input.agentId || retiringAgents.has(recent.agentId)) return {};
+          const bot = await store.findByAgentId(recent.agentId);
+          if (bot?.id !== recent.botId || recentClosedBot() !== recent) return {};
+          return await openBot(paseo, bot.id);
+        }
         case "newSession":
           return await newSession(paseo, input);
         case "reloadIdleBots":
@@ -504,7 +551,9 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     handleTodos,
     handleNotify,
     handleAgentOpenBefore,
+    handleAgentArchiveAfter,
     handleAgentTurnAfter,
+    recentClosedBot,
     rolloverState: rollover._state,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
@@ -554,8 +603,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(todosRpc, (input) => service.handleTodos(input));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(petChanges, (_, { push, signal }) => {
-    const unsubscribe = service.subscribe(() => push({ changed: true }));
+    const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });
+    const unsubscribe = service.subscribe(publish);
     signal.addEventListener("abort", unsubscribe, { once: true });
+    return publish();
   });
   server.handle(briefingChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeBriefings(() => push({ changed: true }));
@@ -568,10 +619,12 @@ export default function contribute(server: PluginServerContext) {
 
   // Only native bot agents receive memory injection and rollover monitoring.
   const removeOpenHook = server.addHook("agent.open.before", ({ request }) => service.handleAgentOpenBefore(request));
+  const removeArchiveHook = server.addHook("agent.archive.after", service.handleAgentArchiveAfter);
   const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo, server.notifications));
 
   return () => {
     removeOpenHook();
+    removeArchiveHook();
     removeTurnAfterHook();
     service.dispose();
   };

@@ -1,7 +1,8 @@
 {
   "id": "paseo-pets",
   "requirements": {
-    "paseo": ">=0.19.3"
+    "paseo": ">=0.20.2",
+    "app": ">=0.20.2"
   },
   "name": "Bots",
   "description": "Bot chats, Briefings, and To-dos in the Paseo sidebar."
