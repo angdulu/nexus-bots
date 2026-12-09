@@ -7,7 +7,7 @@ import {
   INBOX_TRASH_RETENTION_DAYS,
   type Briefing,
 } from "../shared/briefings.ts";
-import { normalizeBotTarget } from "../shared/pets.ts";
+import { normalizeBotTarget } from "../shared/bots.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_AGE_MS = INBOX_MAX_AGE_DAYS * DAY_MS;

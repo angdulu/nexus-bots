@@ -8,7 +8,7 @@ import type {
   PluginServerContext,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
-import { listPetAgentOptions, resolvePetConfig, type ProviderCatalog } from "./server/agent-config.ts";
+import { listBotAgentOptions, resolveBotConfig, type ProviderCatalog } from "./server/agent-config.ts";
 import { startBrowserLiveView } from "./server/browser.ts";
 import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
@@ -19,23 +19,23 @@ import {
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
-import { createPetStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
+import { createBotStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import { browserLiveViewRpc } from "./shared/browser.ts";
 import {
   DEFAULT_BOT_CWD,
-  PET_ID_KEY,
+  BOT_ID_METADATA_KEY,
   RECENT_BOT_CLOSE_MS,
   normalizeBotTarget,
   nativeTurnPushBody,
   notifyRpc,
-  petChanges,
-  petRpc,
+  botChanges,
+  botRpc,
   pushBody,
   type ClosedBot,
-  type Pet,
-} from "./shared/pets.ts";
+  type Bot,
+} from "./shared/bots.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
@@ -47,11 +47,11 @@ const readableErrors = new Set([
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
   "INVALID_WORKING_DIRECTORY",
-  "PET_AGENT_UNAVAILABLE",
-  "PET_PROVIDER_UNAVAILABLE",
-  "PET_MODEL_UNAVAILABLE",
-  "PET_THINKING_UNAVAILABLE",
-  "PET_MODE_UNAVAILABLE",
+  "BOT_AGENT_UNAVAILABLE",
+  "BOT_PROVIDER_UNAVAILABLE",
+  "BOT_MODEL_UNAVAILABLE",
+  "BOT_THINKING_UNAVAILABLE",
+  "BOT_MODE_UNAVAILABLE",
   "ROLLOVER_BUSY",
   "ROLLOVER_IN_PROGRESS",
   "ROLLOVER_PERMISSION_PENDING",
@@ -97,7 +97,7 @@ async function resolveActiveAgentById(
   return snap as ListedAgent;
 }
 
-export type PetServiceOptions = {
+export type BotServiceOptions = {
   now?: () => number;
   maxBriefings?: number;
   botsDir?: string;
@@ -110,11 +110,11 @@ export type PetServiceOptions = {
   todoWatchPollMs?: number;
 };
 
-export function createPetService(dataPath: Promise<string>, options?: PetServiceOptions) {
+export function createBotService(dataPath: Promise<string>, options?: BotServiceOptions) {
   const storeReady = dataPath.then((path) => {
     const botsDir = options?.botsDir ?? path;
     const legacyFile = options?.legacyPetsFile !== undefined ? options.legacyPetsFile : join(path, "pets.json");
-    return createPetStore(botsDir, { legacyFile, lock: options?.botLock });
+    return createBotStore(botsDir, { legacyFile, lock: options?.botLock });
   });
   const inboxReady = dataPath.then((path) => createInboxStore(path, options));
   const todoStore = createTodoStore(options?.todoFile ?? resolveTodoFilePath(), {
@@ -135,7 +135,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   }
 
   async function handleAgentArchiveAfter({ agent, archivedAt }: PluginHookEvents["agent.archive.after"]) {
-    const botId = agent.metadata[PET_ID_KEY];
+    const botId = agent.metadata[BOT_ID_METADATA_KEY];
     if (typeof botId !== "string" || agent.background || agent.parentAgentId || retiringAgents.has(agent.id)) return;
     const expiresAt = Date.parse(archivedAt) + RECENT_BOT_CLOSE_MS;
     if (!(expiresAt > now())) return;
@@ -159,7 +159,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
 
   // Several clients (sidebar on each device, screens) ask for the list at once after a change
   // event; share one resolution per burst instead of walking Paseo's agents once per caller.
-  let listInFlight: Promise<Pet[]> | null = null;
+  let listInFlight: Promise<Bot[]> | null = null;
 
   function notify() {
     listInFlight = null;
@@ -199,15 +199,15 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   }
 
   // A change (notify) drops the shared promise so callers after a write never get pre-write data.
-  function listBotsCoalesced(paseo: Paseo, store: Awaited<typeof storeReady>): Promise<Pet[]> {
+  function listBotsCoalesced(paseo: Paseo, store: Awaited<typeof storeReady>): Promise<Bot[]> {
     if (listInFlight) return listInFlight;
-    const pending: Promise<Pet[]> = (async () => resolveBotList(paseo, await store.list()))()
+    const pending: Promise<Bot[]> = (async () => resolveBotList(paseo, await store.list()))()
       .finally(() => { if (listInFlight === pending) listInFlight = null; });
     listInFlight = pending;
     return pending;
   }
 
-  async function resolveBotList(paseo: Paseo, bots: StoredBot[]): Promise<Pet[]> {
+  async function resolveBotList(paseo: Paseo, bots: StoredBot[]): Promise<Bot[]> {
     if (!bots.length) return [];
     let agents: ListedAgent[];
     try {
@@ -232,7 +232,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     const { hostId } = result;
     return {
       agent: { kind: "agent" as const, id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) },
-      pet: { ...result.pet, resolvedAgentId: result.agentId },
+      bot: { ...result.bot, resolvedAgentId: result.agentId },
     };
   }
 
@@ -254,7 +254,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
       const rolled = await rollover.manualRollover(paseo, bot.id);
       return {
         agent: { kind: "agent" as const, id: rolled.agentId, hostId, key: JSON.stringify([hostId, rolled.agentId]) },
-        pet: { ...rolled.pet, resolvedAgentId: rolled.agentId },
+        bot: { ...rolled.bot, resolvedAgentId: rolled.agentId },
       };
     }
 
@@ -271,7 +271,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     notify();
     return {
       agent: { kind: "agent" as const, id: agentId, hostId, key: JSON.stringify([hostId, agentId]) },
-      pet: { ...updated, resolvedAgentId: agentId },
+      bot: { ...updated, resolvedAgentId: agentId },
     };
   }
 
@@ -286,21 +286,21 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
     }
   }
 
-  async function handleRpc(input: typeof petRpc.input._output, paseo: Paseo) {
+  async function handleRpc(input: typeof botRpc.input._output, paseo: Paseo) {
     try {
       const store = await storeReady;
       const root = await dataPath;
       switch (input.op) {
         case "list":
-          return { pets: await listBotsCoalesced(paseo, store) };
+          return { bots: await listBotsCoalesced(paseo, store) };
         case "create": {
           const cwd = await validateWorkingDirectory(input.profile.cwd ?? DEFAULT_BOT_CWD, root);
           if (input.profile.agentConfig) {
-            await resolvePetConfig(paseo.providers as ProviderCatalog, cwd, input.profile.agentConfig);
+            await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, input.profile.agentConfig);
           }
           const bot = await store.create({ ...input.profile, cwd });
           notify();
-          return { pet: { ...bot, resolvedAgentId: null } };
+          return { bot: { ...bot, resolvedAgentId: null } };
         }
         case "update": {
           const existing = await store.get(input.id);
@@ -308,11 +308,11 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
           const cwd = await validateWorkingDirectory(patch.cwd ?? existing.cwd, root);
           if (patch.cwd !== undefined) patch.cwd = cwd;
           if (patch.agentConfig) {
-            await resolvePetConfig(paseo.providers as ProviderCatalog, cwd, patch.agentConfig);
+            await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, patch.agentConfig);
           }
           const bot = await store.update(input.id, patch);
           notify();
-          return { pet: { ...bot, resolvedAgentId: bot.agentId ?? null } };
+          return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
         }
         case "delete": {
           const bot = await store.get(input.id);
@@ -326,7 +326,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
         case "reorder": {
           const { changed } = await store.reorder(input.ids);
           if (changed) notify();
-          return { pets: await listBotsCoalesced(paseo, store) };
+          return { bots: await listBotsCoalesced(paseo, store) };
         }
         case "open":
           return await openBot(paseo, input.id);
@@ -344,7 +344,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
         case "agent-options": {
           const cwd = await validateWorkingDirectory(input.cwd ?? DEFAULT_BOT_CWD, root);
           return {
-            agentOptions: await listPetAgentOptions(paseo.providers as ProviderCatalog, cwd, input.config),
+            agentOptions: await listBotAgentOptions(paseo.providers as ProviderCatalog, cwd, input.config),
           };
         }
       }
@@ -593,19 +593,19 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
 
 export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
-  const root = join(home, "plugin-data", "paseo-pets");
+  const root = join(home, "plugin-data", "nexus-bots");
   const dataPath = mkdir(root, { recursive: true, mode: 0o700 }).then(() => realpath(root));
-  const service = createPetService(dataPath, {
+  const service = createBotService(dataPath, {
     botsDir: resolveBotsDir(),
     legacyPetsFile: join(root, "pets.json"),
   });
 
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
-  server.handle(petRpc, (input, { paseo }) => service.handleRpc(input, paseo));
+  server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
-  server.handle(petChanges, (_, { push, signal }) => {
+  server.handle(botChanges, (_, { push, signal }) => {
     const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });
     const unsubscribe = service.subscribe(publish);
     signal.addEventListener("abort", unsubscribe, { once: true });

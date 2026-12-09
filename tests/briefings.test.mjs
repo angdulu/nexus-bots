@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetService } from "../index.server.ts";
+import { createBotService } from "../index.server.ts";
 import { createInboxStore } from "../server/inbox.ts";
 import {
   briefingsRpc,
@@ -64,7 +64,7 @@ test("inbox store appends atomically, caps at 200 newest items, and prunes items
 test("briefings RPC supports list, read, readAll, and emits briefing-changes only on real mutations", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-briefings-rpc-"));
   let clock = Date.parse("2026-12-07T19:00:00.000Z");
-  const service = createPetService(Promise.resolve(dir), { now: () => clock });
+  const service = createBotService(Promise.resolve(dir), { now: () => clock });
   try {
     let changeCount = 0;
     const unsubscribe = service.subscribeBriefings(async () => { changeCount += 1; });
@@ -158,7 +158,7 @@ test("corrupt inbox.json is renamed to inbox.json.corrupt-<timestamp> and inbox 
 test("briefings RPC marks items unread and deletes them atomically, notifying only on change", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-briefings-unread-"));
   let clock = Date.parse("2026-12-08T09:00:00.000Z");
-  const service = createPetService(Promise.resolve(dir), { now: () => clock });
+  const service = createBotService(Promise.resolve(dir), { now: () => clock });
   try {
     let changeCount = 0;
     const unsubscribe = service.subscribeBriefings(async () => { changeCount += 1; });
@@ -242,7 +242,7 @@ test("briefings Trash supports delete->restore, purge, emptyTrash, 30-day auto-p
     { id: "legacy-2", ts: "2026-10-31T09:00:00.000Z", title: "Legacy Read", body: "Body 2", read: true },
   ], null, 2) + "\n");
 
-  const service = createPetService(Promise.resolve(dir), { now: () => clock });
+  const service = createBotService(Promise.resolve(dir), { now: () => clock });
   try {
     const run = async (input) => briefingsRpc.output.parse(await service.handleBriefings(briefingsRpc.input.parse(input)));
 

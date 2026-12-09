@@ -1,5 +1,5 @@
 {
-  "id": "paseo-pets",
+  "id": "nexus-bots",
   "requirements": {
     "paseo": ">=0.20.2",
     "app": ">=0.20.2"

@@ -3,8 +3,8 @@ import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promise
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetStore, readBotsSnapshot, resolveBotsDir } from "../server/store.ts";
-import { DEFAULT_BOT_CWD } from "../shared/pets.ts";
+import { createBotStore, readBotsSnapshot, resolveBotsDir } from "../server/store.ts";
+import { DEFAULT_BOT_CWD } from "../shared/bots.ts";
 
 test("store CRUD migrates legacy pets.json and preserves a backup", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-store-"));
@@ -34,7 +34,7 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     ], null, 2);
     await writeFile(legacyFile, legacyPayload);
 
-    const store = createPetStore(dir, { legacyFile });
+    const store = createBotStore(dir, { legacyFile });
     const initial = await store.list();
     assert.equal(initial.length, 2);
 
@@ -90,13 +90,13 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     assert.equal(duplicate.memoryFile, "atlas-2.md");
 
     // Reloading reads from bots.json cleanly
-    const reloaded = createPetStore(dir, { legacyFile });
+    const reloaded = createBotStore(dir, { legacyFile });
     assert.equal((await reloaded.list()).length, 4);
 
     // avatarColor: set, persisted, cleared with null
     const recolored = await reloaded.update(nativeBot.id, { avatarColor: "#2C9678" });
     assert.equal(recolored.avatarColor, "#2C9678");
-    assert.equal((await createPetStore(dir, { legacyFile }).get(nativeBot.id)).avatarColor, "#2C9678");
+    assert.equal((await createBotStore(dir, { legacyFile }).get(nativeBot.id)).avatarColor, "#2C9678");
     const reset = await reloaded.update(nativeBot.id, { avatarColor: null });
     assert.equal("avatarColor" in reset, false);
 
@@ -120,7 +120,7 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
 
 test("legacy bots.json fields are ignored on read and stripped on write without losing bindings", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-compat-"));
-  const store = createPetStore(dir, { legacyFile: null });
+  const store = createBotStore(dir, { legacyFile: null });
   const id = "7de67147-bb4c-4c28-abac-b44333078ab1";
   try {
     const legacyBot = {

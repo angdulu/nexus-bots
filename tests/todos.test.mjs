@@ -3,7 +3,7 @@ import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetService } from "../index.server.ts";
+import { createBotService } from "../index.server.ts";
 import { createTodoStore } from "../server/todos.ts";
 import {
   countUrgentTodos,
@@ -60,7 +60,7 @@ test("unknown future version is refused as read-only error and never overwritten
   const file = join(dir, "todos.json");
   const raw = JSON.stringify({ version: 2, todos: [{ id: "abc123", title: "future item" }] }, null, 2) + "\n";
   await writeFile(file, raw, "utf8");
-  const service = createPetService(Promise.resolve(dir), { todoFile: file });
+  const service = createBotService(Promise.resolve(dir), { todoFile: file });
   try {
     assert.deepEqual(await service.handleTodos({ op: "list" }), { error: "UNSUPPORTED_TODO_VERSION" });
     assert.deepEqual(await service.handleTodos({ op: "add", title: "new" }), { error: "UNSUPPORTED_TODO_VERSION" });
@@ -160,7 +160,7 @@ test("todos RPC supports add, update, done, undo, Zod validation, and change sub
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-todo-rpc-"));
   const file = join(dir, "todos.json");
   let clock = Date.parse("2026-12-08T01:00:00.000Z"); // 2026-12-08 KST
-  const service = createPetService(Promise.resolve(dir), {
+  const service = createBotService(Promise.resolve(dir), {
     todoFile: file,
     now: () => clock,
     todoWatchPollMs: 5000,
@@ -274,7 +274,7 @@ test("watcher emits todo-changes when an external process edits todos.json", asy
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-todo-watch-"));
   const file = join(dir, "todos.json");
   await writeFile(file, JSON.stringify({ version: 1, todos: [] }, null, 2) + "\n", "utf8");
-  const service = createPetService(Promise.resolve(dir), {
+  const service = createBotService(Promise.resolve(dir), {
     todoFile: file,
     todoWatchPollMs: 40,
   });
@@ -385,7 +385,7 @@ test("delete removes one completed entry and clearDone removes all of them, keep
     ],
   };
   await writeFile(file, JSON.stringify(cliFile, null, 2) + "\n");
-  const service = createPetService(Promise.resolve(dir), { todoFile: file, now: () => clock, todoWatchPollMs: 5000 });
+  const service = createBotService(Promise.resolve(dir), { todoFile: file, now: () => clock, todoWatchPollMs: 5000 });
   try {
     let changes = 0;
     const unsubscribe = service.subscribeTodos(async () => { changes += 1; });
@@ -439,7 +439,7 @@ test("restore re-inserts deleted completed todos under lock, skips duplicates, a
     ],
   };
   await writeFile(file, JSON.stringify(initial, null, 2) + "\n");
-  const service = createPetService(Promise.resolve(dir), { todoFile: file, now: () => clock, todoWatchPollMs: 5000 });
+  const service = createBotService(Promise.resolve(dir), { todoFile: file, now: () => clock, todoWatchPollMs: 5000 });
   try {
     let changes = 0;
     const unsubscribe = service.subscribeTodos(async () => { changes += 1; });

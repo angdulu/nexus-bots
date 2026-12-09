@@ -17,7 +17,7 @@ Permissions: directories `0700`, files `0600`.
     <slug>.md            # Transient last-4-turns rollover carry-over (6 KiB cap, agent-scoped)
 ```
 
-All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightly tidy deletes memory files on normal operations.
+All writes use atomic `<file>.tmp` + `rename()`. Neither `nexus-bots` nor nightly tidy deletes memory files on normal operations.
 
 ### `bots.json` fields relevant to memory & rollover
 
@@ -63,7 +63,7 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
 
 ## 4. Memory Injection (`agent.open.before`)
 
-`paseo-pets` registers `server.addHook("agent.open.before", ...)` to append bot context via `request.appendSystemPrompt` (works model-independently across Claude, Antigravity, and Codex on create, resume, reload, and cross-provider switches).
+`nexus-bots` registers `server.addHook("agent.open.before", ...)` to append bot context via `request.appendSystemPrompt` (works model-independently across Claude, Antigravity, and Codex on create, resume, reload, and cross-provider switches).
 
 ### Strict scoping rules
 
@@ -75,7 +75,7 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `paseo-pets` nor nightl
 - `request.labels["nexus-job"]` or `"paseo.schedule-id"` is set (automated/scheduled job)
 - Neither `request.labels["paseo-pets.bot-id"]` nor `request.metadata["paseo-pets.pet-id"]` identifies a registered bot in `bots.json` (or both exist and disagree)
 
-> **Operational note:** Because `paseo-pets` registers `agent.open.before`, running `paseo plugin reload paseo-pets` causes Paseo to reopen idle agents before their next prompt (running turns are not interrupted).
+> **Operational note:** Because `nexus-bots` registers `agent.open.before`, running `paseo plugin reload nexus-bots` causes Paseo to reopen idle agents before their next prompt (running turns are not interrupted).
 
 ## 5. Rollover Watcher (`agent.turn.after`)
 
@@ -108,15 +108,15 @@ Reads `agent.lastUsage.contextWindowUsedTokens` and `agent.lastUsage.contextWind
   1. Extract last <= 4 completed turns via `timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true })`.
   2. Pre-generate `newAgentId = randomUUID()` and write `handoffs/<slug>.md` with `<!-- targetAgentId: <newAgentId> -->`.
   3. Create fresh agent in the bot's workspace with `{ agentId: newAgentId }`, inheriting live provider/model/thinking/mode. `agent.open.before` injects memory + handoff automatically.
-  4. Append `rollover` v1 timeline dividers (namespaced by Paseo under `pluginId: "paseo-pets"`) on the new agent (`direction: "continued"`) and old agent (`direction: "archived"`, with `"Continue in new session"` button).
-  5. Persist `agentId` and `rollover.lastRolledOverAt` in `bots.json`, emit `pet-changes`, then archive the old agent.
+  4. Append `rollover` v1 timeline dividers (namespaced by Paseo under `pluginId: "nexus-bots"`) on the new agent (`direction: "continued"`) and old agent (`direction: "archived"`, with `"Continue in new session"` button).
+  5. Persist `agentId` and `rollover.lastRolledOverAt` in `bots.json`, emit `bot-changes`, then archive the old agent.
 
 ### Manual rollover
 
 - Bots sidebar → bot menu → `"Wrap up & roll over"`
 - Command Center → `"Wrap up & roll over bot session"` (agent context)
 - Slash command → `/rollover` (agent context)
-- RPC → `invokePluginRpc("paseo-pets", "pets", { op: "newSession", id, wrapUp: true })`
+- RPC → `invokePluginRpc("nexus-bots", "bots", { op: "newSession", id, wrapUp: true })`
 
 ## 6. `reloadIdleBots` RPC (Nightly Tidy Integration — P4)
 
@@ -125,7 +125,7 @@ After P4 (`scripts/nexus-nightly.cjs`) modifies one or more `memory/<slug>.md` f
 Note: Paseo plugin RPC method names must match `/^[a-z][a-z0-9._-]*$/`, so `reloadIdleBots` is exposed as an op on the `pets` RPC:
 
 ```js
-await daemonClient.invokePluginRpc("paseo-pets", "pets", {
+await daemonClient.invokePluginRpc("nexus-bots", "bots", {
   op: "reloadIdleBots",
   slugs: ["opus"], // optional; omit to reload all idle native bots
 });

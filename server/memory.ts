@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { BOT_ID_LABEL_KEY, PET_ID_KEY } from "../shared/pets.ts";
+import { BOT_ID_LABEL_KEY, BOT_ID_METADATA_KEY } from "../shared/bots.ts";
 import { readBotsSnapshot, type StoredBot } from "./store.ts";
 
 export const MEMORY_SOFT_CAP_BYTES = 8 * 1024;
@@ -238,8 +238,8 @@ export function matchNativeBotForOpen(
   const labelBotId = typeof labels[BOT_ID_LABEL_KEY] === "string" && labels[BOT_ID_LABEL_KEY].trim()
     ? labels[BOT_ID_LABEL_KEY].trim()
     : null;
-  const metaBotId = typeof metadata[PET_ID_KEY] === "string" && metadata[PET_ID_KEY].trim()
-    ? metadata[PET_ID_KEY].trim()
+  const metaBotId = typeof metadata[BOT_ID_METADATA_KEY] === "string" && metadata[BOT_ID_METADATA_KEY].trim()
+    ? metadata[BOT_ID_METADATA_KEY].trim()
     : null;
 
   if (labelBotId && metaBotId && labelBotId !== metaBotId) return null;

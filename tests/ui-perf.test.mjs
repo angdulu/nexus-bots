@@ -3,8 +3,8 @@ import { mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetService } from "../index.server.ts";
-import { createPetStore } from "../server/store.ts";
+import { createBotService } from "../index.server.ts";
+import { createBotStore } from "../server/store.ts";
 import {
   briefingPreview,
   formatBriefingClockKst,
@@ -49,15 +49,15 @@ test("concurrent bot list calls share one Paseo walk; a change event forces a fr
   const dataDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-perf-")));
   try {
     const { paseo, calls } = countingPaseo({ agents: [claudeMain] });
-    const service = createPetService(Promise.resolve(dataDir));
+    const service = createBotService(Promise.resolve(dataDir));
     const created = await service.handleRpc({ op: "create", profile: { name: "Opus", cwd: process.cwd() } }, paseo);
     assert.equal(created.error, undefined);
 
-    await createPetStore(dataDir).bind(created.pet.id, { workspaceId: "wks_claude", agentId: "agt_claude" });
+    await createBotStore(dataDir).bind(created.bot.id, { workspaceId: "wks_claude", agentId: "agt_claude" });
 
     // Three surfaces (sidebar on two devices + a screen) refetch after the same event.
     const results = await Promise.all([1, 2, 3].map(() => service.handleRpc({ op: "list" }, paseo)));
-    for (const res of results) assert.equal(res.pets[0].resolvedAgentId, "agt_claude");
+    for (const res of results) assert.equal(res.bots[0].resolvedAgentId, "agt_claude");
     assert.deepEqual(calls, { workspacesList: 0, agentsList: 1 });
 
     // Sequential calls are not cached: each one sees current Paseo state.
@@ -66,10 +66,10 @@ test("concurrent bot list calls share one Paseo walk; a change event forces a fr
 
     // A list started before a write must not be handed to callers after the write's notify().
     const before = service.handleRpc({ op: "list" }, paseo);
-    await service.handleRpc({ op: "update", id: created.pet.id, profile: { name: "Opus 2" } }, paseo);
+    await service.handleRpc({ op: "update", id: created.bot.id, profile: { name: "Opus 2" } }, paseo);
     const after = await service.handleRpc({ op: "list" }, paseo);
     await before;
-    assert.equal(after.pets[0].name, "Opus 2");
+    assert.equal(after.bots[0].name, "Opus 2");
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }
@@ -80,11 +80,11 @@ test("bot list skips the workspace walk for an unopened bot", async () => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-cwd-")));
   try {
     const { paseo, calls } = countingPaseo();
-    const service = createPetService(Promise.resolve(dataDir));
+    const service = createBotService(Promise.resolve(dataDir));
     const created = await service.handleRpc({ op: "create", profile: { name: "Neon", cwd } }, paseo);
     assert.equal(created.error, undefined);
     const listed = await service.handleRpc({ op: "list" }, paseo);
-    assert.equal(listed.pets.length, 1);
+    assert.equal(listed.bots.length, 1);
     assert.equal(calls.workspacesList, 0);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
@@ -131,7 +131,7 @@ test("briefing inbox sections, clock and preview", () => {
 test("store reads skip lockfile churn once bots.json exists", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-read-nolock-")));
   try {
-    const store = createPetStore(dir, { legacyFile: null });
+    const store = createBotStore(dir, { legacyFile: null });
     const created = await store.create({ name: "Opus" });
     await store.bind(created.id, { workspaceId: "wks_1", agentId: "agt_1" });
     // Clear any .lock.released file left by the preceding writes, then verify pure reads leave none.
@@ -226,11 +226,11 @@ test("opening an existing native bot refreshes agent and workspace concurrently"
       },
     };
 
-    const service = createPetService(Promise.resolve(dataDir));
+    const service = createBotService(Promise.resolve(dataDir));
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "Opus", cwd, agentConfig: { provider: "claude" } },
-    }, paseo)).pet;
+    }, paseo)).bot;
     // First open creates workspace + agent.
     const first = await service.handleRpc({ op: "open", id: bot.id }, paseo);
     assert.equal(first.agent.id, "agt_par");

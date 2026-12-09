@@ -4,19 +4,19 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   DEFAULT_BOT_CWD,
-  defaultPetColor,
+  defaultBotColor,
   isAvatarId,
   mergeBotOrder,
   portraitChoices,
   slugifyBotName,
   type BotRollover,
-  type Pet,
-  type PetAgentConfig,
-  type PetProfileInput,
-  type PetProfileUpdate,
-} from "../shared/pets.ts";
+  type Bot,
+  type BotAgentConfig,
+  type BotProfileInput,
+  type BotProfileUpdate,
+} from "../shared/bots.ts";
 
-export type StoredBot = Omit<Pet, "resolvedAgentId">;
+export type StoredBot = Omit<Bot, "resolvedAgentId">;
 
 export type BotLockOptions = {
   staleMs?: number;
@@ -51,11 +51,11 @@ function isPortrait(value: unknown): value is StoredBot["portrait"] {
   return typeof value === "string" && VALID_PORTRAITS.has(value);
 }
 
-function sanitizeAgentConfig(raw: unknown): PetAgentConfig | null {
+function sanitizeAgentConfig(raw: unknown): BotAgentConfig | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.provider !== "string" || !obj.provider.trim()) return null;
-  const config: PetAgentConfig = { provider: obj.provider.trim() };
+  const config: BotAgentConfig = { provider: obj.provider.trim() };
   if (typeof obj.model === "string" && obj.model.trim()) config.model = obj.model.trim();
   if (typeof obj.thinkingOptionId === "string" && obj.thinkingOptionId.trim()) {
     config.thinkingOptionId = obj.thinkingOptionId.trim();
@@ -219,7 +219,7 @@ function parseStoredEntries(
       slug,
       name,
       portrait: isPortrait(entry.portrait) ? entry.portrait : "bean",
-      color: isHexColor(entry.color) ? entry.color : defaultPetColor,
+      color: isHexColor(entry.color) ? entry.color : defaultBotColor,
       ...(isAvatarId(entry.avatar) ? { avatar: entry.avatar } : {}),
       ...(isHexColor(entry.avatarColor) ? { avatarColor: entry.avatarColor } : {}),
       cwd: rawCwd,
@@ -270,7 +270,7 @@ async function backupLegacyFile(legacyFile: string): Promise<string | null> {
   }
 }
 
-export function createPetStore(root: string, options: BotStoreOptions = {}) {
+export function createBotStore(root: string, options: BotStoreOptions = {}) {
   const file = join(root, "bots.json");
   const tmpFile = join(root, "bots.json.tmp");
   const memoryDir = join(root, "memory");
@@ -356,7 +356,7 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
       return bots.find((item) => item.agentId === agentId);
     },
 
-    create: (profile: PetProfileInput) => withStoreLock(async () => {
+    create: (profile: BotProfileInput) => withStoreLock(async () => {
       const bots = await readLocked();
       const id = randomUUID();
       const usedSlugs = new Set(bots.map((item) => item.slug));
@@ -370,7 +370,7 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
         slug,
         name: profile.name.trim(),
         portrait: profile.portrait ?? "bean",
-        color: profile.color ?? defaultPetColor,
+        color: profile.color ?? defaultBotColor,
         ...(profile.avatar ? { avatar: profile.avatar } : {}),
         ...(profile.avatarColor ? { avatarColor: profile.avatarColor } : {}),
         cwd: profile.cwd?.trim() || DEFAULT_BOT_CWD,
@@ -386,7 +386,7 @@ export function createPetStore(root: string, options: BotStoreOptions = {}) {
       return bot;
     }),
 
-    update: (id: string, profile: PetProfileUpdate) => withStoreLock(async () => {
+    update: (id: string, profile: BotProfileUpdate) => withStoreLock(async () => {
       const bots = await readLocked();
       const bot = find(bots, id);
       if (profile.name !== undefined) bot.name = profile.name.trim();

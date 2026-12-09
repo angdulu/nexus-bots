@@ -47,7 +47,7 @@ export type TodosData = {
 };
 
 export function todosQueryKey(hostId: string) {
-  return ["paseo-pets", "todos", hostId] as const;
+  return ["nexus-bots", "todos", hostId] as const;
 }
 
 // Checkbox (20) + gap (12): where row text starts, so separators line up under titles.

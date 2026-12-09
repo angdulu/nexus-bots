@@ -1,6 +1,6 @@
-import type { PetAgentConfig, PetAgentOptions } from "../shared/pets.ts";
+import type { BotAgentConfig, BotAgentOptions } from "../shared/bots.ts";
 
-export type ResolvedPetConfig = {
+export type ResolvedBotConfig = {
   provider: string;
   thinkingOptionId?: string;
   modeId?: string;
@@ -46,31 +46,31 @@ async function pickDefaultModeId(providers: ProviderCatalog, provider: string, c
   return undefined;
 }
 
-export async function resolvePetConfig(
+export async function resolveBotConfig(
   providers: ProviderCatalog,
   cwd: string,
-  saved: PetAgentConfig,
-): Promise<ResolvedPetConfig> {
+  saved: BotAgentConfig,
+): Promise<ResolvedBotConfig> {
   const catalog = await providers.listAvailable();
-  if (catalog.error) throw new Error("PET_AGENT_UNAVAILABLE");
+  if (catalog.error) throw new Error("BOT_AGENT_UNAVAILABLE");
   if (!catalog.providers.some((item) => item.available && item.provider === saved.provider)) {
-    throw new Error("PET_PROVIDER_UNAVAILABLE");
+    throw new Error("BOT_PROVIDER_UNAVAILABLE");
   }
   const { models, error } = await providers.listModels(saved.provider, { cwd });
-  if (error) throw new Error("PET_MODEL_UNAVAILABLE");
+  if (error) throw new Error("BOT_MODEL_UNAVAILABLE");
   const selectable = models?.filter((item) => item.isSelectable !== false) ?? [];
   const model = saved.model
     ? selectable.find((item) => item.id === saved.model || item.aliases?.includes(saved.model!))
     : selectable.find((item) => item.isDefault) ?? selectable[0];
-  if (!model) throw new Error("PET_MODEL_UNAVAILABLE");
+  if (!model) throw new Error("BOT_MODEL_UNAVAILABLE");
   if (saved.thinkingOptionId && !model.thinkingOptions?.some((item) => item.id === saved.thinkingOptionId)) {
-    throw new Error("PET_THINKING_UNAVAILABLE");
+    throw new Error("BOT_THINKING_UNAVAILABLE");
   }
   let modeId = saved.modeId;
   if (modeId) {
     const modesResult = await providers.listModes(saved.provider, { cwd });
     if (modesResult.error || !modesResult.modes?.some((mode) => mode.id === modeId)) {
-      throw new Error("PET_MODE_UNAVAILABLE");
+      throw new Error("BOT_MODE_UNAVAILABLE");
     }
   } else {
     modeId = await pickDefaultModeId(providers, saved.provider, cwd);
@@ -82,7 +82,7 @@ export async function resolvePetConfig(
   };
 }
 
-export async function selectDefaultConfig(providers: ProviderCatalog, cwd: string): Promise<ResolvedPetConfig> {
+export async function selectDefaultConfig(providers: ProviderCatalog, cwd: string): Promise<ResolvedBotConfig> {
   const catalog = await providers.listAvailable();
   if (!catalog.error) {
     for (const { provider, available } of catalog.providers) {
@@ -100,24 +100,24 @@ export async function selectDefaultConfig(providers: ProviderCatalog, cwd: strin
       }
     }
   }
-  throw new Error("PET_AGENT_UNAVAILABLE");
+  throw new Error("BOT_AGENT_UNAVAILABLE");
 }
 
-export async function listPetAgentOptions(
+export async function listBotAgentOptions(
   providers: ProviderCatalog,
   cwd: string,
-  draft?: PetAgentConfig,
-): Promise<PetAgentOptions> {
+  draft?: BotAgentConfig,
+): Promise<BotAgentOptions> {
   if (!draft) {
     const result = await providers.listAvailable();
-    if (result.error) throw new Error("PET_AGENT_UNAVAILABLE");
+    if (result.error) throw new Error("BOT_AGENT_UNAVAILABLE");
     return { providers: result.providers.filter((item) => item.available).map((item) => item.provider) };
   }
   const [models, modes] = await Promise.all([
     providers.listModels(draft.provider, { cwd }),
     providers.listModes(draft.provider, { cwd }),
   ]);
-  if (models.error || modes.error) throw new Error("PET_AGENT_UNAVAILABLE");
+  if (models.error || modes.error) throw new Error("BOT_AGENT_UNAVAILABLE");
   return {
     models: (models.models ?? [])
       .filter((item) => item.isSelectable !== false)

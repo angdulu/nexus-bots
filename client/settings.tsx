@@ -8,14 +8,14 @@ import {
   avatarSets,
   buildDropdownChoices,
   DEFAULT_BOT_CWD,
-  defaultPetColor,
-  petRpc,
+  defaultBotColor,
+  botRpc,
   type AvatarId,
   type AvatarSetId,
-  type Pet,
-  type PetAgentConfig,
-  type PetProfileInput,
-} from "../shared/pets";
+  type Bot,
+  type BotAgentConfig,
+  type BotProfileInput,
+} from "../shared/bots";
 import { defaultAvatarColor } from "./avatar-svg";
 import { ActionBar, Button, Label, Portrait, StatusBanner, row, wrapRow, type Theme } from "./ui";
 
@@ -32,7 +32,7 @@ const avatarSetLabels: Record<AvatarSetId, string> = {
 };
 
 const swatchColors = [
-  defaultPetColor,
+  defaultBotColor,
   "#C8ADC4",
   "#FBA414",
   "#8ABCD1",
@@ -48,11 +48,11 @@ export const errorMessages: Record<string, string> = {
   AGENT_UNAVAILABLE: "Active bot session is unavailable.",
   BOT_NOT_FOUND: "Bot not found.",
   INVALID_WORKING_DIRECTORY: "Working directory must be an existing absolute directory outside plugin data.",
-  PET_AGENT_UNAVAILABLE: "No available provider/model found for this directory.",
-  PET_PROVIDER_UNAVAILABLE: "Selected provider is unavailable.",
-  PET_MODEL_UNAVAILABLE: "Selected model is unavailable.",
-  PET_THINKING_UNAVAILABLE: "Selected thinking effort is unavailable for this model.",
-  PET_MODE_UNAVAILABLE: "Selected permission mode is unavailable.",
+  BOT_AGENT_UNAVAILABLE: "No available provider/model found for this directory.",
+  BOT_PROVIDER_UNAVAILABLE: "Selected provider is unavailable.",
+  BOT_MODEL_UNAVAILABLE: "Selected model is unavailable.",
+  BOT_THINKING_UNAVAILABLE: "Selected thinking effort is unavailable for this model.",
+  BOT_MODE_UNAVAILABLE: "Selected permission mode is unavailable.",
   ROLLOVER_BUSY: "Wait for the current turn or queued messages to finish before rolling over.",
   ROLLOVER_IN_PROGRESS: "A rollover is already running for this bot.",
   ROLLOVER_PERMISSION_PENDING: "Resolve the pending permission request before rolling over.",
@@ -224,14 +224,14 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
   theme: Theme;
   compact?: boolean;
   hostId: string;
-  bot?: Pet;
+  bot?: Bot;
   onSaved(): void;
   onClose(): void;
 }) {
-  const call = useRpc(petRpc);
+  const call = useRpc(botRpc);
   const [name, setName] = useState(bot?.name ?? "");
   const [cwd, setCwd] = useState(bot?.cwd ?? DEFAULT_BOT_CWD);
-  const [agentConfig, setAgentConfig] = useState<PetAgentConfig | null>(bot?.agentConfig ?? null);
+  const [agentConfig, setAgentConfig] = useState<BotAgentConfig | null>(bot?.agentConfig ?? null);
   const [rolePrompt, setRolePrompt] = useState(bot?.rolePrompt ?? "");
   const [rolloverEnabled, setRolloverEnabled] = useState(bot?.rollover?.enabled ?? true);
   const [openDropdown, setOpenDropdown] = useState<"provider" | "model" | "thinking" | "mode" | null>(null);
@@ -248,7 +248,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
 
   const trimmedCwd = cwd.trim();
   const providersQuery = useQuery({
-    queryKey: ["paseo-pets", "providers", hostId, trimmedCwd],
+    queryKey: ["nexus-bots", "providers", hostId, trimmedCwd],
     enabled: trimmedCwd.length > 0,
     queryFn: async () => {
       const res = await call({ op: "agent-options", cwd: trimmedCwd });
@@ -258,7 +258,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
   });
 
   const providerDetailsQuery = useQuery({
-    queryKey: ["paseo-pets", "provider-details", hostId, trimmedCwd, agentConfig?.provider ?? ""],
+    queryKey: ["nexus-bots", "provider-details", hostId, trimmedCwd, agentConfig?.provider ?? ""],
     enabled: trimmedCwd.length > 0 && Boolean(agentConfig?.provider),
     queryFn: async () => {
       if (!agentConfig?.provider) return { models: [], modes: [] };
@@ -286,7 +286,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
     setPending(true);
     setError("");
     try {
-      const profile: PetProfileInput = {
+      const profile: BotProfileInput = {
         name: name.trim(),
         avatar: avatar ?? null,
         avatarColor: avatarColor ?? null,
@@ -379,7 +379,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
           </View>
           <Label theme={theme} size="caption" muted>{selectedAvatar?.label ?? "Original"}</Label>
           <Portrait
-            pet={{ portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultPetColor, avatar, avatarColor }}
+            pet={{ portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultBotColor, avatar, avatarColor }}
             size={28}
           />
           <Icon name={editingAvatar ? "ChevronUp" : "ChevronDown"} size={14} color={theme.colors.foregroundMuted} />
@@ -451,7 +451,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
                       alignItems: "center", justifyContent: "center",
                     }}
                   >
-                    <Portrait pet={{ portrait: "bean", color: defaultPetColor, avatar: item.id, avatarColor }} size={40} />
+                    <Portrait pet={{ portrait: "bean", color: defaultBotColor, avatar: item.id, avatarColor }} size={40} />
                     {selected && <View style={{ position: "absolute", top: 3, right: 3 }}>
                       <Icon name="Check" size={13} color={theme.colors.accent} />
                     </View>}

@@ -2,7 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Markdown, StreamedText } from "@getpaseo/plugin/client/ui";
-import type { RolloverTimelineData } from "../shared/pets";
+import type { RolloverTimelineData } from "../shared/bots";
 import { extractCompletedTurnsFromTimeline } from "../shared/rollover-turns";
 import { Label, wrapRow, type Theme } from "./ui";
 

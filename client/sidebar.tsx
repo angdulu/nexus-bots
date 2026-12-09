@@ -13,7 +13,7 @@ import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui"
 import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { browserLiveViewRpc } from "../shared/browser";
-import { mergeBotOrder, petChanges, petRpc, type Pet } from "../shared/pets";
+import { mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSettings, errorMessages } from "./settings";
@@ -23,8 +23,8 @@ import { NO_CANCEL, useLiveInvalidate } from "./live";
 import { blockClicksWhile, claimPopoverAnchor, contextMenuProps, listenDragCancel, readElementHeight, setDocumentDragLock } from "./web";
 import { buildRowFrames, clampDragOffset, dropIndex, moveId, rowShift, settleOffset, type RowFrame } from "./reorder";
 
-export function petsListQueryKey(hostId: string) {
-  return ["paseo-pets", "list", hostId] as const;
+export function botsListQueryKey(hostId: string) {
+  return ["nexus-bots", "list", hostId] as const;
 }
 
 
@@ -35,11 +35,11 @@ function rowMetrics(compact: boolean) {
     : { avatar: 38, minHeight: 52, nameSize: 14 };
 }
 
-function formatBotError(code: string | undefined, bot: Pet): string {
+function formatBotError(code: string | undefined, bot: Bot): string {
   switch (code) {
     case "INVALID_WORKING_DIRECTORY":
       return `Working directory for ${bot.name} is invalid. Check bot settings.`;
-    case "PET_AGENT_UNAVAILABLE":
+    case "BOT_AGENT_UNAVAILABLE":
       return `No available provider/model found for ${bot.name}.`;
     default:
       return (code && errorMessages[code]) || code || "Something went wrong.";
@@ -80,7 +80,7 @@ function useBotState(agentId: string, hostId: string, theme: Theme): BotState {
 }
 
 const BotAvatar = memo(function BotAvatar({ bot, size, theme, statusColor, backdrop }: {
-  bot: Pet;
+  bot: Bot;
   size: number;
   theme: Theme;
   statusColor: string | null;
@@ -124,7 +124,7 @@ const BotAvatar = memo(function BotAvatar({ bot, size, theme, statusColor, backd
 });
 
 type BotRowViewProps = {
-  bot: Pet;
+  bot: Bot;
   theme: Theme;
   compact: boolean;
   hoverMenu: boolean;
@@ -135,8 +135,8 @@ type BotRowViewProps = {
   running: boolean;
   busy: boolean;
   statusColor: string | null;
-  onOpen(bot: Pet): void;
-  onMenu(bot: Pet): void;
+  onOpen(bot: Bot): void;
+  onMenu(bot: Bot): void;
   registerAnchor(botId: string, node: unknown): void;
 };
 
@@ -453,7 +453,7 @@ function DraggableBotRow({ id, enabled, dragging, dragActive, shift, settle, han
   );
 }
 
-function orderBots(bots: readonly Pet[], order: readonly string[]): Pet[] {
+function orderBots(bots: readonly Bot[], order: readonly string[]): Bot[] {
   const byId = new Map(bots.map((bot) => [bot.id, bot]));
   return mergeBotOrder(bots.map((bot) => bot.id), order).map((id) => byId.get(id)!);
 }
@@ -496,7 +496,7 @@ function MenuItem({ theme, compact, icon, label, onPress, busy = false }: {
 
 type BotAction = "settings" | "newSession" | "rollover";
 
-function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) {
+function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) {
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
     const run = (action: BotAction) => { close(); onAction(bot, action); };
     const compact = layout.compact;
@@ -568,7 +568,7 @@ function makeBotMenu(bot: Pet, onAction: (bot: Pet, action: BotAction) => void) 
 // ("connecting" → "live") never re-render the sidebar itself.
 function SidebarLiveSync({ hostId }: { hostId: string }) {
   // The bot list is the expensive call (walks Paseo agents); it relies on its staleTime for catch-up.
-  useLiveInvalidate(petChanges, petsListQueryKey(hostId), null);
+  useLiveInvalidate(botChanges, botsListQueryKey(hostId), null);
   useLiveInvalidate(briefingChanges, briefingsQueryKey(hostId));
   useLiveInvalidate(todoChanges, todosQueryKey(hostId));
   return null;
@@ -603,21 +603,21 @@ function BotSettingsBody(props: Parameters<typeof BotSettings>[0]) {
 }
 
 export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, openPopover }: PluginSidebarItemProps) {
-  const call = useRpc(petRpc);
+  const call = useRpc(botRpc);
   const callBriefings = useRpc(briefingsRpc);
   const callTodos = useRpc(todosRpc);
   const queryClient = useQueryClient();
-  const [modal, setModal] = useState<{ bot?: Pet } | null>(null);
+  const [modal, setModal] = useState<{ bot?: Bot } | null>(null);
   const [error, setError] = useState("");
   const [busyBotId, setBusyBotId] = useState<string | null>(null);
   const latestOpen = useRef(0);
 
   const listQuery = useQuery({
-    queryKey: petsListQueryKey(host.id),
+    queryKey: botsListQueryKey(host.id),
     queryFn: async () => {
       const res = await call({ op: "list" });
       if (res.error) throw new Error(res.error);
-      return res.pets ?? [];
+      return res.bots ?? [];
     },
   });
 
@@ -659,9 +659,9 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   const hoverMenu = !layout.compact && layout.platform === "web";
 
   // Stable callbacks keep memoized rows from re-rendering when the sidebar does.
-  const handlersRef = useRef({ open: (_bot: Pet) => {}, menu: (_bot: Pet) => {} });
+  const handlersRef = useRef({ open: (_bot: Bot) => {}, menu: (_bot: Bot) => {} });
 
-  handlersRef.current.open = async (bot: Pet) => {
+  handlersRef.current.open = async (bot: Bot) => {
     const seq = ++latestOpen.current;
     setError("");
     const optimisticAgentId = bot.resolvedAgentId ?? bot.agentId;
@@ -679,14 +679,14 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
         openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
       }
       if (res.agent.id !== bot.resolvedAgentId) {
-        void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL);
+        void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL);
       }
     } catch (err) {
       if (seq === latestOpen.current) setError(err instanceof Error ? err.message : "Could not open bot chat.");
     }
   };
 
-  async function rotateSession(bot: Pet, wrapUp: boolean) {
+  async function rotateSession(bot: Bot, wrapUp: boolean) {
     setError("");
     setBusyBotId(bot.id);
     try {
@@ -695,7 +695,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
         setError(formatBotError(res.error, bot));
         return;
       }
-      void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL);
+      void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL);
       openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start a new session.");
@@ -704,7 +704,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     }
   }
 
-  const actionRef = useRef<(bot: Pet, action: BotAction) => void>(() => {});
+  const actionRef = useRef<(bot: Bot, action: BotAction) => void>(() => {});
   actionRef.current = (bot, action) => {
     if (action === "settings") setModal({ bot });
     else void rotateSession(bot, action === "rollover");
@@ -717,7 +717,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     else anchorsRef.current.delete(botId);
   }, []);
 
-  handlersRef.current.menu = (bot: Pet) => {
+  handlersRef.current.menu = (bot: Bot) => {
     const menu = makeBotMenu(bot, (target, action) => actionRef.current(target, action));
     const anchor = hoverMenu ? anchorsRef.current.get(bot.id) : undefined;
     if (!anchor) {
@@ -775,18 +775,18 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   async function saveOrder(ids: string[]) {
     const seq = ++saveSeqRef.current;
     try {
-      await queryClient.cancelQueries({ queryKey: petsListQueryKey(host.id) });
+      await queryClient.cancelQueries({ queryKey: botsListQueryKey(host.id) });
       const res = await call({ op: "reorder", ids });
       if (seq !== saveSeqRef.current) return;
-      if (res.error || !res.pets) throw new Error(res.error || "Could not save the bot order.");
-      await queryClient.cancelQueries({ queryKey: petsListQueryKey(host.id) });
+      if (res.error || !res.bots) throw new Error(res.error || "Could not save the bot order.");
+      await queryClient.cancelQueries({ queryKey: botsListQueryKey(host.id) });
       if (seq !== saveSeqRef.current) return;
-      queryClient.setQueryData<Pet[]>(petsListQueryKey(host.id), res.pets);
+      queryClient.setQueryData<Bot[]>(botsListQueryKey(host.id), res.bots);
     } catch (err) {
       if (seq !== saveSeqRef.current) return;
       const code = err instanceof Error ? err.message : "";
       setError(errorMessages[code] || "Could not save the bot order.");
-      void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL);
+      void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL);
     } finally {
       if (seq === saveSeqRef.current) {
         setLocalOrder((current) => (current === ids ? null : current));
@@ -855,7 +855,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
       if (commit && to !== current.from) {
         const next = moveId(current.ids, current.from, to);
         setLocalOrder(next);
-        queryClient.setQueryData<Pet[]>(petsListQueryKey(host.id), (cached) => cached && orderBots(cached, next));
+        queryClient.setQueryData<Bot[]>(botsListQueryKey(host.id), (cached) => cached && orderBots(cached, next));
         void saveOrder(next);
       }
       setDrag(null);
@@ -878,8 +878,8 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   }, []);
   const dragPitch = drag?.pitch ?? 0;
 
-  const onOpen = useCallback((bot: Pet) => { void handlersRef.current.open(bot); }, []);
-  const onMenu = useCallback((bot: Pet) => { handlersRef.current.menu(bot); }, []);
+  const onOpen = useCallback((bot: Bot) => { void handlersRef.current.open(bot); }, []);
+  const onMenu = useCallback((bot: Bot) => { handlersRef.current.menu(bot); }, []);
 
   return (
     <>
@@ -992,7 +992,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
               theme={theme}
               hostId={host.id}
               bot={modal.bot}
-              onSaved={() => void queryClient.invalidateQueries({ queryKey: petsListQueryKey(host.id) }, NO_CANCEL)}
+              onSaved={() => void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL)}
               onClose={() => setModal(null)}
             />
           </Modal.Content>

@@ -25,15 +25,15 @@ export {
 };
 
 // Kept unchanged for compatibility with existing bot workspaces.
-export const PET_ID_KEY = "paseo-pets.pet-id";
-export const PET_HOST_KEY = "paseo-pets.host-id";
+export const BOT_ID_METADATA_KEY = "paseo-pets.pet-id";
+export const BOT_HOST_METADATA_KEY = "paseo-pets.host-id";
 // Label used to identify a bot's agents.
 export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
 // Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
 export const ROLLOVER_TIMELINE_KIND = "rollover";
 export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
-export const defaultPetColor = "#83CBAC";
+export const defaultBotColor = "#83CBAC";
 export const portraitChoices = ["bean", "square", "cushion", "bun", "diamond", "arch", "riverStone", "pudding"] as const;
 
 /**
@@ -80,13 +80,13 @@ const botTargetInput = z.string().transform(normalizeBotTarget).pipe(z.string().
 const workingDirectory = z.string().trim().min(1).max(4096);
 const rolePromptInput = z.string().trim().max(4000);
 
-export const petAgentConfig = z.object({
+export const botAgentConfig = z.object({
   provider: shortId,
   model: shortId.optional(),
   thinkingOptionId: shortId.optional(),
   modeId: shortId.optional(),
 });
-export type PetAgentConfig = z.infer<typeof petAgentConfig>;
+export type BotAgentConfig = z.infer<typeof botAgentConfig>;
 
 export const botRolloverSchema = z.object({
   enabled: z.boolean(),
@@ -113,7 +113,7 @@ export const rolloverTimelineDataSchema = z.object({
 });
 export type RolloverTimelineData = z.infer<typeof rolloverTimelineDataSchema>;
 
-export const petProfile = z.object({
+export const botProfile = z.object({
   name,
   portrait: portrait.optional(),
   color: color.optional(),
@@ -121,16 +121,16 @@ export const petProfile = z.object({
   // Main color of the character; null/absent keeps the character's own color.
   avatarColor: color.nullable().optional(),
   cwd: workingDirectory.optional(),
-  agentConfig: petAgentConfig.nullable().optional(),
+  agentConfig: botAgentConfig.nullable().optional(),
   rolePrompt: rolePromptInput.nullable().optional(),
   rollover: botRolloverSchema.optional(),
 });
-export type PetProfileInput = z.infer<typeof petProfile>;
+export type BotProfileInput = z.infer<typeof botProfile>;
 
-export const petProfileUpdate = petProfile.partial();
-export type PetProfileUpdate = z.infer<typeof petProfileUpdate>;
+export const botProfileUpdate = botProfile.partial();
+export type BotProfileUpdate = z.infer<typeof botProfileUpdate>;
 
-export const petSchema = z.object({
+export const botSchema = z.object({
   id: botId,
   slug,
   name,
@@ -141,13 +141,13 @@ export const petSchema = z.object({
   cwd: workingDirectory,
   workspaceId: shortId.nullable().optional(),
   agentId: shortId.nullable().optional(),
-  agentConfig: petAgentConfig.nullable().optional(),
+  agentConfig: botAgentConfig.nullable().optional(),
   memoryFile: z.string().min(1).max(120),
   rolePrompt: z.string().max(4000).optional(),
   rollover: botRolloverSchema.optional(),
   resolvedAgentId: shortId.nullable().optional(),
 });
-export type Pet = z.infer<typeof petSchema>;
+export type Bot = z.infer<typeof botSchema>;
 
 const agentRef = z.object({
   kind: z.literal("agent"),
@@ -170,7 +170,7 @@ const agentOptions = z.object({
   })).optional(),
   modes: z.array(labeledOption).optional(),
 });
-export type PetAgentOptions = z.infer<typeof agentOptions>;
+export type BotAgentOptions = z.infer<typeof agentOptions>;
 
 export const RECENT_BOT_CLOSE_MS = 30_000;
 
@@ -181,12 +181,12 @@ const closedBotSchema = z.object({
 });
 export type ClosedBot = z.infer<typeof closedBotSchema>;
 
-export const petRpc = defineRpc({
-  name: "pets",
+export const botRpc = defineRpc({
+  name: "bots",
   input: z.discriminatedUnion("op", [
     z.object({ op: z.literal("list") }),
-    z.object({ op: z.literal("create"), profile: petProfile }),
-    z.object({ op: z.literal("update"), id: botId, profile: petProfileUpdate }),
+    z.object({ op: z.literal("create"), profile: botProfile }),
+    z.object({ op: z.literal("update"), id: botId, profile: botProfileUpdate }),
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
     z.object({ op: z.literal("reopenRecent"), agentId: shortId }),
@@ -204,12 +204,12 @@ export const petRpc = defineRpc({
     z.object({
       op: z.literal("agent-options"),
       cwd: workingDirectory.optional(),
-      config: petAgentConfig.optional(),
+      config: botAgentConfig.optional(),
     }),
   ]),
   output: z.object({
-    pets: z.array(petSchema).optional(),
-    pet: petSchema.optional(),
+    bots: z.array(botSchema).optional(),
+    bot: botSchema.optional(),
     agent: agentRef.optional(),
     agentOptions: agentOptions.optional(),
     reloaded: z.array(z.string()).optional(),
@@ -219,14 +219,14 @@ export const petRpc = defineRpc({
 });
 
 
-export const petChanges = defineSubscription({
-  name: "pet-changes",
+export const botChanges = defineSubscription({
+  name: "bot-changes",
   input: z.object({}),
   event: z.object({ changed: z.literal(true), closedBot: closedBotSchema.optional() }),
 });
 
 // Push to every Paseo client (phone via Expo). Called by VPS scripts (briefings, alerts)
-// through the daemon client: invokePluginRpc("paseo-pets", "notify", input).
+// through the daemon client: invokePluginRpc("nexus-bots", "notify", input).
 export const PUSH_BODY_MAX = 900;
 export const notifyRpc = defineRpc({
   name: "notify",

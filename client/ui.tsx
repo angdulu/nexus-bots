@@ -2,7 +2,7 @@ import { memo, useMemo, useState, type ReactNode } from "react";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View, type PressableStateCallbackType, type TextInputProps } from "react-native";
-import type { Pet } from "../shared/pets";
+import type { Bot } from "../shared/bots";
 import { avatarSvg } from "./avatar-svg";
 
 export type Theme = PluginHostProps["theme"];
@@ -14,7 +14,7 @@ type PortraitGeometry = {
   eyes: { x: number; top: number; width: number; height: number; rightWidth?: number };
 };
 
-const portraitGeometry: Record<Pet["portrait"], PortraitGeometry> = {
+const portraitGeometry: Record<Bot["portrait"], PortraitGeometry> = {
   bean: { body: { width: 0.82, height: 0.76, top: 0.12, radius: 0.39, rotation: "-9deg" }, eyes: { x: 0.42, top: 0.34, width: 0.085, height: 0.225 } },
   square: { body: { width: 0.76, height: 0.76, top: 0.12, radius: 0.235, rotation: "6deg" }, eyes: { x: 0.54, top: 0.39, width: 0.13, height: 0.21 } },
   cushion: { body: { width: 0.8, height: 0.78, top: 0.11, radius: 0.26 }, eyes: { x: 0.43, top: 0.32, width: 0.095, height: 0.22 } },
@@ -25,7 +25,7 @@ const portraitGeometry: Record<Pet["portrait"], PortraitGeometry> = {
   pudding: { body: { width: 0.84, height: 0.71, top: 0.16, radius: 0.24, bottomRadius: 0.36 }, eyes: { x: 0.47, top: 0.46, width: 0.19, rightWidth: 0.23, height: 0.12 } },
 };
 
-type PortraitProps = { pet: Pick<Pet, "portrait" | "color" | "avatar" | "avatarColor">; size?: number };
+type PortraitProps = { pet: Pick<Bot, "portrait" | "color" | "avatar" | "avatarColor">; size?: number };
 
 // Memoized on the fields that affect the drawing so list re-renders never re-parse avatar SVGs.
 export const Portrait = memo(PortraitImpl, (a, b) =>

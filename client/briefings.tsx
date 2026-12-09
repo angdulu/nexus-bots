@@ -38,7 +38,7 @@ export type BriefingsData = {
 };
 
 export function briefingsQueryKey(hostId: string) {
-  return ["paseo-pets", "briefings", hostId] as const;
+  return ["nexus-bots", "briefings", hostId] as const;
 }
 
 // Rows follow Paseo's History list (components/agent-list.tsx): padded 8 / 12, hover fill surface1,
@@ -47,7 +47,7 @@ export function briefingsQueryKey(hostId: string) {
 const LIST_PANE_WIDTH = 360;
 const ROW_RADIUS = 8;
 const ROW_PAD_X = 12;
-const ROW_ID_PREFIX = "paseo-pets-briefing-row-";
+const ROW_ID_PREFIX = "nexus-bots-briefing-row-";
 
 type BriefingActions = {
   onOpen(id: string): void;

@@ -2,7 +2,7 @@ import {
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
   type RolloverTimelineData,
-} from "../shared/pets.ts";
+} from "../shared/bots.ts";
 import { ROLLOVER_MESSAGE_ID_PREFIX, type CompletedTurn, type RawTimelineEntry } from "../shared/rollover-turns.ts";
 import { clearHandoffFile, formatHandoffDocument, writeHandoffFile } from "./memory.ts";
 import type { PaseoClient } from "./native-bots.ts";

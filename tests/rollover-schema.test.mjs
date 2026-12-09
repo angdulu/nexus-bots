@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { rolloverTimelineDataSchema } from "../shared/pets.ts";
+import { rolloverTimelineDataSchema } from "../shared/bots.ts";
 
 test("rollover card accepts a handoff turn without a user prompt", () => {
   const card = {

@@ -356,11 +356,11 @@ export function createRolloverController(deps: {
       restoreSession,
       workspaceMode: openWorkspaceMode,
     });
-    const pet = result.created
+    const updatedBot = result.created
       ? await store.bind(bot.id, { workspaceId: result.workspaceId, agentId: result.agentId })
       : bot;
     if (result.created) deps.notify();
-    return { ...result, hostId, pet };
+    return { ...result, hostId, bot: updatedBot };
   }
 
   async function openBot(paseo: PaseoClient, botId: string, openWorkspaceMode?: NativeWorkspaceMode) {
@@ -397,7 +397,7 @@ export function createRolloverController(deps: {
     workspaceId: string;
     agentId: string;
     archivedAgentId: string | null;
-    pet: StoredBot;
+    bot: StoredBot;
     handoffTurns: number;
     wrapUpSummary: string | null;
   }> {
@@ -433,7 +433,7 @@ export function createRolloverController(deps: {
           workspaceId: created.workspaceId,
           agentId: created.agentId,
           archivedAgentId: null,
-          pet: updated,
+          bot: updated,
           handoffTurns: 0,
           wrapUpSummary: null,
         };
@@ -597,7 +597,7 @@ export function createRolloverController(deps: {
         workspaceId: created.workspaceId,
         agentId: created.agentId,
         archivedAgentId,
-        pet: updated,
+        bot: updated,
         handoffTurns,
         wrapUpSummary,
       };

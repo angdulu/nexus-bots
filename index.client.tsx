@@ -15,15 +15,15 @@ import { TodosScreen } from "./client/todos";
 import { BRIEFINGS_SCREEN_ID } from "./shared/briefings";
 import {
   BOT_ID_LABEL_KEY,
-  PET_ID_KEY,
+  BOT_ID_METADATA_KEY,
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
-  petChanges,
-  petRpc,
+  botChanges,
+  botRpc,
   type ClosedBot,
   rolloverTimelineDataSchema,
   type RolloverTimelineData,
-} from "./shared/pets";
+} from "./shared/bots";
 import { TODOS_SCREEN_ID } from "./shared/todos";
 
 function OpenChat({ navigation, params }: PluginScreenProps) {
@@ -39,7 +39,7 @@ function OpenChat({ navigation, params }: PluginScreenProps) {
 function resolveAgentBotId(agent: PluginAgentCommandContext["agent"]): string | undefined {
   const fromLabel = agent.labels?.[BOT_ID_LABEL_KEY];
   if (typeof fromLabel === "string" && fromLabel) return fromLabel;
-  const fromMeta = agent.metadata?.[PET_ID_KEY];
+  const fromMeta = agent.metadata?.[BOT_ID_METADATA_KEY];
   if (typeof fromMeta === "string" && fromMeta) return fromMeta;
   return undefined;
 }
@@ -102,21 +102,21 @@ export default function contribute(client: PluginClientContext) {
     wrapUp: boolean,
   ) {
     const botId = resolveAgentBotId(agent);
-    const res = await rpc(petRpc, {
+    const res = await rpc(botRpc, {
       op: "newSession",
       ...(botId ? { id: botId } : {}),
       agentId: agent.id,
       ...(wrapUp ? { wrapUp: true } : {}),
     });
     if (res.agent) {
-      void queryClient.invalidateQueries({ queryKey: ["paseo-pets", "list"] });
+      void queryClient.invalidateQueries({ queryKey: ["nexus-bots", "list"] });
       openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
     }
   }
 
   let closedBot: ClosedBot | undefined;
   let reopening = false;
-  const removeClosedBotSubscription = client.subscribe(petChanges, {}, (event) => {
+  const removeClosedBotSubscription = client.subscribe(botChanges, {}, (event) => {
     closedBot = event.closedBot;
   });
 
@@ -127,7 +127,7 @@ export default function contribute(client: PluginClientContext) {
     if (!closedBot || closedBot.expiresAt <= Date.now()) return { handled: false } as const;
     const agentId = closedBot.agentId;
     reopening = true;
-    return rpc(petRpc, { op: "reopenRecent", agentId })
+    return rpc(botRpc, { op: "reopenRecent", agentId })
       .then((res) => {
         if (res.error) throw new Error(res.error);
         if (closedBot?.agentId === agentId) closedBot = undefined;
@@ -146,7 +146,7 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeReopenBinding = client.addKeybinding({ action: "reopen-closed-bot", combo: "Cmd+Shift+T" });
 
-  const removeSidebar = client.addSidebarHeaderItem({ id: "pets", title: "Bots", Component: Sidebar });
+  const removeSidebar = client.addSidebarHeaderItem({ id: "bots", title: "Bots", Component: Sidebar });
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
   const removeBriefingsScreen = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefings", Component: Briefings });
   const removeTodosScreen = client.addScreen({ id: TODOS_SCREEN_ID, title: "To-dos", Component: Todos });

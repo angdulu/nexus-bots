@@ -3,9 +3,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetService } from "../index.server.ts";
+import { createBotService } from "../index.server.ts";
 import { BRIEFINGS_SCREEN_ID } from "../shared/briefings.ts";
-import { PUSH_BODY_MAX, pushBody } from "../shared/pets.ts";
+import { PUSH_BODY_MAX, pushBody } from "../shared/bots.ts";
 
 const main = { id: "agt_main", workspaceId: "wks_opus", archivedAt: null };
 const opus = {
@@ -41,7 +41,7 @@ function recorder(result = { status: "sent", notificationId: "n1" }, onSend) {
 
 async function withService(fn) {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-notify-"));
-  const service = createPetService(Promise.resolve(dir));
+  const service = createBotService(Promise.resolve(dir));
   try {
     await fn(service, dir);
   } finally {
@@ -137,7 +137,7 @@ test("notify still sends push if inbox append fails (no screen open, or agent op
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-notify-fail-"));
   const blocker = join(dir, "not-a-dir");
   await writeFile(blocker, "x", "utf8");
-  const service = createPetService(Promise.resolve(blocker), { botsDir: dir });
+  const service = createBotService(Promise.resolve(blocker), { botsDir: dir });
   await writeFile(join(dir, "bots.json"), JSON.stringify([opus]));
   try {
     const r = recorder();
@@ -219,7 +219,7 @@ test("completed native bot turns push the bot name and cleaned final reply witho
 });
 
 test("native turn push body has a fallback and a 220 character limit", async () => {
-  const { nativeTurnPushBody } = await import("../shared/pets.ts");
+  const { nativeTurnPushBody } = await import("../shared/bots.ts");
   assert.equal(nativeTurnPushBody("  **  "), "Finished working.");
   const body = nativeTurnPushBody("word ".repeat(100));
   assert.equal(body.length, 220);

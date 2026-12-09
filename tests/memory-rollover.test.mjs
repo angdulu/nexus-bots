@@ -4,8 +4,8 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetStore } from "../server/store.ts";
-import { createPetService } from "../index.server.ts";
+import { createBotStore } from "../server/store.ts";
+import { createBotService } from "../index.server.ts";
 import {
   HANDOFF_MAX_BYTES,
   MEMORY_HARD_CAP_BYTES,
@@ -28,14 +28,14 @@ import {
 } from "../server/rollover.ts";
 import {
   BOT_ID_LABEL_KEY,
-  PET_HOST_KEY,
-  PET_ID_KEY,
+  BOT_HOST_METADATA_KEY,
+  BOT_ID_METADATA_KEY,
   RECENT_BOT_CLOSE_MS,
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
-  petRpc,
+  botRpc,
   rolloverTimelineDataSchema,
-} from "../shared/pets.ts";
+} from "../shared/bots.ts";
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -366,13 +366,13 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-cwd-")));
   const { paseo } = createRolloverMockPaseo();
-  const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
+  const service = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
 
   try {
     const legacyBot = (await service.handleRpc({
       op: "create",
       profile: { name: "Opus", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const nativeBot = (await service.handleRpc({
       op: "create",
       profile: {
@@ -380,7 +380,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
         cwd: cwdDir,
         rolePrompt: "Act as a concise research partner.",
       },
-    }, paseo)).pet;
+    }, paseo)).bot;
 
     await writeFile(join(botsDir, "memory", `${nativeBot.slug}.md`), "## Role & Tone\nBrief.\n\n## Active Threads\n- Finish P3\n", "utf8");
     await writeFile(
@@ -417,7 +417,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       title: "Opus",
       background: false,
       labels: { "discord-channel": "111", [BOT_ID_LABEL_KEY]: legacyBot.id },
-      metadata: { [PET_ID_KEY]: legacyBot.id },
+      metadata: { [BOT_ID_METADATA_KEY]: legacyBot.id },
       tools: [],
       env: {},
       mcpServers: {},
@@ -437,7 +437,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
         "paseo.parent-agent-id": "agt_target_only",
         [BOT_ID_LABEL_KEY]: nativeBot.id,
       },
-      metadata: { [PET_ID_KEY]: nativeBot.id },
+      metadata: { [BOT_ID_METADATA_KEY]: nativeBot.id },
       tools: [],
       env: {},
       mcpServers: {},
@@ -454,7 +454,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       title: "Job",
       background: true,
       labels: { "nexus-job": "nightly", [BOT_ID_LABEL_KEY]: nativeBot.id },
-      metadata: { [PET_ID_KEY]: nativeBot.id },
+      metadata: { [BOT_ID_METADATA_KEY]: nativeBot.id },
       tools: [],
       env: {},
       mcpServers: {},
@@ -470,7 +470,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       title: "Atlas",
       background: false,
       labels: { [BOT_ID_LABEL_KEY]: nativeBot.id },
-      metadata: { [PET_ID_KEY]: nativeBot.id },
+      metadata: { [BOT_ID_METADATA_KEY]: nativeBot.id },
       tools: [],
       env: {},
       mcpServers: {},
@@ -487,7 +487,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       title: "Atlas",
       background: false,
       labels: { source: "paseo-bots", bot: nativeBot.slug, [BOT_ID_LABEL_KEY]: nativeBot.id },
-      metadata: { [PET_ID_KEY]: nativeBot.id },
+      metadata: { [BOT_ID_METADATA_KEY]: nativeBot.id },
       appendSystemPrompt: ["Existing prompt"],
       tools: [],
       env: {},
@@ -511,7 +511,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       title: "Atlas",
       background: false,
       labels: { source: "paseo-bots", bot: nativeBot.slug, [BOT_ID_LABEL_KEY]: nativeBot.id },
-      metadata: { [PET_ID_KEY]: nativeBot.id },
+      metadata: { [BOT_ID_METADATA_KEY]: nativeBot.id },
       tools: [],
       env: {},
       mcpServers: {},
@@ -576,7 +576,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     },
   });
 
-  service = createPetService(Promise.resolve(dataDir), {
+  service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     rollover: { debounceMs: 30, cooldownMs: 60_000 },
@@ -589,7 +589,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "Atlas", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const opened = await service.handleRpc({ op: "open", id: bot.id }, paseo);
     const oldAgentId = opened.agent.id;
 
@@ -665,7 +665,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     assert.equal(notice.turns, undefined);
 
     // bots.json updated with newAgentId & lastRolledOverAt
-    const listed = (await service.handleRpc({ op: "list" }, paseo)).pets;
+    const listed = (await service.handleRpc({ op: "list" }, paseo)).bots;
     const updatedBot = listed.find((b) => b.id === bot.id);
     assert.equal(updatedBot.agentId, newAgentId);
     assert.ok(updatedBot.rollover.lastRolledOverAt);
@@ -685,7 +685,7 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
 
   const { paseo, state } = createRolloverMockPaseo();
   let now = Date.parse("2026-12-08T04:00:00Z");
-  const service = createPetService(Promise.resolve(dataDir), {
+  const service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     rollover: { debounceMs: 20, now: () => now },
@@ -695,7 +695,7 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "Atlas", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
     // Test missing contextWindowMaxTokens fallback via providers.listModels (claude-opus-5-5 = 1M -> 200K threshold)
@@ -789,7 +789,7 @@ test("rollover error handling: quota error aborts without archiving & sets coold
   });
 
   let fakeNow = 1_700_000_000_000;
-  const service = createPetService(Promise.resolve(dataDir), {
+  const service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     now: () => fakeNow,
@@ -800,7 +800,7 @@ test("rollover error handling: quota error aborts without archiving & sets coold
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "Atlas", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
     oldAgent.lastUsage = { contextWindowUsedTokens: 160_000, contextWindowMaxTokens: 200_000 };
@@ -882,7 +882,7 @@ test("manual rollover vs plain newSession; legacy linked chats remain excluded f
     }],
   });
 
-  const service = createPetService(Promise.resolve(dataDir), {
+  const service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     rollover: { debounceMs: 20 },
@@ -892,12 +892,12 @@ test("manual rollover vs plain newSession; legacy linked chats remain excluded f
     const opus = (await service.handleRpc({
       op: "create",
       profile: { name: "Opus", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
 
     const legacyAgent = state.agents.find((agent) => agent.id === "agt_opus_discord");
     legacyAgent.labels[BOT_ID_LABEL_KEY] = opus.id;
-    legacyAgent.metadata[PET_ID_KEY] = opus.id;
-    await createPetStore(botsDir).bind(opus.id, { agentId: legacyAgent.id, workspaceId: legacyAgent.workspaceId });
+    legacyAgent.metadata[BOT_ID_METADATA_KEY] = opus.id;
+    await createBotStore(botsDir).bind(opus.id, { agentId: legacyAgent.id, workspaceId: legacyAgent.workspaceId });
 
     // Historical link labels still exclude the agent even with a registry binding.
     await service.handleAgentTurnAfter({
@@ -913,7 +913,7 @@ test("manual rollover vs plain newSession; legacy linked chats remain excluded f
     const atlas = (await service.handleRpc({
       op: "create",
       profile: { name: "Atlas", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const firstId = (await service.handleRpc({ op: "open", id: atlas.id }, paseo)).agent.id;
     state.timelines[firstId] = [
       { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "Manual wrap test" } },
@@ -947,15 +947,15 @@ test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permiss
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-reload-cwd-")));
 
   const { paseo, state } = createRolloverMockPaseo();
-  const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
+  const service = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
 
   try {
     // Native bots in various states
-    const idleBot = (await service.handleRpc({ op: "create", profile: { name: "IdleBot", cwd: cwdDir } }, paseo)).pet;
-    const runningBot = (await service.handleRpc({ op: "create", profile: { name: "RunningBot", cwd: cwdDir } }, paseo)).pet;
-    const queuedBot = (await service.handleRpc({ op: "create", profile: { name: "QueuedBot", cwd: cwdDir } }, paseo)).pet;
-    const closedBot = (await service.handleRpc({ op: "create", profile: { name: "ClosedBot", cwd: cwdDir } }, paseo)).pet;
-    const permBot = (await service.handleRpc({ op: "create", profile: { name: "PermBot", cwd: cwdDir } }, paseo)).pet;
+    const idleBot = (await service.handleRpc({ op: "create", profile: { name: "IdleBot", cwd: cwdDir } }, paseo)).bot;
+    const runningBot = (await service.handleRpc({ op: "create", profile: { name: "RunningBot", cwd: cwdDir } }, paseo)).bot;
+    const queuedBot = (await service.handleRpc({ op: "create", profile: { name: "QueuedBot", cwd: cwdDir } }, paseo)).bot;
+    const closedBot = (await service.handleRpc({ op: "create", profile: { name: "ClosedBot", cwd: cwdDir } }, paseo)).bot;
+    const permBot = (await service.handleRpc({ op: "create", profile: { name: "PermBot", cwd: cwdDir } }, paseo)).bot;
 
     const idleId = (await service.handleRpc({ op: "open", id: idleBot.id }, paseo)).agent.id;
     const runningId = (await service.handleRpc({ op: "open", id: runningBot.id }, paseo)).agent.id;
@@ -968,17 +968,17 @@ test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permiss
     state.agents.find((a) => a.id === closedId).status = "closed";
     state.agents.find((a) => a.id === permId).pendingPermissions = [{ id: "p1" }];
 
-    // Via petRpc { op: "reloadIdleBots" }
+    // Via botRpc { op: "reloadIdleBots" }
     const res1 = await service.handleRpc({ op: "reloadIdleBots" }, paseo);
     assert.deepEqual(res1.reloaded, ["idlebot"]);
     assert.deepEqual(res1.skipped.sort(), ["closedbot", "permbot", "queuedbot", "runningbot"]);
     assert.deepEqual(state.reloadCalls, [idleId]);
 
     // Validate Zod contract and slugs filter on pets RPC
-    const parsedInput = petRpc.input.parse({ op: "reloadIdleBots", slugs: ["runningbot", "idlebot"] });
+    const parsedInput = botRpc.input.parse({ op: "reloadIdleBots", slugs: ["runningbot", "idlebot"] });
     state.reloadCalls.length = 0;
     const res2 = await service.handleRpc(parsedInput, paseo);
-    petRpc.output.parse(res2);
+    botRpc.output.parse(res2);
     assert.deepEqual(res2.reloaded, ["idlebot"]);
     assert.deepEqual(res2.skipped, ["runningbot"]);
     assert.deepEqual(state.reloadCalls, [idleId]);
@@ -1009,7 +1009,7 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
   });
 
   let fakeNow = 1_700_000_000_000;
-  const service = createPetService(Promise.resolve(dataDir), {
+  const service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     now: () => fakeNow,
@@ -1020,7 +1020,7 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "Atlas", cwd: cwdDir, rollover: { enabled: false } },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
     oldAgent.lastUsage = { contextWindowUsedTokens: 170_000, contextWindowMaxTokens: 200_000 };
@@ -1140,13 +1140,13 @@ test("handoff extraction & rollover handle agent-to-agent prompts (tool_call wit
   assert.equal(extracted[1].assistant, "[MT] MANGO-99");
 
   const { paseo, state } = createRolloverMockPaseo();
-  const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
+  const service = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
 
   try {
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "MemTest", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     state.timelines[oldAgentId] = liveAgentMessageEntries;
 
@@ -1244,7 +1244,7 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-resume-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-resume-cwd-")));
   const { paseo, state } = createRolloverMockPaseo();
-  const service = createPetService(Promise.resolve(dataDir), {
+  const service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     rollover: { debounceMs: 5 },
@@ -1254,7 +1254,7 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "RollTest", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);
     const overflow = { kind: "failed", error: { message: "context window exceeded" } };
@@ -1314,7 +1314,7 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-ceiling-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-ceiling-cwd-")));
   const { paseo, state } = createRolloverMockPaseo();
-  const service = createPetService(Promise.resolve(dataDir), {
+  const service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     rollover: { debounceMs: 5 },
@@ -1324,7 +1324,7 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     const bot = (await service.handleRpc({
       op: "create",
       profile: { name: "CeilingTest", cwd: cwdDir },
-    }, paseo)).pet;
+    }, paseo)).bot;
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);
     const completed = { agent: old, turnId: "done", outcome: { kind: "completed" } };
@@ -1367,7 +1367,7 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     assert.deepEqual(state.archivedAgents, []);
     assert.equal(state.queues[oldId], queued);
     const listed = await service.handleRpc({ op: "list" }, paseo);
-    assert.equal(listed.pets.find((pet) => pet.id === bot.id).agentId, state.createdAgents[1].agent.id);
+    assert.equal(listed.bots.find((pet) => pet.id === bot.id).agentId, state.createdAgents[1].agent.id);
 
     state.queues[oldId] = [];
     await service.handleAgentTurnAfter(completed, paseo);
@@ -1418,7 +1418,7 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     const dataDir = join(root, "data");
     const now = "2026-12-09T12:00:00.000Z";
     const { paseo, state } = createRolloverMockPaseo();
-    const service = createPetService(Promise.resolve(dataDir), {
+    const service = createBotService(Promise.resolve(dataDir), {
       legacyPetsFile: null,
       now: () => Date.parse(now),
     });
@@ -1427,7 +1427,7 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
       await rm(root, { recursive: true, force: true });
     });
 
-    const { pet } = await service.handleRpc({ op: "create", profile: { name: "Atlas", cwd: root } }, paseo);
+    const { bot: pet } = await service.handleRpc({ op: "create", profile: { name: "Atlas", cwd: root } }, paseo);
     const open = () => service.handleRpc({ op: "open", id: pet.id }, paseo);
     const first = await open();
     const previous = state.agents[0];
@@ -1469,7 +1469,7 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
 test("reopening from a shortcut only applies to the latest recently archived bot session", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-reopen-shortcut-")));
   let now = Date.parse("2026-12-09T12:00:00.000Z");
-  const service = createPetService(Promise.resolve(join(root, "data")), {
+  const service = createBotService(Promise.resolve(join(root, "data")), {
     legacyPetsFile: null,
     now: () => now,
   });
@@ -1480,7 +1480,7 @@ test("reopening from a shortcut only applies to the latest recently archived bot
 
   const { paseo, state } = createRolloverMockPaseo();
   async function open(name) {
-    const { pet } = await service.handleRpc({ op: "create", profile: { name, cwd: root } }, paseo);
+    const { bot: pet } = await service.handleRpc({ op: "create", profile: { name, cwd: root } }, paseo);
     const { agent } = await service.handleRpc({ op: "open", id: pet.id }, paseo);
     return state.agents.find(({ id }) => id === agent.id);
   }

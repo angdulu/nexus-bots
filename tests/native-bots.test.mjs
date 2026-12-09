@@ -3,13 +3,13 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPetService } from "../index.server.ts";
+import { createBotService } from "../index.server.ts";
 import {
   NATIVE_WORKSPACE_MODE,
   SHARED_BOTS_WORKSPACE_MARKER,
   SHARED_BOTS_WORKSPACE_TITLE,
 } from "../server/native-bots.ts";
-import { BOT_ID_LABEL_KEY, PET_HOST_KEY, PET_ID_KEY } from "../shared/pets.ts";
+import { BOT_ID_LABEL_KEY, BOT_HOST_METADATA_KEY, BOT_ID_METADATA_KEY } from "../shared/bots.ts";
 
 function createMockPaseo({ workspaces = [], agents = [], providers } = {}) {
   let wsSeq = 0;
@@ -196,7 +196,7 @@ test("a bot creates an owned workspace and agent, reopens the agent, and rotates
   try {
     assert.equal(NATIVE_WORKSPACE_MODE, "background-per-bot");
     const mock = createMockPaseo();
-    const service = createPetService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
+    const service = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
     let changeEvents = 0;
     service.subscribe(async () => { changeEvents += 1; });
 
@@ -208,7 +208,7 @@ test("a bot creates an owned workspace and agent, reopens the agent, and rotates
         agentConfig: { provider: "antigravity" },
         rolePrompt: "Test persona",
       },
-    }, mock.paseo)).pet;
+    }, mock.paseo)).bot;
     assert.equal(atlas.slug, "atlas");
     assert.equal(atlas.memoryFile, "atlas.md");
     assert.equal(mock.state.createdWorkspaces.length, 0);
@@ -225,7 +225,7 @@ test("a bot creates an owned workspace and agent, reopens the agent, and rotates
     assert.equal(createdWs.opts.background, true);
     assert.equal(createdWs.opts.title, "Atlas");
     assert.equal(createdWs.opts.source.path, workDir);
-    assert.deepEqual(createdWs.opts.metadata, { [PET_ID_KEY]: atlas.id });
+    assert.deepEqual(createdWs.opts.metadata, { [BOT_ID_METADATA_KEY]: atlas.id });
 
     const createdAgt = mock.state.createdAgents[0];
     assert.equal(createdAgt.opts.background, undefined); // defaults to false
@@ -235,8 +235,8 @@ test("a bot creates an owned workspace and agent, reopens the agent, and rotates
       modeId: "full-access",
     });
     assert.deepEqual(createdAgt.opts.metadata, {
-      [PET_ID_KEY]: atlas.id,
-      [PET_HOST_KEY]: "srv_test",
+      [BOT_ID_METADATA_KEY]: atlas.id,
+      [BOT_HOST_METADATA_KEY]: "srv_test",
     });
     assert.deepEqual(createdAgt.opts.labels, {
       source: "paseo-bots",
@@ -255,7 +255,7 @@ test("a bot creates an owned workspace and agent, reopens the agent, and rotates
     const list1 = await service.handleRpc({ op: "list" }, mock.paseo);
     assert.equal(list1.error, undefined);
     assert.equal(mock.state.listAgentsCalls.at(-1).includeBackground, true);
-    const byName = new Map(list1.pets.map((p) => [p.name, p]));
+    const byName = new Map(list1.bots.map((p) => [p.name, p]));
     assert.equal(byName.get("Atlas").resolvedAgentId, "agt_native_1");
 
     // 6. newSession: simulate live in-chat model switch on Atlas, write a handoff file, then rotate via agentId
@@ -314,14 +314,14 @@ test("shared-visible fallback workspace mode reuses one non-background Bots work
 
   try {
     const mock = createMockPaseo();
-    const service = createPetService(Promise.resolve(dataDir), {
+    const service = createBotService(Promise.resolve(dataDir), {
       botsDir,
       legacyPetsFile: null,
       workspaceMode: "shared-visible",
     });
 
-    const botA = (await service.handleRpc({ op: "create", profile: { name: "Alpha", cwd: workDir } }, mock.paseo)).pet;
-    const botB = (await service.handleRpc({ op: "create", profile: { name: "Beta", cwd: workDir } }, mock.paseo)).pet;
+    const botA = (await service.handleRpc({ op: "create", profile: { name: "Alpha", cwd: workDir } }, mock.paseo)).bot;
+    const botB = (await service.handleRpc({ op: "create", profile: { name: "Beta", cwd: workDir } }, mock.paseo)).bot;
 
     await service.handleRpc({ op: "open", id: botA.id }, mock.paseo);
     await service.handleRpc({ op: "open", id: botB.id }, mock.paseo);
@@ -329,7 +329,7 @@ test("shared-visible fallback workspace mode reuses one non-background Bots work
     assert.equal(mock.state.createdWorkspaces.length, 1);
     assert.equal(mock.state.createdWorkspaces[0].opts.background, false);
     assert.equal(mock.state.createdWorkspaces[0].opts.title, SHARED_BOTS_WORKSPACE_TITLE);
-    assert.deepEqual(mock.state.createdWorkspaces[0].opts.metadata, { [PET_ID_KEY]: SHARED_BOTS_WORKSPACE_MARKER });
+    assert.deepEqual(mock.state.createdWorkspaces[0].opts.metadata, { [BOT_ID_METADATA_KEY]: SHARED_BOTS_WORKSPACE_MARKER });
 
     // Deleting botA archives its agent but keeps the shared workspace intact
     await service.handleRpc({ op: "delete", id: botA.id }, mock.paseo);
@@ -348,7 +348,7 @@ test("agent-options lists available providers, models, thinking options, and mod
 
   try {
     const mock = createMockPaseo();
-    const service = createPetService(Promise.resolve(dataDir));
+    const service = createBotService(Promise.resolve(dataDir));
 
     const providersRes = await service.handleRpc({ op: "agent-options", cwd: workDir }, mock.paseo);
     assert.deepEqual(providersRes.agentOptions.providers, ["claude", "antigravity"]);

@@ -6,11 +6,11 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   BOT_ID_LABEL_KEY,
   DEFAULT_BOT_CWD,
-  PET_HOST_KEY,
-  PET_ID_KEY,
-  type PetAgentConfig,
-} from "../shared/pets.ts";
-import { resolvePetConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedPetConfig } from "./agent-config.ts";
+  BOT_HOST_METADATA_KEY,
+  BOT_ID_METADATA_KEY,
+  type BotAgentConfig,
+} from "../shared/bots.ts";
+import { resolveBotConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedBotConfig } from "./agent-config.ts";
 import { clearHandoffFile } from "./memory.ts";
 import type { StoredBot } from "./store.ts";
 
@@ -60,14 +60,14 @@ export function buildNativeWorkspaceMetadata(
   workspaceMode: NativeWorkspaceMode = NATIVE_WORKSPACE_MODE,
 ): Record<string, string> {
   return {
-    [PET_ID_KEY]: workspaceMode === "shared-visible" ? SHARED_BOTS_WORKSPACE_MARKER : botId,
+    [BOT_ID_METADATA_KEY]: workspaceMode === "shared-visible" ? SHARED_BOTS_WORKSPACE_MARKER : botId,
   };
 }
 
 export function buildNativeAgentMetadata(botId: string, hostId: string): Record<string, string> {
   return {
-    [PET_ID_KEY]: botId,
-    [PET_HOST_KEY]: hostId,
+    [BOT_ID_METADATA_KEY]: botId,
+    [BOT_HOST_METADATA_KEY]: hostId,
   };
 }
 
@@ -87,14 +87,14 @@ type AgentConfigSource = {
   currentModeId?: string | null;
 };
 
-export function extractAgentConfigFromSnapshot(snap: AgentConfigSource | null | undefined): PetAgentConfig | null {
+export function extractAgentConfigFromSnapshot(snap: AgentConfigSource | null | undefined): BotAgentConfig | null {
   if (!snap || typeof snap.provider !== "string" || !snap.provider.trim()) return null;
   const rawProvider = snap.provider.trim();
   const slash = rawProvider.indexOf("/");
   const provider = slash > 0 ? rawProvider.slice(0, slash) : rawProvider;
   const modelFromProvider = slash > 0 ? rawProvider.slice(slash + 1).trim() : "";
   const model = (typeof snap.model === "string" && snap.model.trim()) ? snap.model.trim() : modelFromProvider;
-  const config: PetAgentConfig = { provider };
+  const config: BotAgentConfig = { provider };
   if (model) config.model = model;
   if (typeof snap.thinkingOptionId === "string" && snap.thinkingOptionId.trim()) {
     config.thinkingOptionId = snap.thinkingOptionId.trim();
@@ -112,7 +112,7 @@ type AgentIdentity = {
 
 export function isOwnedNativeAgent(snap: AgentIdentity | null | undefined, bot: Pick<StoredBot, "id">): boolean {
   if (!snap) return false;
-  return snap.metadata?.[PET_ID_KEY] === bot.id || snap.labels?.[BOT_ID_LABEL_KEY] === bot.id;
+  return snap.metadata?.[BOT_ID_METADATA_KEY] === bot.id || snap.labels?.[BOT_ID_LABEL_KEY] === bot.id;
 }
 
 function workspaceMatchesMode(
@@ -124,9 +124,9 @@ function workspaceMatchesMode(
   if (snap.archivingAt) return false;
   if (snap.workspaceDirectory !== cwd) return false;
   if (workspaceMode === "shared-visible") {
-    return !snap.background && snap.metadata?.[PET_ID_KEY] === SHARED_BOTS_WORKSPACE_MARKER;
+    return !snap.background && snap.metadata?.[BOT_ID_METADATA_KEY] === SHARED_BOTS_WORKSPACE_MARKER;
   }
-  return Boolean(snap.background) && snap.metadata?.[PET_ID_KEY] === botId;
+  return Boolean(snap.background) && snap.metadata?.[BOT_ID_METADATA_KEY] === botId;
 }
 
 export async function ensureNativeWorkspace(
@@ -175,18 +175,18 @@ export async function resolveNativeAgentConfig(
   paseo: PaseoClient,
   bot: Pick<StoredBot, "agentConfig">,
   cwd: string,
-  inheritedConfig?: PetAgentConfig | null,
-): Promise<ResolvedPetConfig> {
+  inheritedConfig?: BotAgentConfig | null,
+): Promise<ResolvedBotConfig> {
   const providers = paseo.providers as ProviderCatalog;
   if (inheritedConfig) {
     try {
-      return await resolvePetConfig(providers, cwd, inheritedConfig);
+      return await resolveBotConfig(providers, cwd, inheritedConfig);
     } catch {
       // Fall back to saved bot config or provider default when inherited config is no longer selectable.
     }
   }
   return bot.agentConfig
-    ? resolvePetConfig(providers, cwd, bot.agentConfig)
+    ? resolveBotConfig(providers, cwd, bot.agentConfig)
     : selectDefaultConfig(providers, cwd);
 }
 
@@ -197,7 +197,7 @@ export async function createNativeBotAgent(
     hostId: string;
     dataRoot: string;
     agentId?: string;
-    inheritedConfig?: PetAgentConfig | null;
+    inheritedConfig?: BotAgentConfig | null;
     workspaceMode?: NativeWorkspaceMode;
   },
 ): Promise<{
@@ -298,7 +298,7 @@ export async function rotateNativeBotSession(
   archivedAgentId: string | null;
 }> {
 
-  let inheritedConfig: PetAgentConfig | null = null;
+  let inheritedConfig: BotAgentConfig | null = null;
   let archivedAgentId: string | null = null;
 
   if (bot.agentId) {
@@ -340,7 +340,7 @@ export async function archiveNativeBotResources(
   if (workspaceMode === "background-per-bot" && bot.workspaceId) {
     const ws = paseo.workspaces.ref(bot.workspaceId);
     const snap = await ws.refresh().catch(() => null);
-    if (snap && !snap.archivingAt && !snap.pinnedAt && snap.background && snap.metadata?.[PET_ID_KEY] === bot.id) {
+    if (snap && !snap.archivingAt && !snap.pinnedAt && snap.background && snap.metadata?.[BOT_ID_METADATA_KEY] === bot.id) {
       await ws.archive().catch(() => undefined);
     }
   }
