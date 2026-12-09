@@ -28,6 +28,15 @@ export function botsListQueryKey(hostId: string) {
 }
 
 
+// Paseo 0.20.2 sidebar-workspace-list: spacing[2] for the list and row,
+// with a 24-point action box and a 6-point optical outset. The plugin SDK
+// exposes colors only, so mirror that geometry here.
+const SIDEBAR_ROW_INSET = 8;
+const SIDEBAR_ACTION_BOX = 24;
+const SIDEBAR_TOUCH_ACTION_BOX = 32;
+const SIDEBAR_ACTION_OUTSET = 6;
+const SIDEBAR_ACTION_INSET = SIDEBAR_ROW_INSET - SIDEBAR_ACTION_OUTSET;
+
 // Messenger-style list: one full-width row per bot, sized to outweigh plain sidebar rows.
 function rowMetrics(compact: boolean) {
   return compact
@@ -180,7 +189,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
       {...contextMenuProps(() => onMenu(bot))}
       onPointerEnter={hoverMenu && !dragActive ? () => setHovered(true) : undefined}
       onPointerLeave={hoverMenu ? () => setHovered(false) : undefined}
-      style={{ ...row, gap: 4, borderRadius: 8, backgroundColor: bg, paddingRight: 8 }}
+      style={{ ...row, gap: 4, borderRadius: 8, backgroundColor: bg, paddingRight: SIDEBAR_ACTION_INSET }}
     >
       {hoverMenu && <BotAnchorProxy botId={bot.id} label={bot.name} registerAnchor={registerAnchor} />}
       <Pressable
@@ -210,11 +219,11 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
         >
           {bot.name}
         </Text>
-        {busy ? (
-          <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-        ) : (running || unread) && (
-          <View style={{ width: 16, alignItems: "center" }}>
-            {running ? (
+        {(busy || running || unread) && (
+          <View style={{ width: SIDEBAR_ACTION_BOX, alignItems: "center" }}>
+            {busy ? (
+              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+            ) : running ? (
               <ActivityIndicator accessible={false} size={16} color={theme.colors.accent} />
             ) : (
               <View accessible={false} style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: theme.colors.accent }} />
@@ -229,8 +238,8 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
           hitSlop={6}
           onPress={() => onMenu(bot)}
           style={({ pressed }) => ({
-            width: 24,
-            height: 24,
+            width: SIDEBAR_ACTION_BOX,
+            height: SIDEBAR_ACTION_BOX,
             borderRadius: 6,
             alignItems: "center",
             justifyContent: "center",
@@ -578,7 +587,7 @@ function CountBadge({ theme, count, tone }: { theme: Theme; count: number; tone:
   if (count <= 0) return null;
   const color = tone === "accent" ? theme.colors.accent : tone === "danger" ? theme.colors.statusDanger : theme.colors.foregroundMuted;
   return (
-    <Text accessible={false} style={{ color, fontSize: 12, fontWeight: tone === "muted" ? "400" : "600", paddingRight: 8, fontVariant: ["tabular-nums"] }}>
+    <Text accessible={false} style={{ color, fontSize: 12, fontWeight: tone === "muted" ? "400" : "600", width: SIDEBAR_ACTION_BOX, marginRight: -SIDEBAR_ACTION_OUTSET, textAlign: "center", fontVariant: ["tabular-nums"] }}>
       {count > 99 ? "99+" : String(count)}
     </Text>
   );
@@ -906,7 +915,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
       </View>
 
       <View style={{ marginTop: 4, paddingTop: 2, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
-        <View style={{ ...row, justifyContent: "space-between", marginHorizontal: 8, minHeight: layout.compact ? 44 : 36, paddingLeft: 8, paddingRight: 4, marginBottom: 2 }}>
+        <View style={{ ...row, justifyContent: "space-between", marginHorizontal: SIDEBAR_ROW_INSET, minHeight: layout.compact ? 44 : 36, paddingLeft: 8, paddingRight: SIDEBAR_ACTION_INSET, marginBottom: 2 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>Bots</Text>
           <Pressable
             accessibilityRole="button"
@@ -914,8 +923,9 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
             hitSlop={8}
             onPress={() => setModal({})}
             style={({ pressed }) => ({
-              width: layout.compact ? 32 : 24,
-              height: layout.compact ? 32 : 24,
+              width: layout.compact ? SIDEBAR_TOUCH_ACTION_BOX : SIDEBAR_ACTION_BOX,
+              height: layout.compact ? SIDEBAR_TOUCH_ACTION_BOX : SIDEBAR_ACTION_BOX,
+              marginRight: layout.compact ? (SIDEBAR_ACTION_BOX - SIDEBAR_TOUCH_ACTION_BOX) / 2 : 0,
               borderRadius: 6,
               alignItems: "center",
               justifyContent: "center",
@@ -945,7 +955,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
           </Pressable>
         )}
 
-        <View ref={listRef} style={[{ marginHorizontal: 8, gap: ROW_GAP }, hoverMenu ? NO_SELECT : null]}>
+        <View ref={listRef} style={[{ marginHorizontal: SIDEBAR_ROW_INSET, gap: ROW_GAP }, hoverMenu ? NO_SELECT : null]}>
           {bots.map((bot, index) => (
             <DraggableBotRow
               key={bot.id}
