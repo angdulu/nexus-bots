@@ -606,7 +606,7 @@ export default function contribute(server: PluginServerContext) {
     const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });
     const unsubscribe = service.subscribe(publish);
     signal.addEventListener("abort", unsubscribe, { once: true });
-    return publish();
+    void publish().catch(() => undefined);
   });
   server.handle(briefingChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeBriefings(() => push({ changed: true }));
