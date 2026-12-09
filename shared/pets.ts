@@ -103,7 +103,7 @@ export const rolloverTimelineDataSchema = z.object({
   nextAgentId: z.string().nullable().optional(),
   hostId: z.string(),
   handoffTurns: z.number().int().min(0).default(0),
-  turns: z.array(z.object({ user: z.string().min(1), assistant: z.string().min(1) })).max(4).optional(),
+  turns: z.array(z.object({ user: z.string(), assistant: z.string().min(1) })).max(4).optional(),
   latestAnswerSeqs: z.array(z.number().int().nonnegative()).nonempty().optional(),
   resumed: z.boolean().optional(),
   wrapUpSummary: z.string().nullable().optional(),
