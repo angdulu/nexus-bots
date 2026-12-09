@@ -95,14 +95,14 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable,
           {!item.read && <View accessible={false} style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: theme.colors.accent }} />}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ ...row, gap: 8, paddingRight: hovered ? 32 : 0 }}>
+          <View style={{ ...row, gap: 8, paddingRight: compact ? 36 : 28 }}>
             <Text
               numberOfLines={1}
               style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: item.read ? "400" : "600" }}
             >
               {item.title}
             </Text>
-            {time && !hovered ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{time}</Text> : null}
+            {time ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{time}</Text> : null}
           </View>
           {secondary ? (
             <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 }}>{secondary}</Text>
@@ -110,11 +110,9 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hoverable,
         </View>
       </Pressable>
       {/* Sibling of the row's button (web cannot nest buttons), level with the title line. */}
-      {hovered && (
-        <View style={{ ...row, gap: 2, position: "absolute", top: 6, right: 8 }}>
-          <RowIconButton theme={theme} icon="Trash2" label={`Delete ${item.title}`} onPress={() => actions.onDelete(item.id)} />
-        </View>
-      )}
+      <View style={{ position: "absolute", top: compact ? 4 : 6, right: 8 }}>
+        <RowIconButton theme={theme} compact={compact} icon="Trash2" label={`Delete ${item.title}`} onPress={() => actions.onDelete(item.id)} />
+      </View>
     </View>
   );
 });
