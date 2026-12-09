@@ -121,7 +121,7 @@ export default function contribute(client: PluginClientContext) {
   });
 
   // The v0.20.2 dispatcher honors a synchronous decline from a plugin action.
-  // Keep the host's New agent binding available when there is no bot to reopen.
+  // Keep the host's New terminal binding available when there is no bot to reopen.
   const reopenClosedBot: (ctx: PluginGlobalCommandContext) => void = ({ rpc, openScreen }) => {
     if (reopening) return;
     if (!closedBot || closedBot.expiresAt <= Date.now()) return { handled: false } as const;
@@ -144,7 +144,7 @@ export default function contribute(client: PluginClientContext) {
     context: "global",
     run: reopenClosedBot,
   });
-  const removeReopenBinding = client.addKeybinding({ action: "reopen-closed-bot", combo: "Cmd+Shift+A" });
+  const removeReopenBinding = client.addKeybinding({ action: "reopen-closed-bot", combo: "Cmd+Shift+T" });
 
   const removeSidebar = client.addSidebarHeaderItem({ id: "pets", title: "Bots", Component: Sidebar });
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });

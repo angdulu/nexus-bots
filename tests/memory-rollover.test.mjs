@@ -165,6 +165,7 @@ function createRolloverMockPaseo({
       async reload() {
         state.reloadCalls.push(id);
         const cur = state.agents.find((a) => a.id === id);
+        if (cur) cur.archivedAt = null;
         return cur ? { agent: structuredClone(cur), project: null } : null;
       },
       async send(prompt, opts) {
@@ -1416,26 +1417,7 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-reopen-")));
     const dataDir = join(root, "data");
     const now = "2026-12-09T12:00:00.000Z";
-    let injectedOnCreate;
-    const { paseo, state } = createRolloverMockPaseo({
-      async onAgentCreate(created) {
-        injectedOnCreate = await service.handleAgentOpenBefore({
-          agentId: created.id,
-          workspaceId: created.workspaceId,
-          provider: created.provider,
-          cwd: created.cwd,
-          reason: "create",
-          purpose: "interactive",
-          title: created.title,
-          background: false,
-          labels: created.labels,
-          metadata: created.metadata,
-          tools: [],
-          env: {},
-          mcpServers: {},
-        });
-      },
-    });
+    const { paseo, state } = createRolloverMockPaseo();
     const service = createPetService(Promise.resolve(dataDir), {
       legacyPetsFile: null,
       now: () => Date.parse(now),
@@ -1468,44 +1450,19 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     assert.equal(state.runCalls.length, 0);
     assert.equal(state.sendCalls.length, 0);
 
-    if (scenario === "active") {
+    if (["active", "archived", "empty", "unanswered"].includes(scenario)) {
       assert.deepEqual(reopened, first);
       assert.equal(state.createdAgents.length, 1);
+      assert.deepEqual(state.reloadCalls, scenario === "active" ? [] : [previous.id]);
+      assert.equal(previous.archivedAt, null);
     } else {
       assert.notEqual(reopened.agent.id, first.agent.id);
       assert.equal(state.createdAgents.length, 2);
+      assert.deepEqual(state.reloadCalls, []);
     }
 
-    const handoffPath = join(dataDir, "handoffs", "atlas.md");
-    if (scenario !== "archived") {
-      assert.deepEqual(state.appendedTimeline, []);
-      assert.doesNotMatch(injectedOnCreate?.appendSystemPrompt?.join("\n") ?? "", /Recent Session Handoff/);
-      await assert.rejects(readFile(handoffPath), { code: "ENOENT" });
-      return;
-    }
-
-    const handoff = parseHandoffDocument(await readFile(handoffPath, "utf8"));
-    assert.equal(handoff.targetAgentId, reopened.agent.id);
-    assert.match(handoff.body, /Check the deployment/);
-    assert.match(injectedOnCreate.appendSystemPrompt.join("\n"), /Recent Session Handoff/);
-    assert.match(injectedOnCreate.appendSystemPrompt.join("\n"), /Check the deployment/);
-    assert.equal(state.appendedTimeline.length, 1);
-    const [{ agentId, item }] = state.appendedTimeline;
-    assert.equal(agentId, reopened.agent.id);
-    assert.equal(item.kind, ROLLOVER_TIMELINE_KIND);
-    assert.equal(item.version, ROLLOVER_TIMELINE_VERSION);
-    assert.deepEqual(rolloverTimelineDataSchema.parse(item.data), {
-      direction: "continued",
-      botId: pet.id,
-      botName: pet.name,
-      reason: "closed",
-      previousAgentId: first.agent.id,
-      nextAgentId: reopened.agent.id,
-      hostId: "srv_test",
-      handoffTurns: 1,
-      rolledOverAt: now,
-      turns: [{ user: "What comes next?", assistant: "Check the deployment." }],
-    });
+    assert.deepEqual(state.appendedTimeline, []);
+    await assert.rejects(readFile(join(dataDir, "handoffs", "atlas.md")), { code: "ENOENT" });
   });
 }
 
@@ -1559,9 +1516,9 @@ test("reopening from a shortcut only applies to the latest recently archived bot
     { seqStart: 2, turnId: "first", item: { type: "assistant_message", text: "Start with the report." } },
   ];
   const { agent } = await reopen(latest.id);
-  assert.notEqual(agent.id, latest.id);
-  assert.equal(state.appendedTimeline[0].agentId, agent.id);
-  assert.equal(state.appendedTimeline[0].item.data.reason, "closed");
+  assert.equal(agent.id, latest.id);
+  assert.deepEqual(state.reloadCalls, [latest.id]);
+  assert.deepEqual(state.appendedTimeline, []);
   assert.equal(service.recentClosedBot(), undefined);
   assert.deepEqual(await reopen(latest.id), {});
 });

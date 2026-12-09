@@ -345,7 +345,7 @@ export function createRolloverController(deps: {
   async function openNativeBot(
     paseo: PaseoClient,
     botId: string,
-    lockArchivedSession: () => void,
+    restoreSession: Parameters<typeof openOrCreateNativeAgent>[2]["restoreSession"],
     openWorkspaceMode?: NativeWorkspaceMode,
   ) {
     const store = await deps.storeReady;
@@ -353,10 +353,8 @@ export function createRolloverController(deps: {
     const result = await openOrCreateNativeAgent(paseo, bot, {
       hostId,
       dataRoot: await deps.dataPath,
-      handoffsDir: store.paths.handoffsDir,
-      lockArchivedSession,
+      restoreSession,
       workspaceMode: openWorkspaceMode,
-      now,
     });
     const pet = result.created
       ? await store.bind(bot.id, { workspaceId: result.workspaceId, agentId: result.agentId })
@@ -369,12 +367,15 @@ export function createRolloverController(deps: {
     const pending = openingBots.get(botId);
     if (pending) return pending;
     let locked = false;
-    const lockArchivedSession = () => {
+    const restoreSession: Parameters<typeof openOrCreateNativeAgent>[2]["restoreSession"] = async (agent) => {
       if (rollingOver.has(botId)) throw new Error("ROLLOVER_IN_PROGRESS");
       rollingOver.add(botId);
       locked = true;
+      // Paseo reload restores archived agents with their original provider session.
+      const restored = (await agent.reload())?.agent;
+      if (!restored || restored.archivedAt) throw new Error("BOT_SESSION_RESTORE_FAILED");
     };
-    const opening = openNativeBot(paseo, botId, lockArchivedSession, openWorkspaceMode).finally(() => {
+    const opening = openNativeBot(paseo, botId, restoreSession, openWorkspaceMode).finally(() => {
       openingBots.delete(botId);
       if (locked) rollingOver.delete(botId);
     });

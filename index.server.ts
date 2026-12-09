@@ -223,7 +223,7 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   async function openBot(paseo: Paseo, id: string) {
     const previousClose = closedBot;
     const result = await rollover.openBot(paseo, id, options?.workspaceMode);
-    if (closedBot === previousClose && closedBot?.botId === id && closedBot.agentId !== result.agentId) {
+    if (closedBot === previousClose && closedBot?.botId === id) {
       closedBot = undefined;
       notify();
     }

@@ -10,10 +10,8 @@ import {
   PET_ID_KEY,
   type PetAgentConfig,
 } from "../shared/pets.ts";
-import { extractCompletedTurnsFromTimeline, type CompletedTurn } from "../shared/rollover-turns.ts";
 import { resolvePetConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedPetConfig } from "./agent-config.ts";
-import { appendRolloverItem, buildRolloverCardData, readHandoffTimeline, saveSessionHandoff } from "./handoff.ts";
-import { HANDOFF_MAX_TURNS, clearHandoffFile } from "./memory.ts";
+import { clearHandoffFile } from "./memory.ts";
 import type { StoredBot } from "./store.ts";
 
 export type PaseoClient = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
@@ -242,9 +240,7 @@ export async function openOrCreateNativeAgent(
   options: {
     hostId: string;
     dataRoot: string;
-    handoffsDir: string;
-    lockArchivedSession: () => void;
-    now?: () => number;
+    restoreSession: (agent: ReturnType<PaseoClient["agents"]["ref"]>) => Promise<void>;
     workspaceMode?: NativeWorkspaceMode;
   },
 ): Promise<{
@@ -253,14 +249,6 @@ export async function openOrCreateNativeAgent(
   created: boolean;
 }> {
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
-
-  let handoff: {
-    previousAgentId: string;
-    targetAgentId: string;
-    rolledOverAt: string;
-    turns: CompletedTurn[];
-    includedTurns: number;
-  } | undefined;
 
   if (bot.agentId && bot.workspaceId) {
     const existing = paseo.agents.ref(bot.agentId);
@@ -278,25 +266,8 @@ export async function openOrCreateNativeAgent(
       ws &&
       workspaceMatchesMode(ws, bot.id, cwd, workspaceMode)
     ) {
-      if (!snap.archivedAt) {
-        return { workspaceId: bot.workspaceId, agentId: existing.id, created: false };
-      }
-
-      options.lockArchivedSession();
-      const entries = await readHandoffTimeline(existing, bot.slug);
-      const turns = extractCompletedTurnsFromTimeline(entries, HANDOFF_MAX_TURNS);
-      if (turns.length) {
-        const document = {
-          previousAgentId: existing.id,
-          targetAgentId: randomUUID(),
-          rolledOverAt: new Date(options.now?.() ?? Date.now()).toISOString(),
-          turns,
-        };
-        const includedTurns = await saveSessionHandoff(options.handoffsDir, bot.slug, document);
-        handoff = { ...document, includedTurns };
-      } else {
-        await clearHandoffFile(options.handoffsDir, bot.slug);
-      }
+      if (snap.archivedAt) await options.restoreSession(existing);
+      return { workspaceId: bot.workspaceId, agentId: existing.id, created: false };
     }
   }
 
@@ -304,21 +275,7 @@ export async function openOrCreateNativeAgent(
     hostId: options.hostId,
     dataRoot: options.dataRoot,
     workspaceMode,
-    agentId: handoff?.targetAgentId,
   });
-  if (handoff && handoff.includedTurns > 0) {
-    await appendRolloverItem(paseo, created.agentId, buildRolloverCardData({
-      direction: "continued",
-      botId: bot.id,
-      botName: bot.name,
-      reason: "closed",
-      previousAgentId: handoff.previousAgentId,
-      nextAgentId: created.agentId,
-      hostId: options.hostId,
-      handoffTurns: handoff.includedTurns,
-      rolledOverAt: handoff.rolledOverAt,
-    }, handoff.turns));
-  }
   return {
     workspaceId: created.workspaceId,
     agentId: created.agentId,
