@@ -127,7 +127,6 @@ const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selec
   actions: BriefingActions;
 }) {
   const { hovered, hoverProps } = useRowHover(hoverable);
-  const showActions = !hoverable || hovered;
   const deletedTime = formatBriefingTimeKst(item.deletedAt ?? item.ts);
   const preview = briefingPreview(item.body);
   const secondary = `${item.channel ? `#${item.channel}${preview ? " · " : ""}` : ""}${preview}`;
@@ -156,14 +155,14 @@ const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selec
         })}
       >
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ ...row, gap: 8, paddingRight: showActions ? (compact ? 72 : 56) : 0 }}>
+          <View style={{ ...row, gap: 8, paddingRight: compact ? 72 : 56 }}>
             <Text
               numberOfLines={1}
               style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: "400" }}
             >
               {item.title}
             </Text>
-            {deletedTime && !showActions ? (
+            {deletedTime ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{deletedTime}</Text>
             ) : null}
           </View>
@@ -172,27 +171,25 @@ const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, selec
           ) : null}
         </View>
       </Pressable>
-      {showActions && (
-        <View style={{ ...row, gap: 2, position: "absolute", top: compact ? 4 : 6, right: 8 }}>
-          <RowIconButton
-            theme={theme}
-            compact={compact}
-            icon="RotateCcw"
-            label={`Restore ${item.title}`}
-            disabled={busy}
-            onPress={() => actions.onRestore(item.id)}
-          />
-          <RowIconButton
-            theme={theme}
-            compact={compact}
-            icon="Trash2"
-            label={`Delete permanently ${item.title}`}
-            color={theme.colors.statusDanger}
-            disabled={busy}
-            onPress={() => actions.onPurge(item.id)}
-          />
-        </View>
-      )}
+      <View style={{ ...row, gap: 2, position: "absolute", top: compact ? 4 : 6, right: 8 }}>
+        <RowIconButton
+          theme={theme}
+          compact={compact}
+          icon="RotateCcw"
+          label={`Restore ${item.title}`}
+          disabled={busy}
+          onPress={() => actions.onRestore(item.id)}
+        />
+        <RowIconButton
+          theme={theme}
+          compact={compact}
+          icon="Trash2"
+          label={`Delete permanently ${item.title}`}
+          color={theme.colors.statusDanger}
+          disabled={busy}
+          onPress={() => actions.onPurge(item.id)}
+        />
+      </View>
     </View>
   );
 });
