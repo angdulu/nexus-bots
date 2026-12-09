@@ -1409,3 +1409,101 @@ test("rollover preserves the final answer from a scheduled turn with no visible 
   assert.match(handoff.content, /\*\*Assistant:\*\* Research results/);
   assert.doesNotMatch(handoff.content, /\*\*User:/);
 });
+
+for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", "wrong cwd", "missing"]) {
+  test("bot reopen: previous session is " + scenario, async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-reopen-")));
+    const dataDir = join(root, "data");
+    const now = "2026-12-09T12:00:00.000Z";
+    let injectedOnCreate;
+    const { paseo, state } = createRolloverMockPaseo({
+      async onAgentCreate(created) {
+        injectedOnCreate = await service.handleAgentOpenBefore({
+          agentId: created.id,
+          workspaceId: created.workspaceId,
+          provider: created.provider,
+          cwd: created.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: created.title,
+          background: false,
+          labels: created.labels,
+          metadata: created.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+        });
+      },
+    });
+    const service = createPetService(Promise.resolve(dataDir), {
+      legacyPetsFile: null,
+      now: () => Date.parse(now),
+    });
+    t.after(async () => {
+      service.dispose();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const { pet } = await service.handleRpc({ op: "create", profile: { name: "Atlas", cwd: root } }, paseo);
+    const open = () => service.handleRpc({ op: "open", id: pet.id }, paseo);
+    const first = await open();
+    const previous = state.agents[0];
+    const entries = [
+      { seqStart: 1, turnId: "first", item: { type: "user_message", text: "What comes next?" } },
+      { seqStart: 2, turnId: "first", item: { type: "assistant_message", text: "Check the deployment." } },
+    ];
+    state.timelines[previous.id] = scenario === "empty" ? [] : scenario === "unanswered" ? entries.slice(0, 1) : entries;
+    if (scenario !== "active") await paseo.agents.ref(previous.id).archive();
+    if (scenario === "foreign") {
+      previous.labels = {};
+      previous.metadata = {};
+    }
+    if (scenario === "wrong cwd") previous.cwd = tmpdir();
+    if (scenario === "missing") state.agents.shift();
+
+    const [reopened, concurrent] = await Promise.all([open(), open()]);
+    assert.deepEqual(concurrent, reopened);
+    assert.deepEqual(await open(), reopened);
+    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.sendCalls.length, 0);
+
+    if (scenario === "active") {
+      assert.deepEqual(reopened, first);
+      assert.equal(state.createdAgents.length, 1);
+    } else {
+      assert.notEqual(reopened.agent.id, first.agent.id);
+      assert.equal(state.createdAgents.length, 2);
+    }
+
+    const handoffPath = join(dataDir, "handoffs", "atlas.md");
+    if (scenario !== "archived") {
+      assert.deepEqual(state.appendedTimeline, []);
+      assert.doesNotMatch(injectedOnCreate?.appendSystemPrompt?.join("\n") ?? "", /Recent Session Handoff/);
+      await assert.rejects(readFile(handoffPath), { code: "ENOENT" });
+      return;
+    }
+
+    const handoff = parseHandoffDocument(await readFile(handoffPath, "utf8"));
+    assert.equal(handoff.targetAgentId, reopened.agent.id);
+    assert.match(handoff.body, /Check the deployment/);
+    assert.match(injectedOnCreate.appendSystemPrompt.join("\n"), /Recent Session Handoff/);
+    assert.match(injectedOnCreate.appendSystemPrompt.join("\n"), /Check the deployment/);
+    assert.equal(state.appendedTimeline.length, 1);
+    const [{ agentId, item }] = state.appendedTimeline;
+    assert.equal(agentId, reopened.agent.id);
+    assert.equal(item.kind, ROLLOVER_TIMELINE_KIND);
+    assert.equal(item.version, ROLLOVER_TIMELINE_VERSION);
+    assert.deepEqual(rolloverTimelineDataSchema.parse(item.data), {
+      direction: "continued",
+      botId: pet.id,
+      botName: pet.name,
+      reason: "closed",
+      previousAgentId: first.agent.id,
+      nextAgentId: reopened.agent.id,
+      hostId: "srv_test",
+      handoffTurns: 1,
+      rolledOverAt: now,
+      turns: [{ user: "What comes next?", assistant: "Check the deployment." }],
+    });
+  });
+}

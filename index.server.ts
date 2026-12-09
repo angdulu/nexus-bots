@@ -13,7 +13,6 @@ import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
   archiveNativeBotResources,
-  openOrCreateNativeAgent,
   rotateNativeBotSession,
   validateWorkingDirectory,
   type NativeWorkspaceMode,
@@ -189,21 +188,11 @@ export function createPetService(dataPath: Promise<string>, options?: PetService
   }
 
   async function openBot(paseo: Paseo, id: string) {
-    const store = await storeReady;
-    const [bot, hostId] = await Promise.all([store.get(id), currentHostId(paseo)]);
-
-    const result = await openOrCreateNativeAgent(paseo, bot, {
-      hostId,
-      dataRoot: await dataPath,
-      workspaceMode: options?.workspaceMode,
-    });
-    const updated = (result.created || bot.workspaceId !== result.workspaceId || bot.agentId !== result.agentId)
-      ? await store.bind(bot.id, { workspaceId: result.workspaceId, agentId: result.agentId })
-      : bot;
-    if (result.created) notify();
+    const result = await rollover.openBot(paseo, id, options?.workspaceMode);
+    const { hostId } = result;
     return {
       agent: { kind: "agent" as const, id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) },
-      pet: { ...updated, resolvedAgentId: result.agentId },
+      pet: { ...result.pet, resolvedAgentId: result.agentId },
     };
   }
 

@@ -112,7 +112,9 @@ export function RolloverTimelineCard({
   return (
     <View style={{ marginVertical: 8, gap: 8 }}>
       <View style={{ ...wrapRow, justifyContent: "space-between" }}>
-        <Label theme={theme} strong size="caption">Earlier in this chat</Label>
+        <Label theme={theme} strong size="caption">
+          {data.reason === "closed" ? "From your previous session" : "Earlier in this chat"}
+        </Label>
         {previousAgentId ? (
           <SessionLink
             theme={theme}

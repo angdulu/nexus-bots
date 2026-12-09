@@ -98,7 +98,7 @@ export const rolloverTimelineDataSchema = z.object({
   direction: z.enum(["continued", "archived"]),
   botId: z.string(),
   botName: z.string(),
-  reason: z.enum(["threshold", "manual", "overflow"]),
+  reason: z.enum(["threshold", "manual", "overflow", "closed"]),
   previousAgentId: z.string().nullable().optional(),
   nextAgentId: z.string().nullable().optional(),
   hostId: z.string(),

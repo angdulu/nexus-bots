@@ -157,6 +157,7 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
   const allServerFiles = ["index.server.ts", ...serverEntries];
   const nativeLifecycleModule = "server/native-bots.ts";
   const rolloverModule = "server/rollover.ts";
+  const handoffModule = "server/handoff.ts";
   const hookEntryModule = "index.server.ts";
 
   // Strictly forbidden across EVERY server module.
@@ -186,7 +187,6 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /(?<!notifications)\.send\s*\(/,
     /\.run\s*\(/,
     /\.reload\s*\(/,
-    /timeline\.append\s*\(/,
   ];
 
   // Allowed ONLY in index.server.ts to register the two native-bot lifecycle hooks.
@@ -207,6 +207,9 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
       for (const pattern of rolloverOnlyCalls) {
         assert.equal(pattern.test(content), false, `${rel} must not call ${pattern}; only ${rolloverModule} may`);
       }
+    }
+    if (rel !== handoffModule) {
+      assert.equal(/timeline\.append\s*\(/.test(content), false, `${rel} must not append timeline items; only ${handoffModule} may`);
     }
     if (rel !== hookEntryModule) {
       assert.equal(hookRegistrationPattern.test(content), false, `${rel} must not register hooks; only ${hookEntryModule} may`);
