@@ -173,7 +173,12 @@ export async function withBotLock<T>(file: string, fn: () => Promise<T>, options
   }
 }
 
-function createSerialQueue() {
+export async function writeJsonAtomic(file: string, value: unknown, tmpFile = `${file}.tmp`): Promise<void> {
+  await writeFile(tmpFile, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+  await rename(tmpFile, file);
+}
+
+export function createSerialQueue() {
   let tail: Promise<unknown> = Promise.resolve();
   return <T>(work: () => Promise<T>): Promise<T> => {
     const next = tail.then(work, work);
@@ -286,8 +291,7 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
 
   async function saveLocked(bots: StoredBot[]): Promise<void> {
     await ensureDirs();
-    await writeFile(tmpFile, JSON.stringify(bots, null, 2) + "\n", { mode: 0o600 });
-    await rename(tmpFile, file);
+    await writeJsonAtomic(file, bots, tmpFile);
   }
 
   async function readLocked(): Promise<StoredBot[]> {

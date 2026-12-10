@@ -17,6 +17,7 @@ import {
   validateWorkingDirectory,
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
+import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createBotStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
@@ -551,6 +552,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     handleAgentTurnAfter,
     recentClosedBot,
     rolloverState: rollover._state,
+    recoverRollover: rollover.recover,
+    hasRolloverWork: rollover.hasRecoveryWork,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -626,10 +629,33 @@ export default function contribute(server: PluginServerContext) {
   const removeArchiveHook = server.addHook("agent.archive.after", service.handleAgentArchiveAfter);
   const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo, server.notifications));
 
-  return () => {
+  let stopped = false;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  async function recoverRollover() {
+    try {
+      const pending = await service.hasRolloverWork();
+      if (recoveryTimer === undefined) console.log("Bots rollover state loaded");
+      if (pending && !stopped) {
+        await withLocalPaseo(home, (paseo) => service.recoverRollover(paseo));
+      }
+    } catch (error) {
+      console.error("Bots rollover recovery:", error instanceof Error ? error.message : error);
+    } finally {
+      if (!stopped) {
+        recoveryTimer = setTimeout(() => { recoveryRun = recoverRollover(); }, 60_000);
+        recoveryTimer.unref();
+      }
+    }
+  }
+  let recoveryRun = recoverRollover();
+
+  return async () => {
+    stopped = true;
+    clearTimeout(recoveryTimer);
     removeOpenHook();
     removeArchiveHook();
     removeTurnAfterHook();
     service.dispose();
+    await recoveryRun;
   };
 }

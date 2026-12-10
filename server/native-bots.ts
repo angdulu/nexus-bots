@@ -224,10 +224,11 @@ export async function archiveNativeBotAgent(
   paseo: PaseoClient,
   bot: Pick<StoredBot, "id">,
   agentId: string,
+  snapshot?: Awaited<ReturnType<ReturnType<PaseoClient["agents"]["ref"]>["refresh"]>>,
 ): Promise<string | null> {
   if (!agentId) return null;
   const ref = paseo.agents.ref(agentId);
-  const snap = (await ref.refresh().catch(() => null))?.agent;
+  const snap = (snapshot ?? await ref.refresh().catch(() => null))?.agent;
   if (!snap || snap.archivedAt || !isOwnedNativeAgent(snap, bot)) return null;
   await ref.archive();
   return ref.id;

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBotStore } from "../server/store.ts";
+import { createRolloverStore, ROLLOVER_STATE_TTL_MS } from "../server/rollover-store.ts";
 import { createBotService } from "../index.server.ts";
 import {
   HANDOFF_MAX_BYTES,
@@ -41,6 +42,14 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function waitForRollover(service, botId, started) {
+  const deadline = Date.now() + 2_000;
+  while ((!started() || service.rolloverState.isRollingOver(botId)) && Date.now() < deadline) {
+    await delay(10);
+  }
+  assert.ok(started() && !service.rolloverState.isRollingOver(botId), "rollover settled");
+}
+
 function createRolloverMockPaseo({
   workspaces = [],
   agents = [],
@@ -48,6 +57,7 @@ function createRolloverMockPaseo({
   queues = {},
   runBehavior,
   onAgentCreate,
+  onSend,
   modelsByProvider,
 } = {}) {
   let wsSeq = 0;
@@ -178,7 +188,9 @@ function createRolloverMockPaseo({
         return cur ? { agent: structuredClone(cur), project: null } : null;
       },
       async send(prompt, opts) {
-        state.sendCalls.push({ agentId: id, prompt, opts: structuredClone(opts) });
+        const request = { agentId: id, prompt, opts: structuredClone(opts) };
+        if (onSend) return onSend(request, state);
+        state.sendCalls.push(request);
       },
       async run(prompt, opts) {
         state.runCalls.push({ agentId: id, prompt, opts: structuredClone(opts) });
@@ -630,7 +642,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(10);
     await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(100);
+    await waitForRollover(service, bot.id, () => state.archivedAgents.includes(oldAgentId));
 
     // Exactly one wrap-up run, one new agent created, old agent archived
     assert.equal(state.runCalls.length, 1);
@@ -1330,12 +1342,13 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-ceiling-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-ceiling-cwd-")));
   const { paseo, state } = createRolloverMockPaseo();
-  const service = createBotService(Promise.resolve(dataDir), {
+  const createService = () => createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
     rollover: { debounceMs: 5 },
   });
 
+  let service = createService();
   try {
     const bot = (await service.handleRpc({
       op: "create",
@@ -1376,7 +1389,7 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
 
     old.pendingPermissions = [];
     await service.handleAgentTurnAfter(completed, paseo);
-    await delay(80);
+    await waitForRollover(service, bot.id, () => state.createdAgents.length === 2);
     assert.equal(state.runCalls.length, 1);
     assert.equal(state.runCalls[0].opts.activeTurnBehavior, "queue");
     assert.equal(state.createdAgents.length, 2);
@@ -1385,10 +1398,20 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     const listed = await service.handleRpc({ op: "list" }, paseo);
     assert.equal(listed.bots.find((pet) => pet.id === bot.id).agentId, state.createdAgents[1].agent.id);
 
+    const archiveState = await createRolloverStore(Promise.resolve(dataDir)).get(oldId);
+    assert.equal(archiveState.kind, "archive");
+    assert.equal(archiveState.botId, bot.id);
+    service.dispose();
+    service = createService();
+    await service.recoverRollover(paseo);
+    assert.deepEqual(state.archivedAgents, []);
     state.queues[oldId] = [];
-    await service.handleAgentTurnAfter(completed, paseo);
+    await service.recoverRollover(paseo);
     assert.deepEqual(state.archivedAgents, [oldId]);
     assert.equal(state.runCalls.length, 1);
+    const persisted = createRolloverStore(Promise.resolve(dataDir));
+    assert.equal(await persisted.get(oldId), undefined);
+    assert.equal((await persisted.get("busy-child")).botId, bot.id);
 
     // The running worker is detached before the archive, so it survives the rollover.
     assert.deepEqual(state.detachedAgents, ["busy-child"]);
@@ -1581,4 +1604,79 @@ test("rollover turns keep only the answer after the last tool call", () => {
     { user: "fix it", assistant: "Fixed and deployed.\n\nSaved to the log.", assistantSeqs: [6, 7] },
     { user: "and this?", assistant: "Done.", assistantSeqs: [11] },
   ]);
+});
+
+test("startup recovers a missed worker finish and retries a lost acknowledgement without a double relay", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-rollover-recovery-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const dataPath = Promise.resolve(dataDir);
+  const now = Date.now();
+  const calls = [];
+  const { paseo, state } = createRolloverMockPaseo({
+    agents: [
+      { id: "worker", title: "Polish", status: "idle" },
+      { id: "running", status: "running", activeTurn: { turnId: "running-turn" } },
+      { id: "archived", archivedAt: new Date(now).toISOString() },
+      { id: "expired", status: "running" },
+    ],
+    timelines: {
+      worker: [
+        { turnId: "prior-turn", item: { type: "assistant_message", text: "Previous answer." } },
+        { turnId: "worker-turn", item: { type: "assistant_message", text: "Work completed." } },
+      ],
+    },
+    onSend(request, state) {
+      calls.push(request);
+      const prior = state.sendCalls.find((sent) =>
+        sent.agentId === request.agentId && sent.opts.messageId === request.opts.messageId);
+      if (prior) {
+        assert.deepEqual(request, prior);
+        return;
+      }
+      state.sendCalls.push(request);
+      throw new Error("simulated connection loss after acceptance");
+    },
+  });
+  const createService = () => createBotService(dataPath, { legacyPetsFile: null, rollover: { now: () => now } });
+  let service = createService();
+  t.after(() => service.dispose());
+  const bot = (await service.handleRpc({ op: "create", profile: { name: "Recovery", cwd: dataDir } }, paseo)).bot;
+  const { agent } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+
+  const disk = createRolloverStore(dataPath);
+  const entry = { kind: "child", botId: bot.id, parentAgentId: "previous-bot", createdAt: now, turnId: "worker-turn" };
+  await Promise.all([
+    disk.set("worker", entry),
+    disk.set("running", { ...entry, turnId: "running-turn" }),
+    disk.set("archived", entry),
+    disk.set("missing", entry),
+    disk.set("expired", { ...entry, createdAt: now - ROLLOVER_STATE_TTL_MS }),
+  ]);
+  assert.deepEqual(await createRolloverStore(dataPath).get("worker"), entry);
+  service.dispose();
+
+  service = createService();
+  await service.recoverRollover(paseo);
+  const pending = createRolloverStore(dataPath);
+  assert.deepEqual((await pending.list()).map(([id]) => id).sort(), ["running", "worker"]);
+  assert.equal((await pending.get("worker")).relay.targetAgentId, agent.id);
+  assert.equal(state.sendCalls.length, 1);
+  assert.match(state.sendCalls[0].prompt, /Agent worker \(Polish\) finished\./);
+  assert.match(state.sendCalls[0].prompt, /Work completed\./);
+  assert.doesNotMatch(state.sendCalls[0].prompt, /Previous answer/);
+  service.dispose();
+
+  service = createService();
+  // Race startup recovery against the delayed turn hook.
+  const finish = { agent: { id: "worker", title: "Polish" }, turnId: "worker-turn", outcome: { kind: "completed" } };
+  await Promise.all([service.recoverRollover(paseo), service.handleAgentTurnAfter(finish, paseo)]);
+  assert.equal(calls.length, 2);
+  assert.equal(state.sendCalls.length, 1);
+  assert.deepEqual((await createRolloverStore(dataPath).list()).map(([id]) => id), ["running"]);
+  service.dispose();
+
+  service = createService();
+  await service.recoverRollover(paseo);
+  await service.handleAgentTurnAfter(finish, paseo);
+  assert.equal(calls.length, 2);
 });
