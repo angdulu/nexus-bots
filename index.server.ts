@@ -20,7 +20,6 @@ import {
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createBotStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
-import { readUsageHistory, resolveUsageFilePath, watchUsageHistory } from "./server/usage.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import { browserLiveViewRpc } from "./shared/browser.ts";
 import {
@@ -37,7 +36,6 @@ import {
   type Bot,
 } from "./shared/bots.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
-import { usageChanges, usageRpc } from "./shared/usage.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
@@ -587,14 +585,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
-  const usageFile = resolveUsageFilePath();
-  server.handle(usageRpc, () => readUsageHistory(usageFile));
-  server.handle(usageChanges, (_, { push, signal }) => {
-    const unsubscribe = watchUsageHistory(usageFile, () => {
-      void push({ changed: true }).catch(() => undefined);
-    });
-    signal.addEventListener("abort", unsubscribe, { once: true });
-  });
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(botChanges, (_, { push, signal }) => {
     const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });

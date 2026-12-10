@@ -12,7 +12,6 @@ import { BriefingsScreen } from "./client/briefings";
 import { RolloverTimelineCard } from "./client/rollover-timeline";
 import { BotsSidebar } from "./client/sidebar";
 import { TodosScreen } from "./client/todos";
-import { UsageScreen } from "./client/usage";
 import { BRIEFINGS_SCREEN_ID } from "./shared/briefings";
 import {
   BOT_ID_LABEL_KEY,
@@ -26,7 +25,6 @@ import {
   type RolloverTimelineData,
 } from "./shared/bots";
 import { TODOS_SCREEN_ID } from "./shared/todos";
-import { USAGE_SCREEN_ID } from "./shared/usage";
 
 function OpenChat({ navigation, params }: PluginScreenProps) {
   const { agentId, workspaceId, serverId } = params;
@@ -75,14 +73,6 @@ export default function contribute(client: PluginClientContext) {
     return (
       <QueryClientProvider client={queryClient}>
         <TodosScreen key={props.host.id} {...props} />
-      </QueryClientProvider>
-    );
-  }
-
-  function Usage(props: PluginScreenProps) {
-    return (
-      <QueryClientProvider client={queryClient}>
-        <UsageScreen key={props.host.id} {...props} />
       </QueryClientProvider>
     );
   }
@@ -157,7 +147,6 @@ export default function contribute(client: PluginClientContext) {
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
   const removeBriefingsScreen = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefings", Component: Briefings });
   const removeTodosScreen = client.addScreen({ id: TODOS_SCREEN_ID, title: "To-dos", Component: Todos });
-  const removeUsageScreen = client.addScreen({ id: USAGE_SCREEN_ID, title: "Usage", Component: Usage });
   const removeRolloverRenderer = client.addTimelineRenderer({
     kind: ROLLOVER_TIMELINE_KIND,
     version: ROLLOVER_TIMELINE_VERSION,
@@ -188,7 +177,6 @@ export default function contribute(client: PluginClientContext) {
     removeOpenChatScreen();
     removeBriefingsScreen();
     removeTodosScreen();
-    removeUsageScreen();
     removeRolloverRenderer();
     removeRolloverCommand();
     removeRolloverSlash();
