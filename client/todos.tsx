@@ -1,8 +1,9 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Animated, Platform, Pressable, Text, View } from "react-native";
+import { formatBriefingTimeKst } from "../shared/briefings";
 import {
   addDaysKst,
   countUrgentTodos,
@@ -18,6 +19,10 @@ import {
   thisWeekendDateKst,
   todoChanges,
   todosRpc,
+  withEmptyTodoTrash,
+  withoutTrashedTodo,
+  withTodoRestored,
+  withTodoTrashed,
   type Todo,
   type TodoGroupKey,
 } from "../shared/todos";
@@ -34,15 +39,16 @@ import {
   TextAction,
   row,
   screenMetrics,
-  useRowHover,
   wrapRow,
   type Theme,
 } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
+import { TRASH_ROW_PAD_X, TrashEntry, TrashHeader, TrashRow } from "./trash";
+import { trackRowUnderPointer } from "./web";
 
 export type TodosData = {
   todos: Todo[];
-  done: Todo[];
+  trash: Todo[];
   urgentCount: number;
 };
 
@@ -50,8 +56,18 @@ export function todosQueryKey(hostId: string) {
   return ["nexus-bots", "todos", hostId] as const;
 }
 
+/** Shapes a list response; older servers only send `done`, which then stands in for Trash. */
+export function todosDataFromList(res: { todos?: Todo[]; trash?: Todo[]; done?: Todo[]; urgentCount?: number }): TodosData {
+  const todos = res.todos ?? [];
+  return { todos, trash: res.trash ?? res.done ?? [], urgentCount: res.urgentCount ?? countUrgentTodos(todos) };
+}
+
 // Checkbox (20) + gap (12): where row text starts, so separators line up under titles.
 const TEXT_INSET = 32;
+const ROW_ID_PREFIX = "nexus-bots-todo-row-";
+// Completing: the check shows for a beat, then the row fades out and moves to Trash.
+const COMPLETE_HOLD_MS = 120;
+const COMPLETE_FADE_MS = 160;
 
 // react-native-web renders a multiline input as a 2-row textarea; start the notes line at one row.
 const SINGLE_LINE_ON_WEB = Platform.OS === "web" ? { numberOfLines: 1 } : {};
@@ -435,13 +451,14 @@ function AddRow({ theme, compact, busy, onAdd }: {
   );
 }
 
-function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
+function TodoEditor({ theme, compact, item, busy, onCancel, onSave, onDelete }: {
   theme: Theme;
   compact: boolean;
   item: Todo;
   busy: boolean;
   onCancel(): void;
   onSave(patch: { title: string; due: string | null; note: string | null }): void;
+  onDelete(): void;
 }) {
   const m = screenMetrics(compact);
   const [title, setTitle] = useState(item.title);
@@ -481,7 +498,12 @@ function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
       />
       <DuePicker theme={theme} compact={compact} value={due} onChange={setDue} />
       {error !== "" && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
-      <View style={{ ...row, justifyContent: "flex-end", gap: 16, paddingBottom: 4 }}>
+      <View style={{ ...row, gap: 16, paddingBottom: 4 }}>
+        {/* Delete lives in the editor too, like the Briefings detail, so touch layouts have it. */}
+        <View style={{ marginLeft: -4 }}>
+          <RowIconButton theme={theme} compact={compact} icon="Trash2" label="Delete" disabled={busy} onPress={onDelete} />
+        </View>
+        <View style={{ flex: 1 }} />
         <TextAction theme={theme} label="Cancel" color={theme.colors.foregroundMuted} disabled={busy} onPress={onCancel} />
         <TextAction theme={theme} label="Save" busy={busy} onPress={save} />
       </View>
@@ -489,24 +511,59 @@ function TodoEditor({ theme, compact, item, busy, onCancel, onSave }: {
   );
 }
 
-const TodoRow = memo(function TodoRow({ item, groupKey, theme, compact, editing, busy, onDone, onEdit, onCancelEdit, onSaveEdit }: {
+type TodoRowActions = {
+  onDone(item: Todo): void;
+  onDelete(item: Todo): void;
+  onEdit(id: string): void;
+  onCancelEdit(): void;
+  onSaveEdit(id: string, patch: { title: string; due: string | null; note: string | null }): void;
+};
+
+const TodoRow = memo(function TodoRow({ item, groupKey, theme, compact, editing, hoverable, hovered, busy, actions }: {
   item: Todo;
   groupKey: TodoGroupKey;
   theme: Theme;
   compact: boolean;
   editing: boolean;
+  hoverable: boolean;
+  /** Mac/web: show the delete button under the pointer. */
+  hovered: boolean;
   busy: boolean;
-  onDone(item: Todo): void;
-  onEdit(id: string): void;
-  onCancelEdit(): void;
-  onSaveEdit(id: string, patch: { title: string; due: string | null; note: string | null }): void;
+  actions: TodoRowActions;
 }) {
   const m = screenMetrics(compact);
   const overdue = groupKey === "overdue";
+  const [completing, setCompleting] = useState(false);
+  const fade = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => () => fade.stopAnimation(), [fade]);
+
+  function complete() {
+    if (completing) return;
+    setCompleting(true);
+    Animated.sequence([
+      Animated.delay(COMPLETE_HOLD_MS),
+      Animated.timing(fade, { toValue: 0, duration: COMPLETE_FADE_MS, useNativeDriver: Platform.OS !== "web" }),
+    ]).start(({ finished }) => {
+      if (finished) actions.onDone(item);
+    });
+  }
+
+  const showDelete = (!hoverable || hovered) && !editing && !completing;
   return (
-    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, minHeight: m.rowMinHeight, paddingVertical: 10 }}>
+    <Animated.View
+      nativeID={ROW_ID_PREFIX + item.id}
+      style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, minHeight: m.rowMinHeight, paddingVertical: 10, opacity: fade }}
+    >
       <View style={{ paddingTop: compact ? 1 : 0 }}>
-        <RoundCheckbox theme={theme} checked={false} danger={overdue} disabled={busy} label={`Complete ${item.title}`} onPress={() => onDone(item)} />
+        <RoundCheckbox
+          theme={theme}
+          checked={completing}
+          danger={overdue}
+          disabled={busy || completing}
+          label={`Complete ${item.title}`}
+          onPress={complete}
+        />
       </View>
       {editing ? (
         <TodoEditor
@@ -514,65 +571,61 @@ const TodoRow = memo(function TodoRow({ item, groupKey, theme, compact, editing,
           compact={compact}
           item={item}
           busy={busy}
-          onCancel={onCancelEdit}
-          onSave={(patch) => onSaveEdit(item.id, patch)}
+          onCancel={actions.onCancelEdit}
+          onSave={(patch) => actions.onSaveEdit(item.id, patch)}
+          onDelete={() => actions.onDelete(item)}
         />
       ) : (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${item.title}${item.due ? `, due ${formatDueLabel(item.due)}` : ""}`}
-          accessibilityHint="Opens the editor"
-          onPress={() => onEdit(item.id)}
-          style={({ pressed }) => ({ flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 12, opacity: pressed ? 0.6 : 1 })}
-        >
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: m.title, lineHeight: Math.round(m.title * 1.35) }}>
-              {item.title}
-            </Text>
-            {item.note ? (
-              <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: m.secondary }}>
-                {item.note}
+        <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${item.title}${item.due ? `, due ${formatDueLabel(item.due)}` : ""}`}
+            accessibilityHint="Opens the editor"
+            disabled={completing}
+            onPress={() => actions.onEdit(item.id)}
+            style={({ pressed }) => ({ flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 12, opacity: pressed ? 0.6 : 1 })}
+          >
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text
+                style={{
+                  color: completing ? theme.colors.foregroundMuted : theme.colors.foreground,
+                  fontSize: m.title,
+                  lineHeight: Math.round(m.title * 1.35),
+                  textDecorationLine: completing ? "line-through" : "none",
+                }}
+              >
+                {item.title}
+              </Text>
+              {item.note ? (
+                <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: m.secondary }}>
+                  {item.note}
+                </Text>
+              ) : null}
+            </View>
+            {item.due && (!showDelete || !hoverable) ? (
+              <Text style={{ color: overdue ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: m.secondary, paddingTop: 1 }}>
+                {formatDueLabel(item.due)}
               </Text>
             ) : null}
-          </View>
-          {item.due ? (
-            <Text style={{ color: overdue ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: m.secondary, paddingTop: 1 }}>
-              {formatDueLabel(item.due)}
-            </Text>
-          ) : null}
-        </Pressable>
+          </Pressable>
+          {/* Sibling of the row's button (web cannot nest buttons), level with the title line. */}
+          {showDelete && (
+            <View style={{ marginTop: -2, marginBottom: -4 }}>
+              <RowIconButton theme={theme} compact={compact} icon="Trash2" label={`Delete ${item.title}`} disabled={busy} onPress={() => actions.onDelete(item)} />
+            </View>
+          )}
+        </>
       )}
-    </View>
+    </Animated.View>
   );
 });
 
-function DoneRow({ item, theme, compact, busy, onRestore, onDelete }: {
-  item: Todo;
-  theme: Theme;
-  compact: boolean;
-  busy: boolean;
-  onRestore(): void;
-  onDelete(): void;
-}) {
-  const m = screenMetrics(compact);
-  // Mac/web: the delete button shows on hover. Touch: always shown, so there is no hidden gesture.
-  const hoverable = !compact && Platform.OS === "web";
-  const { hovered, hoverProps } = useRowHover(hoverable);
-  return (
-    <View {...hoverProps} style={{ ...row, gap: 12, minHeight: m.rowMinHeight, paddingVertical: 8 }}>
-      <RoundCheckbox theme={theme} checked disabled={busy} label={`Restore ${item.title}`} onPress={onRestore} />
-      <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: m.title, textDecorationLine: "line-through" }}>
-        {item.title}
-      </Text>
-      {item.due ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: m.secondary }}>{formatDueLabel(item.due)}</Text> : null}
-      {/* A fixed slot so the due label does not jump when the button appears on hover. */}
-      <View style={{ width: compact ? 32 : 24, alignItems: "center" }}>
-        {(!hoverable || hovered) && (
-          <RowIconButton theme={theme} compact={compact} icon="X" label={`Delete ${item.title}`} disabled={busy} onPress={onDelete} />
-        )}
-      </View>
-    </View>
-  );
+function trashSecondary(item: Todo): string {
+  return [
+    item.doneAt ? "Completed" : "",
+    item.due ? formatDueLabel(item.due) : "",
+    item.note ?? "",
+  ].filter(Boolean).join(" · ");
 }
 
 function TodosLiveSync({ queryKey }: { queryKey: readonly unknown[] }) {
@@ -587,13 +640,19 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
   const m = screenMetrics(layout.compact);
 
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [showDone, setShowDone] = useState(false);
+  const [viewTrash, setViewTrash] = useState(false);
+  const [openTrashId, setOpenTrashId] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
-  const [undo, setUndo] = useState<{ label: string; items: Todo[] } | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const paneRef = useRef<View>(null);
+  const refreshHoveredRow = useRef<(() => void) | null>(null);
+
+  // Give a short Undo after deleting a to-do.
+  const [undo, setUndo] = useState<{ label: string; id: string } | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showUndo = (label: string, items: Todo[]) => {
+  const showUndo = (label: string, id: string) => {
     if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-    setUndo({ label, items });
+    setUndo({ label, id });
     undoTimerRef.current = setTimeout(() => { setUndo(null); undoTimerRef.current = null; }, 5000);
   };
   const clearUndo = () => {
@@ -610,8 +669,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
     queryFn: async () => {
       const res = await call({ op: "list" });
       if (res.error) throw new Error(res.error);
-      const todos = res.todos ?? [];
-      return { todos, done: res.done ?? [], urgentCount: res.urgentCount ?? countUrgentTodos(todos) };
+      return todosDataFromList(res);
     },
   });
 
@@ -628,6 +686,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
     onError: fail,
   });
 
+  // Checkbox: completes the to-do, which moves it to Trash.
   const doneMutation = useMutation({
     mutationFn: async (item: Todo) => {
       const res = await call({ op: "done", id: item.id });
@@ -637,90 +696,70 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
     onMutate: (item) => {
       setActionError("");
       setEditingId((current) => (current === item.id ? null : current));
-      queryClient.setQueryData<TodosData>(queryKey, (current) => {
-        if (!current) return current;
-        const todos = current.todos.filter((entry) => entry.id !== item.id);
-        return { todos, done: [{ ...item, doneAt: new Date().toISOString() }, ...current.done], urgentCount: countUrgentTodos(todos) };
-      });
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && withTodoTrashed(current, item.id, { completed: true }));
     },
-    onSuccess: () => {
-      refresh();
-    },
+    onSuccess: refresh,
     onError: (err) => { fail(err); refresh(); },
   });
 
-  // Completed rows: delete one, or clear them all (two taps: the first arms it for 3 s).
   const deleteMutation = useMutation({
     mutationFn: async (item: Todo) => {
-      const res = await call({ op: "delete", id: item.id });
+      const res = await call({ op: "trash", id: item.id });
       if (res.error) throw new Error(res.error);
       return item;
     },
     onMutate: (item) => {
       setActionError("");
-      queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: current.done.filter((entry) => entry.id !== item.id) });
+      setEditingId((current) => (current === item.id ? null : current));
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && withTodoTrashed(current, item.id));
     },
     onSuccess: (item) => {
-      showUndo(`Deleted “${item.title}”`, [item]);
+      showUndo(`Deleted “${item.title}”`, item.id);
       refresh();
     },
     onError: (err) => { fail(err); refresh(); },
   });
-  const clearDoneMutation = useMutation({
-    mutationFn: async (items: Todo[]) => {
-      const res = await call({ op: "clearDone" });
-      if (res.error) throw new Error(res.error);
-      return items;
-    },
-    onMutate: () => {
-      setActionError("");
-      queryClient.setQueryData<TodosData>(queryKey, (current) => current && { ...current, done: [] });
-    },
-    onSuccess: (items) => {
-      if (items.length > 0) {
-        showUndo(items.length === 1 ? `Deleted “${items[0].title}”` : `Deleted ${items.length} completed`, items);
-      }
-      refresh();
-    },
-    onError: (err) => { fail(err); refresh(); },
-  });
+
   const restoreMutation = useMutation({
-    mutationFn: async (items: Todo[]) => {
-      const res = await call({ op: "restore", items });
+    mutationFn: async (id: string) => {
+      const res = await call({ op: "restore", id });
       if (res.error) throw new Error(res.error);
       return res;
     },
-    onMutate: (items) => {
+    onMutate: (id) => {
       clearUndo();
       setActionError("");
-      queryClient.setQueryData<TodosData>(queryKey, (current) => {
-        if (!current) return current;
-        const existing = new Set(current.done.map((entry) => entry.id));
-        const merged = [...items.filter((entry) => !existing.has(entry.id)), ...current.done]
-          .sort((a, b) => String(b.doneAt || "").localeCompare(String(a.doneAt || "")) || a.id.localeCompare(b.id));
-        return { ...current, done: merged };
-      });
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && withTodoRestored(current, id));
     },
     onSuccess: refresh,
     onError: (err) => { fail(err); refresh(); },
   });
-  const [confirmClear, setConfirmClear] = useState(false);
-  useEffect(() => {
-    if (!confirmClear) return;
-    const timer = setTimeout(() => setConfirmClear(false), 3000);
-    return () => clearTimeout(timer);
-  }, [confirmClear]);
 
-  const undoMutation = useMutation({
+  const purgeMutation = useMutation({
     mutationFn: async (id: string) => {
-      const res = await call({ op: "undo", id });
+      const res = await call({ op: "purge", id });
       if (res.error) throw new Error(res.error);
       return res;
     },
-    onSuccess: () => {
+    onMutate: (id) => {
       setActionError("");
-      refresh();
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && withoutTrashedTodo(current, id));
     },
+    onSuccess: refresh,
+    onError: (err) => { fail(err); refresh(); },
+  });
+
+  const emptyTrashMutation = useMutation({
+    mutationFn: async () => {
+      const res = await call({ op: "emptyTrash" });
+      if (res.error) throw new Error(res.error);
+      return res;
+    },
+    onMutate: () => {
+      setActionError("");
+      queryClient.setQueryData<TodosData>(queryKey, (current) => current && withEmptyTodoTrash(current));
+    },
+    onSuccess: refresh,
     onError: (err) => { fail(err); refresh(); },
   });
 
@@ -735,125 +774,188 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
   });
 
   // Stable row callbacks so memoized rows skip re-rendering on unrelated state changes.
-  const mutationsRef = useRef({ done: doneMutation.mutate, update: updateMutation.mutate });
-  mutationsRef.current = { done: doneMutation.mutate, update: updateMutation.mutate };
-  const onDone = useCallback((item: Todo) => mutationsRef.current.done(item), []);
-  const onEdit = useCallback((id: string) => setEditingId(id), []);
-  const onCancelEdit = useCallback(() => setEditingId(null), []);
-  const onSaveEdit = useCallback(
-    (id: string, patch: { title: string; due: string | null; note: string | null }) => mutationsRef.current.update({ id, ...patch }),
-    [],
-  );
+  const mutationsRef = useRef({ done: doneMutation.mutate, remove: deleteMutation.mutate, update: updateMutation.mutate });
+  mutationsRef.current = { done: doneMutation.mutate, remove: deleteMutation.mutate, update: updateMutation.mutate };
+  const rowActions = useMemo<TodoRowActions>(() => ({
+    onDone: (item) => mutationsRef.current.done(item),
+    onDelete: (item) => mutationsRef.current.remove(item),
+    onEdit: (id) => setEditingId(id),
+    onCancelEdit: () => setEditingId(null),
+    onSaveEdit: (id, patch) => mutationsRef.current.update({ id, ...patch }),
+  }), []);
+  const restoreRef = useRef(restoreMutation.mutate);
+  restoreRef.current = restoreMutation.mutate;
+  const purgeRef = useRef(purgeMutation.mutate);
+  purgeRef.current = purgeMutation.mutate;
+  const onRestore = useCallback((id: string) => restoreRef.current(id), []);
+  const onPurge = useCallback((id: string) => purgeRef.current(id), []);
 
   const todos = listQuery.data?.todos ?? [];
-  const done = listQuery.data?.done ?? [];
+  const trash = listQuery.data?.trash ?? [];
   const groups = groupTodos(todos);
   const queryError = listQuery.error instanceof Error ? formatTodoError(listQuery.error.message) : "";
   const bannerError = actionError || queryError;
-  const rowBusy = doneMutation.isPending || updateMutation.isPending;
+  const rowBusy = updateMutation.isPending;
+  const trashBusy = restoreMutation.isPending || purgeMutation.isPending || emptyTrashMutation.isPending;
+  const hoverable = !layout.compact && Platform.OS === "web";
+
+  useLayoutEffect(() => {
+    if (!hoverable) {
+      setHoveredId(null);
+      return;
+    }
+    const tracker = trackRowUnderPointer(paneRef.current, ROW_ID_PREFIX, setHoveredId);
+    refreshHoveredRow.current = tracker?.refresh ?? null;
+    return () => {
+      tracker?.dispose();
+      refreshHoveredRow.current = null;
+    };
+  }, [hoverable]);
+
+  useLayoutEffect(() => {
+    refreshHoveredRow.current?.();
+  }, [listQuery.data, viewTrash, bannerError, editingId, openTrashId]);
+
+  const banner = bannerError !== "" && (
+    <View style={{ paddingTop: 12 }}>
+      <StatusBanner theme={theme} text={bannerError} />
+    </View>
+  );
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <View ref={paneRef} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <TodosLiveSync queryKey={queryKey} />
       <ScrollView
+        key={viewTrash ? "trash" : "list"}
         style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingHorizontal: m.padX, paddingTop: m.padTop, paddingBottom: 96, flexGrow: 1 }}
+        contentContainerStyle={{ paddingHorizontal: m.padX, paddingTop: m.padTop, paddingBottom: viewTrash ? 24 : 96, flexGrow: 1 }}
       >
         <View style={{ width: "100%", maxWidth: m.maxWidth, alignSelf: "center", flexGrow: 1 }}>
-          <AddRow
-            theme={theme}
-            compact={layout.compact}
-            busy={addMutation.isPending}
-            onAdd={(input, reset) => addMutation.mutate({ ...input, reset })}
-          />
-          <Hairline theme={theme} />
-
-          {bannerError !== "" && (
-            <View style={{ paddingTop: 12 }}>
-              <StatusBanner theme={theme} text={bannerError} />
-            </View>
-          )}
-
-          {listQuery.isPending ? (
-            <LoadingState theme={theme} label="Loading to-dos…" />
-          ) : groups.length === 0 ? (
-            <EmptyState theme={theme} icon="CircleCheck" title="All done" hint="Nothing left on your list." />
-          ) : (
-            groups.map((group, groupIndex) => (
-              <View key={group.key}>
-                <SectionHeader
-                  theme={theme}
-                  first={groupIndex === 0}
-                  label={group.label}
-                  count={group.items.length}
-                  color={group.key === "overdue" ? theme.colors.statusDanger : undefined}
-                />
-                {group.items.map((item, index) => (
+          {viewTrash ? (
+            // Same layout as the Briefings Trash; rows carry their own 12pt inset.
+            <View style={{ marginHorizontal: -TRASH_ROW_PAD_X, flexGrow: 1 }}>
+              <TrashHeader
+                theme={theme}
+                backLabel="To-dos"
+                count={trash.length}
+                busy={emptyTrashMutation.isPending}
+                note="Deleted and completed to-dos are permanently removed after 30 days."
+                onBack={() => {
+                  setOpenTrashId(null);
+                  setViewTrash(false);
+                }}
+                onEmpty={() => emptyTrashMutation.mutate()}
+              />
+              {bannerError !== "" && (
+                <View style={{ paddingVertical: 8, paddingHorizontal: TRASH_ROW_PAD_X }}>
+                  <StatusBanner theme={theme} text={bannerError} />
+                </View>
+              )}
+              {listQuery.isPending ? (
+                <LoadingState theme={theme} label="Loading Trash…" />
+              ) : trash.length === 0 ? (
+                <EmptyState theme={theme} icon="Trash2" title="Trash is empty" hint="Deleted and completed to-dos stay here for 30 days." />
+              ) : (
+                trash.map((item) => (
                   <View key={item.id}>
-                    {index > 0 && <Hairline theme={theme} inset={TEXT_INSET} />}
-                    <TodoRow
-                      item={item}
-                      groupKey={group.key}
+                    <TrashRow
+                      nativeID={ROW_ID_PREFIX + item.id}
+                      title={item.title}
+                      secondary={trashSecondary(item)}
+                      deletedTime={formatBriefingTimeKst(item.trashedAt ?? item.doneAt ?? "")}
                       theme={theme}
                       compact={layout.compact}
-                      editing={editingId === item.id}
-                      busy={rowBusy}
-                      onDone={onDone}
-                      onEdit={onEdit}
-                      onCancelEdit={onCancelEdit}
-                      onSaveEdit={onSaveEdit}
+                      hoverable={hoverable}
+                      hovered={hoverable && item.id === hoveredId}
+                      selected={openTrashId === item.id}
+                      busy={trashBusy}
+                      onOpen={() => setOpenTrashId((current) => current === item.id ? null : item.id)}
+                      onRestore={() => onRestore(item.id)}
+                      onPurge={() => onPurge(item.id)}
                     />
+                    {openTrashId === item.id && (
+                      <View style={{ gap: 6, padding: TRASH_ROW_PAD_X }}>
+                        <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>{item.title}</Text>
+                        {item.note && <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{item.note}</Text>}
+                        {(item.due || item.doneAt) && (
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                            {trashSecondary({ ...item, note: null })}
+                          </Text>
+                        )}
+                      </View>
+                    )}
                   </View>
-                ))}
-              </View>
-            ))
-          )}
+                ))
+              )}
+            </View>
+          ) : (
+            <>
+              <AddRow
+                theme={theme}
+                compact={layout.compact}
+                busy={addMutation.isPending}
+                onAdd={(input, reset) => addMutation.mutate({ ...input, reset })}
+              />
+              <Hairline theme={theme} />
 
-          {done.length > 0 && (
-            <View style={{ marginTop: "auto", paddingTop: 12 }}>
-              <View style={{ ...row, justifyContent: "space-between" }}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: showDone }}
-                  onPress={() => setShowDone((open) => !open)}
-                  style={({ pressed }) => ({ ...row, gap: 6, paddingVertical: 8, opacity: pressed ? 0.6 : 1 })}
-                >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>Completed</Text>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{done.length}</Text>
-                  <Icon name={showDone ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
-                </Pressable>
-                <TextAction
-                  theme={theme}
-                  label={confirmClear ? `Delete ${done.length} completed?` : "Clear all"}
-                  color={confirmClear ? theme.colors.statusDanger : theme.colors.foregroundMuted}
-                  busy={clearDoneMutation.isPending}
-                  onPress={() => {
-                    if (!confirmClear) { setConfirmClear(true); return; }
-                    setConfirmClear(false);
-                    clearDoneMutation.mutate(done);
-                  }}
-                />
-              </View>
-              {showDone && done.map((item, index) => (
-                <View key={item.id}>
-                  {index > 0 && <Hairline theme={theme} inset={TEXT_INSET} />}
-                  <DoneRow
-                    item={item}
+              {banner}
+
+              {listQuery.isPending ? (
+                <LoadingState theme={theme} label="Loading to-dos…" />
+              ) : groups.length === 0 ? (
+                <EmptyState theme={theme} icon="CircleCheck" title="All done" hint="Nothing left on your list." />
+              ) : (
+                groups.map((group, groupIndex) => (
+                  <View key={group.key}>
+                    <SectionHeader
+                      theme={theme}
+                      first={groupIndex === 0}
+                      label={group.label}
+                      count={group.items.length}
+                      color={group.key === "overdue" ? theme.colors.statusDanger : undefined}
+                    />
+                    {group.items.map((item, index) => (
+                      <View key={item.id}>
+                        {index > 0 && <Hairline theme={theme} inset={TEXT_INSET} />}
+                        <TodoRow
+                          item={item}
+                          groupKey={group.key}
+                          theme={theme}
+                          compact={layout.compact}
+                          editing={editingId === item.id}
+                          hoverable={hoverable}
+                          hovered={hoverable && item.id === hoveredId}
+                          busy={rowBusy}
+                          actions={rowActions}
+                        />
+                      </View>
+                    ))}
+                  </View>
+                ))
+              )}
+
+              {!listQuery.isPending && (
+                <View style={{ marginTop: "auto", marginHorizontal: -TRASH_ROW_PAD_X }}>
+                  <TrashEntry
                     theme={theme}
                     compact={layout.compact}
-                    busy={undoMutation.isPending || deleteMutation.isPending || restoreMutation.isPending}
-                    onRestore={() => undoMutation.mutate(item.id)}
-                    onDelete={() => deleteMutation.mutate(item)}
+                    count={trash.length}
+                    spacing={groups.length > 0 ? 16 : 8}
+                    onPress={() => {
+                      clearUndo();
+                      setEditingId(null);
+                      setViewTrash(true);
+                    }}
                   />
                 </View>
-              ))}
-            </View>
+              )}
+            </>
           )}
         </View>
       </ScrollView>
 
-      {undo && (
+      {undo && !viewTrash && (
         <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: layout.compact ? 16 : 24, alignItems: "center", paddingHorizontal: m.padX }}>
           <View
             style={{
@@ -871,7 +973,7 @@ export function TodosScreen({ theme, host, layout }: PluginScreenProps) {
             <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 14 }}>
               {undo.label}
             </Text>
-            <TextAction theme={theme} label="Undo" busy={restoreMutation.isPending} onPress={() => restoreMutation.mutate(undo.items)} />
+            <TextAction theme={theme} label="Undo" busy={restoreMutation.isPending} onPress={() => restoreMutation.mutate(undo.id)} />
           </View>
         </View>
       )}

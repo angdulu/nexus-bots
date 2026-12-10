@@ -3,7 +3,10 @@ import { z } from "zod";
 
 export const TODOS_SCREEN_ID = "todos";
 export const TODO_STORE_VERSION = 1;
-export const TODO_DONE_RETENTION_DAYS = 30;
+/** Same auto-purge rule as the Briefings Trash (INBOX_TRASH_RETENTION_DAYS; a test keeps them equal). */
+export const TODO_TRASH_RETENTION_DAYS = 30;
+/** @deprecated Completed to-dos now live in Trash; kept for older imports. */
+export const TODO_DONE_RETENTION_DAYS = TODO_TRASH_RETENTION_DAYS;
 
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -30,9 +33,32 @@ export const todoSchema = z.object({
   note: noteSchema.nullable(),
   createdAt: z.string().min(1).max(64),
   doneAt: z.string().min(1).max(64).nullable(),
+  /** Set while the to-do is in Trash (deleted, or completed: then doneAt is set too). */
+  trashedAt: z.string().min(1).max(64).nullable().optional(),
   discordEventId: z.string().min(1).max(160).nullable().optional(),
 });
 export type Todo = z.infer<typeof todoSchema>;
+
+/** In Trash: deleted or completed. A legacy completed record (doneAt only) counts as trashed. */
+export function isTodoTrashed(item: Pick<Todo, "doneAt" | "trashedAt">): boolean {
+  return Boolean(item.trashedAt) || Boolean(item.doneAt);
+}
+
+export function sortOpenTodos<T extends Todo>(todos: readonly T[]): T[] {
+  return [...todos].sort((a, b) =>
+    (a.due || "9999").localeCompare(b.due || "9999")
+    || String(a.createdAt || "").localeCompare(String(b.createdAt || ""))
+    || String(a.id || "").localeCompare(String(b.id || "")),
+  );
+}
+
+/** Newest trashed first. */
+export function sortTrashedTodos<T extends Todo>(todos: readonly T[]): T[] {
+  return [...todos].sort((a, b) =>
+    String(b.trashedAt || b.doneAt || "").localeCompare(String(a.trashedAt || a.doneAt || ""))
+    || String(a.id || "").localeCompare(String(b.id || "")),
+  );
+}
 
 export const todosRpc = defineRpc({
   name: "todos",
@@ -44,12 +70,26 @@ export const todosRpc = defineRpc({
       due: dueDateSchema.nullable().optional(),
       note: noteSchema.nullable().optional(),
     }),
+    // Completes the to-do and moves it to Trash.
     z.object({ op: z.literal("done"), id: todoId }),
+    // Legacy alias of restore { id }.
     z.object({ op: z.literal("undo"), id: todoId }),
-    // Completed to-dos only: an open one may still have a live Discord event to clean up.
+    // Moves an open to-do to Trash. Repeating the request is safe.
+    z.object({ op: z.literal("trash"), id: todoId }),
+    // Legacy permanent delete, limited to completed to-dos.
     z.object({ op: z.literal("delete"), id: todoId }),
+    // Permanently deletes one item in Trash; open to-dos are left alone.
+    z.object({ op: z.literal("purge"), id: todoId }),
+    z.object({ op: z.literal("emptyTrash") }),
+    // Legacy bulk delete, limited to completed to-dos.
     z.object({ op: z.literal("clearDone") }),
-    z.object({ op: z.literal("restore"), items: z.array(todoSchema).min(1).max(200) }),
+    // { id }: puts a trashed to-do back on the list. { items }: legacy re-insert of
+    // permanently deleted records (they come back into Trash).
+    z.object({
+      op: z.literal("restore"),
+      id: todoId.optional(),
+      items: z.array(todoSchema).min(1).max(200).optional(),
+    }).refine((value) => Boolean(value.id) !== Boolean(value.items), "restore needs id or items"),
     z.object({
       op: z.literal("update"),
       id: todoId,
@@ -60,6 +100,8 @@ export const todosRpc = defineRpc({
   ]),
   output: z.object({
     todos: z.array(todoSchema).optional(),
+    trash: z.array(todoSchema).optional(),
+    /** @deprecated Completed entries only, for older clients. */
     done: z.array(todoSchema).optional(),
     todo: todoSchema.optional(),
     urgentCount: z.number().int().min(0).optional(),
@@ -174,7 +216,7 @@ export function countUrgentTodos(todos: readonly Todo[], nowMs = Date.now()): nu
   const today = kstDateString(nowMs);
   let count = 0;
   for (const item of todos) {
-    if (!item.doneAt && item.due && item.due <= today) count += 1;
+    if (!isTodoTrashed(item) && item.due && item.due <= today) count += 1;
   }
   return count;
 }
@@ -227,10 +269,58 @@ export function groupTodos(todos: readonly Todo[], nowMs = Date.now()): TodoGrou
     undated: [],
   };
   for (const item of todos) {
-    if (item.doneAt) continue;
+    if (isTodoTrashed(item)) continue;
     buckets[classifyTodoDue(item.due, nowMs)].push(item);
   }
   return TODO_GROUP_ORDER
     .filter((key) => buckets[key].length > 0)
     .map((key) => ({ key, label: TODO_GROUP_LABELS[key], items: buckets[key] }));
+}
+
+// ---- Optimistic Trash updates for the To-dos screen (mirrors the Briefings helpers) ----
+
+type TodosTrashSnapshot = { todos: Todo[]; trash: Todo[]; urgentCount: number };
+
+/** Moves an open to-do to Trash; `completed` also stamps doneAt (checkbox). */
+export function withTodoTrashed<T extends TodosTrashSnapshot>(
+  data: T,
+  id: string,
+  options: { completed?: boolean; at?: string } = {},
+): T {
+  const target = data.todos.find((item) => item.id === id);
+  if (!target) return data;
+  const at = options.at ?? new Date().toISOString();
+  const todos = data.todos.filter((item) => item.id !== id);
+  const trashed: Todo = { ...target, trashedAt: at, doneAt: options.completed ? at : target.doneAt ?? null };
+  return {
+    ...data,
+    todos,
+    trash: [trashed, ...data.trash.filter((item) => item.id !== id)],
+    urgentCount: countUrgentTodos(todos),
+  };
+}
+
+/** Puts a trashed to-do back on the list, open again. */
+export function withTodoRestored<T extends TodosTrashSnapshot>(data: T, id: string): T {
+  const target = data.trash.find((item) => item.id === id);
+  if (!target) return data;
+  const restored: Todo = { ...target, doneAt: null, trashedAt: null };
+  const todos = sortOpenTodos([restored, ...data.todos.filter((item) => item.id !== id)]);
+  return {
+    ...data,
+    todos,
+    trash: data.trash.filter((item) => item.id !== id),
+    urgentCount: countUrgentTodos(todos),
+  };
+}
+
+/** Permanent delete from Trash (never touches open to-dos). */
+export function withoutTrashedTodo<T extends TodosTrashSnapshot>(data: T, id: string): T {
+  if (!data.trash.some((item) => item.id === id)) return data;
+  return { ...data, trash: data.trash.filter((item) => item.id !== id) };
+}
+
+export function withEmptyTodoTrash<T extends TodosTrashSnapshot>(data: T): T {
+  if (data.trash.length === 0) return data;
+  return { ...data, trash: [] };
 }

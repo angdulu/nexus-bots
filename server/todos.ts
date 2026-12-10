@@ -1,25 +1,26 @@
 import { randomInt } from "node:crypto";
-import { watch as fsWatch, type FSWatcher } from "node:fs";
-import { mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { constants, watch as fsWatch, type FSWatcher } from "node:fs";
+import { copyFile, mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
   countUrgentTodos,
   isValidDateString,
-  TODO_DONE_RETENTION_DAYS,
+  sortOpenTodos,
+  sortTrashedTodos,
   TODO_STORE_VERSION,
+  TODO_TRASH_RETENTION_DAYS,
   type Todo,
 } from "../shared/todos.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const DONE_RETENTION_MS = TODO_DONE_RETENTION_DAYS * DAY_MS;
+const TRASH_RETENTION_MS = TODO_TRASH_RETENTION_DAYS * DAY_MS;
 const DEFAULT_LOCK_STALE_MS = 30 * 1000;
 const DEFAULT_LOCK_TIMEOUT_MS = 15 * 1000;
 const DEFAULT_LOCK_RETRY_MS = 25;
 const DEFAULT_WATCH_POLL_MS = 10 * 1000;
 const ID_LENGTH = 6;
 const ID_SPACE = 36 ** ID_LENGTH;
-const RECENT_DONE_LIMIT = 50;
 
 export type TodoAddInput = {
   title: string;
@@ -92,31 +93,46 @@ function normalizeNote(raw: string | null | undefined): string | null {
   return clean || null;
 }
 
-function sortOpenTodos(todos: readonly Todo[]): Todo[] {
-  return [...todos].sort((a, b) =>
-    (a.due || "9999").localeCompare(b.due || "9999")
-    || String(a.createdAt || "").localeCompare(String(b.createdAt || ""))
-    || String(a.id || "").localeCompare(String(b.id || "")),
-  );
+function trashedAtOf(item: { doneAt?: unknown; trashedAt?: unknown }): string | null {
+  if (typeof item.trashedAt === "string" && item.trashedAt) return item.trashedAt;
+  if (typeof item.doneAt === "string" && item.doneAt) return item.doneAt;
+  return null;
 }
 
-function sortDoneTodos(todos: readonly Todo[]): Todo[] {
-  return [...todos]
-    .sort((a, b) =>
-      String(b.doneAt || "").localeCompare(String(a.doneAt || ""))
-      || String(a.id || "").localeCompare(String(b.id || "")),
-    )
-    .slice(0, RECENT_DONE_LIMIT);
+function isStoredTrashed(item: StoredTodoRecord): boolean {
+  return trashedAtOf(item) !== null;
 }
 
-function pruneDone(todos: readonly StoredTodoRecord[], nowMs: number): StoredTodoRecord[] {
-  const cutoff = nowMs - DONE_RETENTION_MS;
-  return todos.filter((item) => {
-    if (!item.doneAt) return true;
-    const doneMs = Date.parse(item.doneAt);
-    if (!Number.isFinite(doneMs)) return true;
-    return doneMs >= cutoff;
-  });
+function isExpired(item: StoredTodoRecord, nowMs: number): boolean {
+  const at = item.trashedAt;
+  if (!at) return false;
+  const ms = Date.parse(at);
+  return Number.isFinite(ms) && ms < nowMs - TRASH_RETENTION_MS;
+}
+
+/**
+ * Legacy completed records (doneAt, no trashedAt) move to Trash as of now, so they get a full
+ * retention period there. Returns how many were stamped.
+ */
+function stampLegacyDone(todos: readonly StoredTodoRecord[], nowMs: number): number {
+  const at = new Date(nowMs).toISOString();
+  let stamped = 0;
+  for (const item of todos) {
+    if (item.doneAt && !item.trashedAt) {
+      item.trashedAt = at;
+      stamped += 1;
+    }
+  }
+  return stamped;
+}
+
+/** Purge Trash older than 30 days on writes. */
+function prepareForWrite(todos: readonly StoredTodoRecord[], nowMs: number): StoredTodoRecord[] {
+  return todos.filter((item) => !isExpired(item, nowMs));
+}
+
+function openPublic(todos: readonly StoredTodoRecord[]): Todo[] {
+  return todos.filter((item) => !isStoredTrashed(item)).map(toPublicTodo);
 }
 
 function toPublicTodo(item: StoredTodoRecord): Todo {
@@ -126,14 +142,15 @@ function toPublicTodo(item: StoredTodoRecord): Todo {
     due: typeof item.due === "string" && isValidDateString(item.due) ? item.due : null,
     note: typeof item.note === "string" && item.note.trim() ? item.note : null,
     createdAt: String(item.createdAt),
-    doneAt: typeof item.doneAt === "string" ? item.doneAt : null,
+    doneAt: typeof item.doneAt === "string" && item.doneAt ? item.doneAt : null,
+    trashedAt: trashedAtOf(item),
     discordEventId: typeof item.discordEventId === "string" && item.discordEventId ? item.discordEventId : null,
   };
 }
 
 function findMatchingTodo(todos: readonly StoredTodoRecord[], key: string, openOnly: boolean): StoredTodoRecord | undefined {
   return todos.find((item) => {
-    if (openOnly && item.doneAt) return false;
+    if (openOnly && isStoredTrashed(item)) return false;
     return item.id === key || (typeof item.discordEventId === "string" && item.discordEventId === key);
   });
 }
@@ -255,18 +272,36 @@ export function createTodoStore(file: string, options: TodoStoreOptions = {}) {
     lastKnownSig = await fileSignature().catch(() => null);
   }
 
+  // Call only while holding the shared file lock.
+  async function readMigratedStore() {
+    const store = await readStore();
+    const nowMs = now();
+    const migrated = stampLegacyDone(store.todos, nowMs);
+    if (!migrated) return { store, migrated, backup: null };
+    const backup = `${file}.bak-trash-${new Date(nowMs).toISOString().replace(/[:.]/g, "-")}`;
+    await copyFile(file, backup, constants.COPYFILE_EXCL);
+    await writeStoreAtomic(store.todos);
+    return { store, migrated, backup };
+  }
+
   return {
     file,
 
     async list() {
-      const store = await readStore();
-      const normalized = store.todos.map(toPublicTodo);
-      const openTodos = sortOpenTodos(normalized.filter((item) => !item.doneAt));
-      const doneTodos = sortDoneTodos(normalized.filter((item) => Boolean(item.doneAt)));
+      let store = await readStore();
+      if (store.todos.some((item) => item.doneAt && !item.trashedAt)) {
+        store = await withTodoLock(file, async () => (await readMigratedStore()).store, lockOpts);
+      }
+      const nowMs = now();
+      const live = store.todos.filter((item) => !isExpired(item, nowMs));
+      const openTodos = sortOpenTodos(openPublic(live));
+      const trash = sortTrashedTodos(live.filter(isStoredTrashed).map(toPublicTodo));
       return {
         todos: openTodos,
-        done: doneTodos,
-        urgentCount: countUrgentTodos(openTodos, now()),
+        trash,
+        // Older clients still show a Completed list.
+        done: trash.filter((item) => item.doneAt).sort((a, b) => b.doneAt!.localeCompare(a.doneAt!)),
+        urgentCount: countUrgentTodos(openTodos, nowMs),
       };
     },
 
@@ -275,124 +310,162 @@ export function createTodoStore(file: string, options: TodoStoreOptions = {}) {
       const due = normalizeDue(input.due);
       const note = normalizeNote(input.note);
       return await withTodoLock(file, async () => {
-        const store = await readStore();
+        const { store } = await readMigratedStore();
+        const nowMs = now();
         const existingIds = new Set(store.todos.map((item) => String(item.id)));
         const record: StoredTodoRecord = {
           id: generateId(existingIds),
           title,
           due,
           note,
-          createdAt: new Date(now()).toISOString(),
+          createdAt: new Date(nowMs).toISOString(),
           doneAt: null,
+          trashedAt: null,
           discordEventId: null,
         };
         store.todos.push(record);
-        await writeStoreAtomic(store.todos);
-        const openTodos = store.todos.map(toPublicTodo).filter((item) => !item.doneAt);
+        const kept = prepareForWrite(store.todos, nowMs);
+        await writeStoreAtomic(kept);
         return {
           todo: toPublicTodo(record),
-          urgentCount: countUrgentTodos(openTodos, now()),
+          urgentCount: countUrgentTodos(openPublic(kept), nowMs),
         };
       }, lockOpts);
     },
 
+    /** Completes an open to-do: it moves to Trash with doneAt and trashedAt set to now. */
     async done(id: string) {
       const key = String(id ?? "").trim();
       if (!key) throw new Error("INVALID_TODO_INPUT");
       return await withTodoLock(file, async () => {
-        const store = await readStore();
+        const { store } = await readMigratedStore();
         const target = findMatchingTodo(store.todos, key, true);
         if (!target) throw new Error("TODO_NOT_FOUND");
         const nowMs = now();
-        target.doneAt = new Date(nowMs).toISOString();
-        const pruned = pruneDone(store.todos, nowMs);
-        await writeStoreAtomic(pruned);
-        const openTodos = pruned.map(toPublicTodo).filter((item) => !item.doneAt);
+        const at = new Date(nowMs).toISOString();
+        target.doneAt = at;
+        target.trashedAt = at;
+        const kept = prepareForWrite(store.todos, nowMs);
+        await writeStoreAtomic(kept);
         return {
           todo: toPublicTodo(target),
-          urgentCount: countUrgentTodos(openTodos, nowMs),
+          urgentCount: countUrgentTodos(openPublic(kept), nowMs),
         };
       }, lockOpts);
     },
 
-    async undo(id: string) {
+    /** Moves an open to-do to Trash (not completed). No-op when it is already there. */
+    async trash(id: string) {
       const key = String(id ?? "").trim();
       if (!key) throw new Error("INVALID_TODO_INPUT");
       return await withTodoLock(file, async () => {
-        const store = await readStore();
-        const target = findMatchingTodo(store.todos, key, false);
+        const { store } = await readMigratedStore();
+        const nowMs = now();
+        const target = findMatchingTodo(prepareForWrite(store.todos, nowMs), key, false);
         if (!target) throw new Error("TODO_NOT_FOUND");
-        const changed = Boolean(target.doneAt);
-        if (changed) {
-          target.doneAt = null;
-          await writeStoreAtomic(store.todos);
-        }
-        const openTodos = store.todos.map(toPublicTodo).filter((item) => !item.doneAt);
+        const changed = !isStoredTrashed(target);
+        if (changed) target.trashedAt = new Date(nowMs).toISOString();
+        const kept = changed ? prepareForWrite(store.todos, nowMs) : store.todos;
+        if (changed) await writeStoreAtomic(kept);
         return {
           todo: toPublicTodo(target),
-          urgentCount: countUrgentTodos(openTodos, now()),
+          urgentCount: countUrgentTodos(openPublic(kept), nowMs),
           changed,
         };
       }, lockOpts);
     },
 
-    /**
-     * Removes one completed entry from the shared file (the CLI and nightly read the same format;
-     * a removed entry is simply absent). Open to-dos are refused with TODO_NOT_DONE.
-     */
-    async remove(id: string) {
+    /** Puts a trashed (deleted or completed) to-do back on the list. */
+    async restoreFromTrash(id: string) {
       const key = String(id ?? "").trim();
       if (!key) throw new Error("INVALID_TODO_INPUT");
       return await withTodoLock(file, async () => {
-        const store = await readStore();
-        const target = findMatchingTodo(store.todos, key, false);
+        const { store } = await readMigratedStore();
+        const nowMs = now();
+        const target = findMatchingTodo(prepareForWrite(store.todos, nowMs), key, false);
         if (!target) throw new Error("TODO_NOT_FOUND");
-        if (!target.doneAt) throw new Error("TODO_NOT_DONE");
-        const kept = store.todos.filter((item) => item !== target);
-        await writeStoreAtomic(kept);
-        const openTodos = kept.map(toPublicTodo).filter((item) => !item.doneAt);
-        return { removed: 1, urgentCount: countUrgentTodos(openTodos, now()) };
+        const changed = isStoredTrashed(target);
+        if (changed) {
+          target.doneAt = null;
+          target.trashedAt = null;
+        }
+        const kept = changed ? prepareForWrite(store.todos, nowMs) : store.todos;
+        if (changed) await writeStoreAtomic(kept);
+        return {
+          todo: toPublicTodo(target),
+          urgentCount: countUrgentTodos(openPublic(kept), nowMs),
+          changed,
+        };
       }, lockOpts);
     },
 
-    /** Removes every completed entry. Writes only when there was one. */
-    async clearDone() {
+    /** Permanently deletes one entry in Trash. Open or missing entries are a no-op. */
+    async purge(id: string, completedOnly = false) {
+      const key = String(id ?? "").trim();
+      if (!key) throw new Error("INVALID_TODO_INPUT");
       return await withTodoLock(file, async () => {
-        const store = await readStore();
-        const kept = store.todos.filter((item) => !item.doneAt);
-        const removed = store.todos.length - kept.length;
-        if (removed > 0) await writeStoreAtomic(kept);
-        const openTodos = kept.map(toPublicTodo);
-        return { removed, urgentCount: countUrgentTodos(openTodos, now()) };
+        const { store } = await readMigratedStore();
+        const nowMs = now();
+        const target = findMatchingTodo(prepareForWrite(store.todos, nowMs), key, false);
+        if (completedOnly) {
+          if (!target) throw new Error("TODO_NOT_FOUND");
+          if (!target.doneAt) throw new Error("TODO_NOT_DONE");
+        }
+        if (!target || !isStoredTrashed(target)) {
+          return { removed: 0, urgentCount: countUrgentTodos(openPublic(store.todos), nowMs) };
+        }
+        const kept = prepareForWrite(store.todos.filter((item) => item !== target), nowMs);
+        await writeStoreAtomic(kept);
+        return { removed: 1, urgentCount: countUrgentTodos(openPublic(kept), nowMs) };
       }, lockOpts);
     },
 
-    /** Re-inserts deleted completed entries under the file lock (for delete undo). */
+    /** Permanently deletes everything in Trash. Writes only when there was something. */
+    async emptyTrash(completedOnly = false) {
+      return await withTodoLock(file, async () => {
+        const { store } = await readMigratedStore();
+        const nowMs = now();
+        const live = prepareForWrite(store.todos, nowMs);
+        const kept = live.filter((item) => completedOnly ? !item.doneAt : !isStoredTrashed(item));
+        const removed = live.length - kept.length;
+        if (removed > 0) await writeStoreAtomic(kept);
+        return { removed, urgentCount: countUrgentTodos(openPublic(kept), nowMs) };
+      }, lockOpts);
+    },
+
+    /**
+     * Legacy undo of a permanent delete: re-inserts records under the file lock. They come back
+     * into Trash (keeping their trashedAt/doneAt, or stamped now); open records come back open.
+     */
     async restore(items: readonly Todo[]) {
       return await withTodoLock(file, async () => {
-        const store = await readStore();
+        const { store } = await readMigratedStore();
+        const nowMs = now();
         const existingIds = new Set(store.todos.map((item) => String(item.id)));
-        const fallbackDoneAt = new Date(now()).toISOString();
+        const fallback = new Date(nowMs).toISOString();
         let restored = 0;
         for (const item of items) {
           const id = String(item.id ?? "").trim();
           if (!id || existingIds.has(id)) continue;
+          const doneAt = typeof item.doneAt === "string" && item.doneAt ? item.doneAt : null;
+          const trashedAt = typeof item.trashedAt === "string" && item.trashedAt ? item.trashedAt : doneAt ? fallback : null;
           const record: StoredTodoRecord = {
             id,
             title: normalizeTitle(item.title),
             due: normalizeDue(item.due),
             note: normalizeNote(item.note),
-            createdAt: typeof item.createdAt === "string" && item.createdAt ? item.createdAt : fallbackDoneAt,
-            doneAt: typeof item.doneAt === "string" && item.doneAt ? item.doneAt : fallbackDoneAt,
+            createdAt: typeof item.createdAt === "string" && item.createdAt ? item.createdAt : fallback,
+            doneAt,
+            trashedAt,
             discordEventId: typeof item.discordEventId === "string" && item.discordEventId ? item.discordEventId : null,
           };
           store.todos.push(record);
           existingIds.add(id);
           restored += 1;
         }
-        if (restored > 0) await writeStoreAtomic(store.todos);
-        const openTodos = store.todos.map(toPublicTodo).filter((item) => !item.doneAt);
-        return { restored, urgentCount: countUrgentTodos(openTodos, now()) };
+        const kept = restored > 0 ? prepareForWrite(store.todos, nowMs) : store.todos;
+        if (restored > 0) await writeStoreAtomic(kept);
+        return { restored, urgentCount: countUrgentTodos(openPublic(kept), nowMs) };
       }, lockOpts);
     },
 
@@ -403,18 +476,30 @@ export function createTodoStore(file: string, options: TodoStoreOptions = {}) {
       const nextDue = patch.due !== undefined ? normalizeDue(patch.due) : undefined;
       const nextNote = patch.note !== undefined ? normalizeNote(patch.note) : undefined;
       return await withTodoLock(file, async () => {
-        const store = await readStore();
-        const target = findMatchingTodo(store.todos, key, false);
+        const { store } = await readMigratedStore();
+        const nowMs = now();
+        const target = findMatchingTodo(prepareForWrite(store.todos, nowMs), key, false);
         if (!target) throw new Error("TODO_NOT_FOUND");
         if (nextTitle !== undefined) target.title = nextTitle;
         if (nextDue !== undefined) target.due = nextDue;
         if (nextNote !== undefined) target.note = nextNote;
-        await writeStoreAtomic(store.todos);
-        const openTodos = store.todos.map(toPublicTodo).filter((item) => !item.doneAt);
+        const kept = prepareForWrite(store.todos, nowMs);
+        await writeStoreAtomic(kept);
         return {
           todo: toPublicTodo(target),
-          urgentCount: countUrgentTodos(openTodos, now()),
+          urgentCount: countUrgentTodos(openPublic(kept), nowMs),
         };
+      }, lockOpts);
+    },
+
+    /**
+     * One-time move of legacy completed to-dos into Trash (trashedAt = now). Copies the file to
+     * `<file>.bak-trash-<timestamp>` first and writes only when something needs migrating.
+     */
+    async migrateLegacyDone() {
+      return await withTodoLock(file, async () => {
+        const { migrated, backup } = await readMigratedStore();
+        return { migrated, backup };
       }, lockOpts);
     },
 

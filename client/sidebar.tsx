@@ -17,7 +17,7 @@ import { mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSettings, errorMessages } from "./settings";
-import { todosQueryKey, type TodosData } from "./todos";
+import { todosDataFromList, todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
 import { blockClicksWhile, claimPopoverAnchor, contextMenuProps, listenDragCancel, readElementHeight, setDocumentDragLock } from "./web";
@@ -643,8 +643,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     queryFn: async () => {
       const res = await callTodos({ op: "list" });
       if (res.error) throw new Error(res.error);
-      const todos = res.todos ?? [];
-      return { todos, done: res.done ?? [], urgentCount: res.urgentCount ?? countUrgentTodos(todos) };
+      return todosDataFromList(res);
     },
   });
 

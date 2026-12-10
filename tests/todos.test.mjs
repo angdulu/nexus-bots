@@ -47,7 +47,7 @@ test("missing to-do file returns empty list without creating file or directory",
   try {
     const store = createTodoStore(file);
     const out = await store.list();
-    assert.deepEqual(out, { todos: [], done: [], urgentCount: 0 });
+    assert.deepEqual(out, { todos: [], trash: [], done: [], urgentCount: 0 });
     assert.equal(await exists(nestedDir), false);
     assert.equal(await exists(file), false);
   } finally {
@@ -74,11 +74,11 @@ test("unknown future version is refused as read-only error and never overwritten
   }
 });
 
-test("round-trips CLI-format todos.json, sorts open items, preserves discordEventId, and prunes done > 30 days", async () => {
+test("round-trips CLI-format todos.json, sorts open items, preserves discordEventId, and backs up legacy completions before starting retention", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-todo-cli-"));
   const file = join(dir, "todos.json");
   // 2026-12-08 10:00 KST
-  const nowMs = Date.parse("2026-12-08T01:00:00.000Z");
+  let nowMs = Date.parse("2026-12-08T01:00:00.000Z");
   const cliDoc = {
     version: 1,
     todos: [
@@ -133,12 +133,17 @@ test("round-trips CLI-format todos.json, sorts open items, preserves discordEven
 
   try {
     const store = createTodoStore(file, { now: () => nowMs });
+    const migration = await store.migrateLegacyDone();
+    assert.equal(migration.migrated, 2);
+    assert.deepEqual(JSON.parse(await readFile(migration.backup, "utf8")), cliDoc);
+    assert.deepEqual(await store.migrateLegacyDone(), { migrated: 0, backup: null });
     const initial = await store.list();
     assert.deepEqual(initial.todos.map((t) => t.id), ["ovd001", "a3f9k2", "zzz999"]);
     assert.equal(initial.urgentCount, 2); // ovd001 (overdue) + a3f9k2 (today)
     assert.equal(initial.done.length, 2);
 
-    // Completing a3f9k2 preserves discordEventId and prunes old001 (> 30 days) while keeping rec001.
+    assert.ok(initial.trash.every((item) => item.trashedAt === new Date(nowMs).toISOString()));
+    // Retention uses the new Trash date, even for very old completed entries.
     const doneRes = await store.done("a3f9k2");
     assert.equal(doneRes.todo.discordEventId, "1234567890123456789");
     assert.equal(doneRes.todo.doneAt, new Date(nowMs).toISOString());
@@ -146,11 +151,17 @@ test("round-trips CLI-format todos.json, sorts open items, preserves discordEven
 
     const disk = JSON.parse(await readFile(file, "utf8"));
     assert.equal(disk.version, 1);
-    assert.equal(disk.todos.some((t) => t.id === "old001"), false);
+    assert.equal(disk.todos.some((t) => t.id === "old001"), true);
     assert.equal(disk.todos.some((t) => t.id === "rec001"), true);
     const saved = disk.todos.find((t) => t.id === "a3f9k2");
     assert.equal(saved.discordEventId, "1234567890123456789");
     assert.equal(saved.doneAt, new Date(nowMs).toISOString());
+    assert.equal(saved.trashedAt, saved.doneAt);
+    nowMs += 31 * 24 * 60 * 60 * 1000;
+    assert.deepEqual((await store.list()).trash, []);
+    await assert.rejects(store.restoreFromTrash("old001"), /TODO_NOT_FOUND/);
+    await store.add({ title: "After retention" });
+    assert.equal(JSON.parse(await readFile(file, "utf8")).todos.some((t) => t.id === "old001"), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -418,6 +429,24 @@ test("delete removes one completed entry and clearDone removes all of them, keep
     const listed = await run({ op: "list" });
     assert.deepEqual(listed.done, []);
     assert.deepEqual(listed.todos.map((item) => item.id), ["open01"]);
+
+    const trashed = await run({ op: "trash", id: "open01" });
+    assert.equal(trashed.todo.doneAt, null);
+    assert.equal(trashed.todo.trashedAt, new Date(clock).toISOString());
+    await run({ op: "trash", id: "open01" });
+    assert.equal(changes, 3, "retrying soft delete leaves the item in Trash");
+    const trashList = await run({ op: "list" });
+    assert.deepEqual(trashList.done, []);
+    assert.deepEqual(trashList.trash.map((item) => item.id), ["open01"]);
+    assert.equal((await run({ op: "clearDone" })).removed, 0);
+    assert.equal((await run({ op: "restore", id: "open01" })).todo.trashedAt, null);
+    assert.equal((await run({ op: "purge", id: "open01" })).removed, 0);
+    await run({ op: "trash", id: "open01" });
+    assert.equal((await run({ op: "purge", id: "open01" })).removed, 1);
+    const added = await run({ op: "add", title: "Temporary" });
+    await run({ op: "done", id: added.todo.id });
+    assert.equal((await run({ op: "emptyTrash" })).removed, 1);
+    assert.deepEqual((await run({ op: "list" })).trash, []);
     unsubscribe();
   } finally {
     service.dispose();

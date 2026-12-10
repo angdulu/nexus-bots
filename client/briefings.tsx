@@ -29,6 +29,7 @@ import {
   type Theme,
 } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
+import { TRASH_ROW_PAD_X, TRASH_ROW_RADIUS, TrashEntry, TrashHeader, TrashRow } from "./trash";
 import { trackRowUnderPointer } from "./web";
 
 export type BriefingsData = {
@@ -45,8 +46,8 @@ export function briefingsQueryKey(hostId: string) {
 // pressed and selected surface2, radius 8, headings 14 medium muted inset 12 with 8 below.
 // Mac/web shows list and detail side by side like Mail; compact layouts push to the detail.
 const LIST_PANE_WIDTH = 360;
-const ROW_RADIUS = 8;
-const ROW_PAD_X = 12;
+const ROW_RADIUS = TRASH_ROW_RADIUS;
+const ROW_PAD_X = TRASH_ROW_PAD_X;
 const ROW_ID_PREFIX = "nexus-bots-briefing-row-";
 
 type BriefingActions = {
@@ -119,7 +120,7 @@ const BriefingRow = memo(function BriefingRow({ item, theme, compact, hovered, s
   );
 });
 
-const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, hovered, selected, busy, actions }: {
+const BriefingTrashRow = memo(function BriefingTrashRow({ item, theme, compact, hoverable, hovered, selected, busy, actions }: {
   item: Briefing;
   theme: Theme;
   compact: boolean;
@@ -129,73 +130,23 @@ const TrashRow = memo(function TrashRow({ item, theme, compact, hoverable, hover
   busy: boolean;
   actions: BriefingActions;
 }) {
-  const showActions = !hoverable || hovered;
-  const deletedTime = formatBriefingTimeKst(item.deletedAt ?? item.ts);
   const preview = briefingPreview(item.body);
-  const secondary = `${item.channel ? `#${item.channel}${preview ? " · " : ""}` : ""}${preview}`;
   return (
-    <View
+    <TrashRow
       nativeID={ROW_ID_PREFIX + item.id}
-      style={{
-        borderRadius: ROW_RADIUS,
-        marginBottom: compact ? 4 : 2,
-        backgroundColor: selected ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
-      }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        accessibilityLabel={`${item.title}${deletedTime ? `, deleted ${deletedTime}` : ""}`}
-        onPress={() => actions.onOpen(item.id)}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "flex-start",
-          gap: 8,
-          paddingVertical: 8,
-          paddingHorizontal: ROW_PAD_X,
-          borderRadius: ROW_RADIUS,
-          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-        })}
-      >
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ ...row, gap: 8, paddingRight: showActions ? (compact ? 72 : 56) : 0 }}>
-            <Text
-              numberOfLines={1}
-              style={{ flex: 1, color: theme.colors.foreground, fontSize: 14, lineHeight: 20, fontWeight: "400" }}
-            >
-              {item.title}
-            </Text>
-            {deletedTime && !showActions ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{deletedTime}</Text>
-            ) : null}
-          </View>
-          {secondary ? (
-            <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 }}>{secondary}</Text>
-          ) : null}
-        </View>
-      </Pressable>
-      {showActions && (
-        <View style={{ ...row, gap: 2, position: "absolute", top: compact ? 4 : 6, right: 8 }}>
-          <RowIconButton
-            theme={theme}
-            compact={compact}
-            icon="RotateCcw"
-            label={`Restore ${item.title}`}
-            disabled={busy}
-            onPress={() => actions.onRestore(item.id)}
-          />
-          <RowIconButton
-            theme={theme}
-            compact={compact}
-            icon="Trash2"
-            label={`Delete permanently ${item.title}`}
-            color={theme.colors.statusDanger}
-            disabled={busy}
-            onPress={() => actions.onPurge(item.id)}
-          />
-        </View>
-      )}
-    </View>
+      title={item.title}
+      secondary={`${item.channel ? `#${item.channel}${preview ? " · " : ""}` : ""}${preview}`}
+      deletedTime={formatBriefingTimeKst(item.deletedAt ?? item.ts)}
+      theme={theme}
+      compact={compact}
+      hoverable={hoverable}
+      hovered={hovered}
+      selected={selected}
+      busy={busy}
+      onOpen={() => actions.onOpen(item.id)}
+      onRestore={() => actions.onRestore(item.id)}
+      onPurge={() => actions.onPurge(item.id)}
+    />
   );
 });
 
@@ -269,17 +220,10 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
   const [viewTrash, setViewTrash] = useState(false);
   const [openId, setOpenId] = useState<string | null>(targetId || null);
   const [actionError, setActionError] = useState("");
-  const [confirmEmpty, setConfirmEmpty] = useState(false);
   const autoReadRef = useRef("");
   const listPaneRef = useRef<View>(null);
   const refreshHoveredRow = useRef<(() => void) | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!confirmEmpty) return;
-    const timer = setTimeout(() => setConfirmEmpty(false), 3000);
-    return () => clearTimeout(timer);
-  }, [confirmEmpty]);
 
   const listQuery = useQuery<BriefingsData>({
     queryKey,
@@ -509,38 +453,18 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
       <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", flexGrow: 1 }}>
         {viewTrash ? (
           <>
-            <View style={{ ...row, justifyContent: "space-between", minHeight: 32, paddingHorizontal: ROW_PAD_X }}>
-              <View style={{ marginLeft: -4 }}>
-                <TextAction
-                  theme={theme}
-                  icon="ChevronLeft"
-                  label="Briefings"
-                  color={theme.colors.foregroundMuted}
-                  onPress={() => {
-                    setConfirmEmpty(false);
-                    setOpenId(null);
-                    setViewTrash(false);
-                  }}
-                />
-              </View>
-              {trash.length > 0 && (
-                <TextAction
-                  theme={theme}
-                  label={confirmEmpty ? `Empty ${trash.length} in Trash?` : "Empty Trash"}
-                  color={confirmEmpty ? theme.colors.statusDanger : theme.colors.foregroundMuted}
-                  busy={emptyTrashMutation.isPending}
-                  onPress={() => {
-                    if (!confirmEmpty) { setConfirmEmpty(true); return; }
-                    setConfirmEmpty(false);
-                    emptyTrashMutation.mutate();
-                  }}
-                />
-              )}
-            </View>
-
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingHorizontal: ROW_PAD_X, paddingTop: 4, paddingBottom: 10 }}>
-              Deleted briefings are permanently removed after 30 days.
-            </Text>
+            <TrashHeader
+              theme={theme}
+              backLabel="Briefings"
+              count={trash.length}
+              busy={emptyTrashMutation.isPending}
+              note="Deleted briefings are permanently removed after 30 days."
+              onBack={() => {
+                setOpenId(null);
+                setViewTrash(false);
+              }}
+              onEmpty={() => emptyTrashMutation.mutate()}
+            />
 
             {errorText !== "" && (
               <View style={{ paddingVertical: 8 }}>
@@ -554,7 +478,7 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
               <EmptyState theme={theme} icon="Trash2" title="Trash is empty" hint="Deleted briefings stay here for 30 days." />
             ) : (
               trash.map((item) => (
-                <TrashRow
+                <BriefingTrashRow
                   key={item.id}
                   item={item}
                   theme={theme}
@@ -628,41 +552,16 @@ export function BriefingsScreen({ theme, host, layout, params }: PluginScreenPro
             )}
 
             {!listQuery.isPending && (
-              <View style={{ marginTop: "auto", paddingTop: items.length > 0 ? 16 : 8 }}>
-                <View style={{ marginBottom: 8 }}>
-                  <Hairline theme={theme} />
-                </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={trash.length > 0 ? `Trash, ${trash.length}` : "Trash"}
-                  onPress={() => {
-                    setConfirmEmpty(false);
-                    setOpenId(null);
-                    setViewTrash(true);
-                  }}
-                  style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
-                    ...row,
-                    justifyContent: "space-between",
-                    minHeight: layout.compact ? 44 : 36,
-                    paddingHorizontal: ROW_PAD_X,
-                    borderRadius: ROW_RADIUS,
-                    backgroundColor: pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
-                  })}
-                >
-                  <View style={{ ...row, gap: 8 }}>
-                    <Icon name="Trash2" size={15} color={theme.colors.foregroundMuted} />
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>Trash</Text>
-                  </View>
-                  <View style={{ ...row, gap: 6 }}>
-                    {trash.length > 0 && (
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
-                        {trash.length}
-                      </Text>
-                    )}
-                    <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
-                  </View>
-                </Pressable>
-              </View>
+              <TrashEntry
+                theme={theme}
+                compact={layout.compact}
+                count={trash.length}
+                spacing={items.length > 0 ? 16 : 8}
+                onPress={() => {
+                  setOpenId(null);
+                  setViewTrash(true);
+                }}
+              />
             )}
           </>
         )}

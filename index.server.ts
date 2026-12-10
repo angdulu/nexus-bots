@@ -401,22 +401,34 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           return result;
         }
         case "undo": {
-          const { todo, urgentCount, changed } = await todoStore.undo(input.id);
+          const { todo, urgentCount, changed } = await todoStore.restoreFromTrash(input.id);
+          if (changed) notifyTodos();
+          return { todo, urgentCount, restored: changed ? 1 : 0 };
+        }
+        case "trash": {
+          const { todo, urgentCount, changed } = await todoStore.trash(input.id);
           if (changed) notifyTodos();
           return { todo, urgentCount };
         }
-        case "delete": {
-          const result = await todoStore.remove(input.id);
-          notifyTodos();
+        case "delete":
+        case "purge": {
+          const result = await todoStore.purge(input.id, input.op === "delete");
+          if (result.removed > 0) notifyTodos();
           return result;
         }
+        case "emptyTrash":
         case "clearDone": {
-          const result = await todoStore.clearDone();
+          const result = await todoStore.emptyTrash(input.op === "clearDone");
           if (result.removed > 0) notifyTodos();
           return result;
         }
         case "restore": {
-          const result = await todoStore.restore(input.items);
+          if (input.id) {
+            const { todo, urgentCount, changed } = await todoStore.restoreFromTrash(input.id);
+            if (changed) notifyTodos();
+            return { todo, urgentCount, restored: changed ? 1 : 0 };
+          }
+          const result = await todoStore.restore(input.items ?? []);
           if (result.restored > 0) notifyTodos();
           return result;
         }
@@ -532,6 +544,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     handleReloadIdleBots,
     handleBriefings,
     handleTodos,
+    migrateTodos: () => todoStore.migrateLegacyDone(),
     handleNotify,
     handleAgentOpenBefore,
     handleAgentArchiveAfter,
@@ -579,6 +592,13 @@ export default function contribute(server: PluginServerContext) {
   const service = createBotService(dataPath, {
     botsDir: resolveBotsDir(),
     legacyPetsFile: join(root, "pets.json"),
+  });
+
+  // Completed to-dos used to stay in a Completed list; they now live in Trash.
+  void service.migrateTodos().then(({ migrated, backup }) => {
+    if (migrated > 0) console.log(`To-dos: moved ${migrated} completed to Trash (backup ${backup})`);
+  }).catch((error) => {
+    console.error("To-dos migration:", error instanceof Error ? error.message : error);
   });
 
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
