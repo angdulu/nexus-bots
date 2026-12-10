@@ -60,6 +60,7 @@ function createRolloverMockPaseo({
     listAgentsCalls: [],
     createdAgents: [],
     archivedAgents: [],
+    detachedAgents: [],
     runCalls: [],
     sendCalls: [],
     reloadCalls: [],
@@ -161,6 +162,14 @@ function createRolloverMockPaseo({
         if (cur) cur.archivedAt = new Date().toISOString();
         state.archivedAgents.push(id);
         return { archivedAt: cur?.archivedAt ?? null };
+      },
+      async detach() {
+        const cur = state.agents.find((a) => a.id === id);
+        if (cur) {
+          cur.parentAgentId = null;
+          delete cur.labels?.["paseo.parent-agent-id"];
+        }
+        state.detachedAgents.push(id);
       },
       async reload() {
         state.reloadCalls.push(id);
@@ -1380,6 +1389,29 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     await service.handleAgentTurnAfter(completed, paseo);
     assert.deepEqual(state.archivedAgents, [oldId]);
     assert.equal(state.runCalls.length, 1);
+
+    // The running worker is detached before the archive, so it survives the rollover.
+    assert.deepEqual(state.detachedAgents, ["busy-child"]);
+    const child = state.agents.find((agent) => agent.id === "busy-child");
+    assert.equal(child.parentAgentId, null);
+    assert.equal(child.archivedAt, null);
+
+    // Its finish is relayed to the bot's new session.
+    const newId = state.createdAgents[1].agent.id;
+    state.timelines["busy-child"] = [
+      { seqStart: 1, turnId: "child-turn", item: { type: "assistant_message", text: "Polish batch done." } },
+    ];
+    const sendsBefore = state.sendCalls.length;
+    await service.handleAgentTurnAfter({
+      agent: { id: "busy-child", title: "Polish", parentAgentId: null, background: false, metadata: child.metadata },
+      turnId: "child-turn",
+      outcome: { kind: "completed" },
+    }, paseo);
+    const relayed = state.sendCalls.slice(sendsBefore);
+    assert.equal(relayed.length, 1);
+    assert.equal(relayed[0].agentId, newId);
+    assert.match(relayed[0].prompt, /Agent busy-child \(Polish\) finished\./);
+    assert.match(relayed[0].prompt, /Polish batch done\./);
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });

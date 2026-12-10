@@ -32,6 +32,7 @@ export const LARGE_WINDOW_CAP_TOKENS = 200_000;
 export const ROLLOVER_HARD_CEILING_RATIO = 0.90;
 export const LARGE_WINDOW_HARD_CEILING_TOKENS = 230_000;
 export const RECENT_CHILD_ACTIVITY_MS = 30 * 60 * 1000;
+const HANDOVER_MESSAGE_LIMIT = 4_000;
 
 export const DEFAULT_ROLLOVER_DEBOUNCE_MS = 5_000;
 export const DEFAULT_ROLLOVER_COOLDOWN_MS = 30 * 60 * 1000;
@@ -255,6 +256,8 @@ export function createRolloverController(deps: {
   const cooldownUntil = new Map<string, number>();
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingArchives = new Map<string, StoredBot>();
+  // Child agent id -> bot id, for workers detached from a rolled-over session.
+  const handedOverChildren = new Map<string, string>();
 
   function clearDebounceTimer(botId: string): void {
     const timer = pendingTimers.get(botId);
@@ -291,7 +294,80 @@ export function createRolloverController(deps: {
       return null;
     }
     pendingArchives.delete(agentId);
+    return archiveOldSession(paseo, bot, agentId);
+  }
+
+  async function archiveOldSession(paseo: PaseoClient, bot: StoredBot, agentId: string): Promise<string | null> {
+    await handOverChildren(paseo, bot, agentId).catch((error) => {
+      console.error(`Bots rollover handover (${bot.slug}):`, error instanceof Error ? error.message : error);
+    });
     return archiveNativeBotAgent(paseo, bot, agentId);
+  }
+
+  // Paseo archives labeled children together with their parent. Detach the workers
+  // that are still busy so they survive the rollover; their finishes are relayed to
+  // the bot's new session in handleAgentTurnAfter.
+  async function handOverChildren(paseo: PaseoClient, bot: StoredBot, parentAgentId: string): Promise<void> {
+    let cursor: string | undefined;
+    do {
+      const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
+      for (const { agent } of page.entries) {
+        if (agent.archivedAt) continue;
+        const extra = agent as typeof agent & { parentAgentId?: string | null; pendingPermissions?: readonly unknown[] };
+        const isChild = extra.parentAgentId === parentAgentId || agent.labels?.["paseo.parent-agent-id"] === parentAgentId;
+        if (!isChild) continue;
+        const busy = agent.status === "running" || agent.status === "initializing" || (extra.pendingPermissions?.length ?? 0) > 0;
+        if (!busy) continue;
+        try {
+          await paseo.agents.ref(agent.id).detach();
+        } catch (error) {
+          console.error(`Bots rollover detach (${bot.slug}, ${agent.id}):`, error instanceof Error ? error.message : error);
+          continue;
+        }
+        handedOverChildren.set(agent.id, bot.id);
+      }
+      cursor = page.pageInfo?.nextCursor ?? undefined;
+    } while (cursor);
+  }
+
+  async function relayHandedOverTurn(
+    paseo: PaseoClient,
+    botId: string,
+    event: PluginHookEvents["agent.turn.after"],
+  ): Promise<void> {
+    const store = await deps.storeReady;
+    const bot = await store.get(botId).catch(() => undefined);
+    if (!bot?.agentId || bot.agentId === event.agent.id) return;
+
+    const outcome = event.outcome;
+    const status = outcome.kind === "completed" ? "finished"
+      : outcome.kind === "failed" ? `errored: ${outcome.error.message}`
+      : `was canceled: ${outcome.reason}`;
+    const title = event.agent.title ?? event.agent.id;
+    const sections = [
+      `Agent ${event.agent.id} (${title}) ${status}.`,
+      "It was started by your previous session and handed over at rollover.",
+    ];
+
+    let lastText = "";
+    try {
+      const page = await paseo.agents.ref(event.agent.id).timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
+      const entries = (page?.entries ?? []) as readonly RawTimelineEntry[];
+      lastText = entries
+        .filter((entry) => entry.turnId === event.turnId && entry.item?.type === "assistant_message")
+        .at(-1)?.item?.text?.trim() ?? "";
+    } catch {
+      // The status line alone still tells the bot to check the agent.
+    }
+    if (lastText.length > HANDOVER_MESSAGE_LIMIT) {
+      lastText = `${lastText.slice(0, HANDOVER_MESSAGE_LIMIT)}\n[truncated; use get_agent_activity for the full response]`;
+    }
+    if (lastText) sections.push(`<agent-response>\n${lastText}\n</agent-response>`);
+
+    await paseo.agents.ref(bot.agentId).send(sections.join("\n\n"), {
+      messageId: `nexus-bots:handover:${event.agent.id}:${event.turnId ?? randomUUID()}`,
+      activeTurnBehavior: "steer",
+    });
   }
 
   async function checkReadiness(
@@ -575,7 +651,7 @@ export function createRolloverController(deps: {
       cooldownUntil.delete(bot.id);
       deps.notify();
 
-      const archive = readiness.atHardCeiling ? archiveAfterQueue : archiveNativeBotAgent;
+      const archive = readiness.atHardCeiling ? archiveAfterQueue : archiveOldSession;
       const archivedAgentId = await archive(paseo, bot, oldAgentId).catch((error) => {
         console.error(`Bots rollover archive (${bot.slug}):`, error instanceof Error ? error.message : error);
         return null;
@@ -615,6 +691,13 @@ export function createRolloverController(deps: {
     if (pendingArchive) {
       await archiveAfterQueue(paseo, pendingArchive, event.agent.id).catch((error) => {
         console.error(`Bots rollover archive (${pendingArchive.slug}):`, error instanceof Error ? error.message : error);
+      });
+      return;
+    }
+    const handoverBotId = handedOverChildren.get(event.agent.id);
+    if (handoverBotId) {
+      await relayHandedOverTurn(paseo, handoverBotId, event).catch((error) => {
+        console.error("Bots handover relay:", error instanceof Error ? error.message : error);
       });
       return;
     }
