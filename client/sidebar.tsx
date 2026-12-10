@@ -15,6 +15,7 @@ import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/br
 import { browserLiveViewRpc } from "../shared/browser";
 import { mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
+import { USAGE_SCREEN_ID } from "../shared/usage";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSettings, errorMessages } from "./settings";
 import { todosQueryKey, type TodosData } from "./todos";
@@ -664,6 +665,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   const hasOverdue = openTodos.some((todo) => classifyTodoDue(todo.due) === "overdue");
   const briefingsActive = currentScreen?.screenId === BRIEFINGS_SCREEN_ID;
   const todosActive = currentScreen?.screenId === TODOS_SCREEN_ID;
+  const usageActive = currentScreen?.screenId === USAGE_SCREEN_ID;
   const hoverMenu = !layout.compact && layout.platform === "web";
 
   // Stable callbacks keep memoized rows from re-rendering when the sidebar does.
@@ -893,7 +895,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     <>
       <SidebarLiveSync hostId={host.id} />
 
-      {/* Paseo's header group spaces its rows 2px apart; our two rows share one item, so repeat it. */}
+      {/* Paseo's header group spaces its rows 2px apart; these rows share one item, so repeat it. */}
       <View style={{ gap: 2 }}>
         <SidebarRow
           id="briefings"
@@ -910,6 +912,13 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
           active={todosActive}
           onPress={() => openScreen({ screenId: TODOS_SCREEN_ID })}
           trailing={<CountBadge theme={theme} count={urgentTodos} tone={hasOverdue ? "danger" : "muted"} />}
+        />
+        <SidebarRow
+          id="usage"
+          icon="Gauge"
+          label="Usage"
+          active={usageActive}
+          onPress={() => openScreen({ screenId: USAGE_SCREEN_ID })}
         />
       </View>
 
