@@ -199,6 +199,37 @@ const closedBotSchema = z.object({
 });
 export type ClosedBot = z.infer<typeof closedBotSchema>;
 
+const uploadedAttachment = z.object({
+  type: z.literal("uploaded_file"),
+  id: shortId,
+  fileName: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(160),
+  size: z.number().int().positive().max(8 * 1024 * 1024),
+  path: z.string().min(1).max(4096),
+  role: z.literal("image").optional(),
+});
+
+export const sendToBotRpc = defineRpc({
+  name: "send-to-bot",
+  input: z.object({
+    id: botId,
+    messageId: z.uuid(),
+    text: z.string().max(1_000_000),
+    images: z.array(z.object({
+      data: z.string().min(1).max(12_000_000),
+      mimeType: z.string().max(120),
+    })).max(10).optional(),
+    attachments: z.array(uploadedAttachment).max(10).optional(),
+  }).refine(({ text, images, attachments }) => Boolean(text.trim() || images?.length || attachments?.length)),
+  output: z.object({
+    accepted: z.boolean().optional(),
+    agentId: shortId.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export type SendToBotInput = z.infer<typeof sendToBotRpc.input>;
+
 export const botRpc = defineRpc({
   name: "bots",
   input: z.discriminatedUnion("op", [

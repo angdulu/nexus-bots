@@ -3,11 +3,24 @@ import { join } from "node:path";
 import { z } from "zod";
 import { createSerialQueue, writeJsonAtomic } from "./store.ts";
 
+const queuedRelay = z.object({
+  messageId: z.string(),
+  targetAgentId: z.string(),
+  text: z.string(),
+  attachments: z.array(z.unknown()).optional(),
+  sourceAgentId: z.string().optional(),
+  sourceAgentServerId: z.string().optional(),
+});
+
 export const ROLLOVER_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const work = z.object({ botId: z.string(), createdAt: z.number() });
 const rolloverEntry = z.discriminatedUnion("kind", [
-  work.extend({ kind: z.literal("archive"), waitForQueue: z.boolean() }),
+  work.extend({
+    kind: z.literal("archive"),
+    waitForQueue: z.boolean(),
+    relay: queuedRelay.optional(),
+  }),
   work.extend({
     kind: z.literal("child"),
     parentAgentId: z.string(),

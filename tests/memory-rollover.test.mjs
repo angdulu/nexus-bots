@@ -1,6 +1,6 @@
 import { extractCompletedTurnsFromTimeline } from "../shared/rollover-turns.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -59,6 +59,7 @@ function createRolloverMockPaseo({
   onAgentCreate,
   onSend,
   modelsByProvider,
+  withdrawLegacyQueue = false,
 } = {}) {
   let wsSeq = 0;
   let agtSeq = 0;
@@ -209,6 +210,14 @@ function createRolloverMockPaseo({
         async list() {
           return { items: structuredClone(state.queues[id] ?? []) };
         },
+        ...(withdrawLegacyQueue ? {
+          async withdraw(messageId) {
+            const queue = state.queues[id] ?? [];
+            const index = queue.findIndex((item) => item.id === messageId);
+            if (index < 0) return { withdrawn: false };
+            return { withdrawn: true, item: queue.splice(index, 1)[0] };
+          },
+        } : {}),
       },
       timeline: {
         async refetch(opts) {
@@ -874,6 +883,61 @@ test("rollover error handling: quota error aborts without archiving & sets coold
     await rm(botsDir, { recursive: true, force: true });
     await rm(cwdDir, { recursive: true, force: true });
   }
+});
+
+test("bot sends wait for rollover and keep their receipt across later rolls and plugin restarts", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-send-gate-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const botsDir = join(root, "bots");
+  const options = { botsDir, legacyPetsFile: null };
+  const dataDir = join(root, "plugin");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  let enterWrap, finishWrap;
+  const wrapping = new Promise((resolve) => { enterWrap = resolve; });
+  const release = new Promise((resolve) => { finishWrap = resolve; });
+  const { paseo, state } = createRolloverMockPaseo({
+    withdrawLegacyQueue: true,
+    onAgentCreate() {
+      if (state.createdAgents.length !== 2) return;
+      const old = state.createdAgents[0].agent.id;
+      state.queues[old] = [{
+        id: "legacy-message", state: "queued", text: "Legacy prompt",
+        sender: { kind: "user" },
+      }];
+    },
+    async runBehavior({ agentId, state }) {
+      enterWrap();
+      await release;
+      return { status: "idle", final: state.agents.find((agent) => agent.id === agentId) };
+    },
+  });
+  const service = createBotService(Promise.resolve(dataDir), options);
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Fixture", cwd } }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+
+  const rollover = service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
+  await wrapping;
+  const input = { id: bot.id, messageId: "899235ed-70ad-46cf-907e-ee2dbbebd5f6", text: "During rollover" };
+  const sending = service.sendToBot(input, paseo);
+  const retry = service.sendToBot(input, paseo);
+  await delay(30);
+  assert.equal(state.sendCalls.length, 0);
+  finishWrap();
+  const { agent: second } = await rollover;
+  assert.notEqual(first.id, second.id);
+  const receipt = { accepted: true, agentId: second.id };
+  assert.deepEqual(await sending, receipt);
+  assert.deepEqual(await retry, receipt);
+  assert.deepEqual(state.sendCalls.map(({ agentId, opts }) => [agentId, opts.messageId]), [[second.id, "legacy-message"], [second.id, input.messageId]]);
+
+  const third = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
+  assert.notEqual(third.agent.id, second.id);
+  const restarted = createBotService(Promise.resolve(dataDir), options);
+  t.after(() => restarted.dispose());
+  assert.deepEqual(await restarted.sendToBot(input, paseo), receipt);
+  assert.equal(state.sendCalls.length, 2);
 });
 
 test("manual rollover requires wrap-up; legacy linked chats remain excluded from automatic rollover", async () => {

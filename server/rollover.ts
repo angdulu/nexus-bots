@@ -1,4 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { SendToBotInput } from "../shared/bots.ts";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import { appendRolloverItem, buildRolloverCardData, readHandoffTimeline, saveSessionHandoff } from "./handoff.ts";
 import {
@@ -17,7 +20,7 @@ import {
   type PaseoClient,
 } from "./native-bots.ts";
 import { createRolloverStore, ROLLOVER_STATE_TTL_MS } from "./rollover-store.ts";
-import type { StoredBot } from "./store.ts";
+import { writeJsonAtomic, type StoredBot } from "./store.ts";
 import {
   extractCompletedTurnsFromTimeline,
   extractPromptText,
@@ -259,6 +262,48 @@ export function createRolloverController(deps: {
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const recovery = createRolloverStore(deps.dataPath);
   const pendingWork = new Map<string, Promise<unknown>>();
+  const pendingBotWork = new Map<string, Promise<unknown>>();
+
+  function serializeBot<T>(botId: string, work: () => Promise<T>): Promise<T> {
+    const next = (pendingBotWork.get(botId) ?? Promise.resolve()).then(work, work);
+    pendingBotWork.set(botId, next);
+    return next.finally(() => {
+      if (pendingBotWork.get(botId) === next) pendingBotWork.delete(botId);
+    });
+  }
+
+  async function sendToBot(paseo: PaseoClient, input: SendToBotInput): Promise<string> {
+    return serializeBot(input.id, async () => {
+      const store = await deps.storeReady;
+      const bot = await store.get(input.id);
+      const directory = join(await deps.dataPath, "send-receipts");
+      const key = createHash("sha256").update(JSON.stringify([bot.id, input.messageId])).digest("hex");
+      const file = join(directory, key + ".json");
+      let receipt: { agentId: string; accepted: boolean };
+      try {
+        receipt = JSON.parse(await readFile(file, "utf8"));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
+        receipt = { agentId: bot.agentId, accepted: false };
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        // Pin the target before sending. A lost reply can only retry against the
+        // same agent's Paseo messageId deduplication, even after a rollover.
+        await writeJsonAtomic(file, receipt);
+      }
+      if (!receipt.accepted) {
+        if (receipt.agentId !== bot.agentId) throw new Error("BOT_DELIVERY_UNCONFIRMED");
+        await paseo.agents.ref(receipt.agentId).send(input.text, {
+          messageId: input.messageId,
+          activeTurnBehavior: "queue",
+          images: input.images,
+          attachments: input.attachments,
+        });
+        await writeJsonAtomic(file, { ...receipt, accepted: true });
+      }
+      return receipt.agentId;
+    });
+  }
 
   function serializeAgent<T>(agentId: string, work: () => Promise<T>): Promise<T> {
     const next = (pendingWork.get(agentId) ?? Promise.resolve()).catch(() => undefined).then(work);
@@ -354,7 +399,44 @@ export function createRolloverController(deps: {
           await recovery.set(agentId);
           return null;
         }
-        if (entry.waitForQueue && (isBusy(snap) || await hasQueuedMessages(ref))) return null;
+        // Legacy clients can still queue against an agent ID. Withdraw each
+        // waiting prompt before forwarding it, so it runs in only one session.
+        if (ref.queue?.withdraw) {
+          const forward = async (relay: NonNullable<typeof entry.relay>) => {
+            await paseo.agents.ref(relay.targetAgentId).send(relay.text, {
+              messageId: relay.messageId,
+              activeTurnBehavior: "queue",
+              attachments: relay.attachments as NonNullable<Parameters<typeof ref.send>[1]>["attachments"],
+              sourceAgentId: relay.sourceAgentId,
+              sourceAgentServerId: relay.sourceAgentServerId,
+            });
+            await recovery.set(agentId, { ...entry, relay: undefined });
+          };
+          if (entry.relay) await forward(entry.relay);
+          const queue = await ref.queue.list();
+          for (const item of queue.items) {
+            if (item.state !== "queued" || item.providerSwitch ||
+                item.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) continue;
+            if (item.sender.kind !== "user" && item.sender.kind !== "agent_message") continue;
+            const result = await ref.queue.withdraw(item.id);
+            if (!result.withdrawn) continue;
+            const withdrawn = result.item ?? item;
+            const relay = {
+              targetAgentId: bot.agentId,
+              messageId: withdrawn.id,
+              text: withdrawn.text,
+              attachments: withdrawn.attachments,
+              sourceAgentId: withdrawn.sender.kind === "agent_message" ? withdrawn.sender.agentId : undefined,
+              sourceAgentServerId: withdrawn.sender.kind === "agent_message" ? withdrawn.sender.serverId : undefined,
+            };
+            await recovery.set(agentId, { ...entry, relay });
+            await forward(relay);
+          }
+          // A prompt that is already dispatching stays on its original agent.
+          if ((await ref.queue.list()).items.length || isBusy((await ref.refresh())?.agent ?? snap)) return null;
+        } else if (entry.waitForQueue && (isBusy(snap) || await hasQueuedMessages(ref))) {
+          return null;
+        }
         await handOverChildren(paseo, bot, agentId);
         const archivedId = await archiveNativeBotAgent(paseo, bot, agentId, snapshot);
         await recovery.set(agentId);
@@ -427,7 +509,7 @@ export function createRolloverController(deps: {
     // A pending archive can detach more children. Include those in this pass.
     for (const [id, entry] of entries) {
       if (entry.kind !== "archive") continue;
-      await processRecovery(paseo, id).catch((error) => logRecoveryError(entry.kind, id, error));
+      await serializeBot(entry.botId, () => processRecovery(paseo, id)).catch((error) => logRecoveryError(entry.kind, id, error));
     }
     for (const [id, entry] of await recovery.list()) {
       if (entry.kind !== "child") continue;
@@ -516,7 +598,7 @@ export function createRolloverController(deps: {
       const restored = (await agent.reload())?.agent;
       if (!restored || restored.archivedAt) throw new Error("BOT_SESSION_RESTORE_FAILED");
     };
-    const opening = openNativeBot(paseo, botId, restoreSession, openWorkspaceMode).finally(() => {
+    const opening = serializeBot(botId, () => openNativeBot(paseo, botId, restoreSession, openWorkspaceMode)).finally(() => {
       openingBots.delete(botId);
       if (locked) rollingOver.delete(botId);
     });
@@ -524,7 +606,15 @@ export function createRolloverController(deps: {
     return opening;
   }
 
-  async function executeRollover(
+  function executeRollover(
+    paseo: PaseoClient,
+    botId: string,
+    params: Parameters<typeof rollOverBot>[2],
+  ) {
+    return serializeBot(botId, () => rollOverBot(paseo, botId, params));
+  }
+
+  async function rollOverBot(
     paseo: PaseoClient,
     botId: string,
     params: {
@@ -758,7 +848,9 @@ export function createRolloverController(deps: {
     if (!event?.agent?.id) return;
     const entry = await recovery.get(event.agent.id);
     if (entry) {
-      await processRecovery(paseo, event.agent.id, event).catch((error) => logRecoveryError(entry.kind, event.agent.id, error));
+      const recoverTurn = () => processRecovery(paseo, event.agent.id, event);
+      const recoveryWork = entry.kind === "archive" ? serializeBot(entry.botId, recoverTurn) : recoverTurn();
+      await recoveryWork.catch((error) => logRecoveryError(entry.kind, event.agent.id, error));
       if (entry.kind === "child") return;
     }
     // Fast-path exclusion for background helpers and child subagents.
@@ -897,6 +989,7 @@ export function createRolloverController(deps: {
 
   return {
     openBot,
+    sendToBot,
     hasRecoveryWork: async () => (await recovery.list()).length > 0,
     recover,
     handleAgentTurnAfter,

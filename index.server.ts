@@ -32,6 +32,8 @@ import {
   notifyRpc,
   botChanges,
   botRpc,
+  sendToBotRpc,
+  type SendToBotInput,
   pushBody,
   type ClosedBot,
   type Bot,
@@ -48,6 +50,7 @@ type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][numbe
 const readableErrors = new Set([
   "AGENT_UNAVAILABLE",
   "BOT_NOT_FOUND",
+  "BOT_DELIVERY_UNCONFIRMED",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
   "INVALID_WORKING_DIRECTORY",
@@ -551,6 +554,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
 
   return {
     handleRpc,
+    async sendToBot(input: SendToBotInput, paseo: Paseo) {
+      try {
+        return { accepted: true, agentId: await rollover.sendToBot(paseo, input) };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     async handleCoreFiles({ id, kind }: { id: string; kind?: CoreFileKind }) {
       try {
         const store = await storeReady;
@@ -630,6 +640,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
+  server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
