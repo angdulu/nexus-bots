@@ -728,9 +728,10 @@ export function createRolloverController(deps: {
           if (runResult.final) latestSnap = runResult.final;
         }
 
-        // Below the ceiling, a follow-up stays in this session. At the ceiling the bot
-        // switches sessions, and the old session stays open until its queue drains.
-        if (!readiness.atHardCeiling && await hasQueuedMessages(oldRef)) {
+        // Older clients may have queued on this agent during wrap-up. Recovery
+        // withdraws those prompts after binding the replacement. If the daemon
+        // cannot withdraw, preserve the original deferral behavior.
+        if (!readiness.atHardCeiling && !oldRef.queue?.withdraw && await hasQueuedMessages(oldRef)) {
           if (params.reason !== "manual") deferredRollover.add(bot.id);
           throw new Error("ROLLOVER_BUSY");
         }
