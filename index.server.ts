@@ -37,6 +37,8 @@ import {
   type Bot,
 } from "./shared/bots.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
+import { readUsageHistory, resolveUsageFilePath } from "./server/usage.ts";
+import { usageRpc } from "./shared/usage.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
@@ -613,6 +615,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
+  const usageFile = resolveUsageFilePath();
+  server.handle(usageRpc, () => readUsageHistory(usageFile));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(botChanges, (_, { push, signal }) => {
     const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });
