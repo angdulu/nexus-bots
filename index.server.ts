@@ -39,6 +39,8 @@ import {
 import { todoChanges, todosRpc } from "./shared/todos.ts";
 import { readUsageHistory, resolveUsageFilePath } from "./server/usage.ts";
 import { usageRpc } from "./shared/usage.ts";
+import { coreFilesRpc } from "./shared/core-files.ts";
+import { coreFileKinds, coreFilePaths, readCoreFile, type CoreFileKind } from "./server/core-files.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
@@ -549,6 +551,21 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
 
   return {
     handleRpc,
+    async handleCoreFiles({ id, kind }: { id: string; kind?: CoreFileKind }) {
+      try {
+        const store = await storeReady;
+        const bot = await store.get(id);
+        const paths = coreFilePaths(store.paths.memoryDir, bot.slug);
+        if (kind) return { file: await readCoreFile(paths[kind], true) };
+        const files = await Promise.all(coreFileKinds.map(async (kind) => ({
+          kind,
+          exists: (await readCoreFile(paths[kind], false)) !== null,
+        })));
+        return { files };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     handleReloadIdleBots,
     handleBriefings,
     handleTodos,
@@ -613,6 +630,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
+  server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
   const usageFile = resolveUsageFilePath();
