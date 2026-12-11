@@ -248,7 +248,7 @@ export const botRpc = defineRpc({
   name: "bots",
   input: z.discriminatedUnion("op", [
     z.object({ op: z.literal("list") }),
-    z.object({ op: z.literal("create"), profile: botProfile }),
+    z.object({ op: z.literal("create"), profile: botProfile, look: botLookSchema.optional() }),
     z.object({ op: z.literal("update"), id: botId, profile: botProfileUpdate }),
     z.object({ op: z.literal("set-look"), id: botId, look: botLookSchema }),
     z.object({ op: z.literal("delete"), id: botId }),
@@ -359,3 +359,9 @@ export function buildDropdownChoices(
   }
   return choices;
 }
+
+export const workerOutcomesRpc = defineRpc({
+  name: "worker-outcomes",
+  input: z.object({ ids: z.array(shortId).max(100) }),
+  output: z.object({ outcomes: z.record(shortId, z.enum(["completed", "canceled", "failed"])) }),
+});

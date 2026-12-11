@@ -201,6 +201,7 @@ test("a bot creates an owned workspace and agent, reopens the agent, and archive
     let changeEvents = 0;
     service.subscribe(async () => { changeEvents += 1; });
 
+    const look = { json: '{"body":"fixture"}', png: "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIA" };
     const atlas = (await service.handleRpc({
       op: "create",
       profile: {
@@ -209,7 +210,11 @@ test("a bot creates an owned workspace and agent, reopens the agent, and archive
         agentConfig: { provider: "antigravity" },
         rolePrompt: "Test persona",
       },
+      look,
     }, mock.paseo)).bot;
+    assert.deepEqual(atlas.look, look);
+    const listed = await service.handleRpc({ op: "list" }, mock.paseo);
+    assert.deepEqual(listed.bots[0].look, look);
     assert.equal(atlas.slug, "atlas");
     assert.equal(atlas.memoryFile, "atlas.md");
     assert.equal(mock.state.createdWorkspaces.length, 0);

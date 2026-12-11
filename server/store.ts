@@ -365,7 +365,7 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
       return bots.find((item) => item.agentId === agentId);
     },
 
-    create: (profile: BotProfileInput) => withStoreLock(async () => {
+    create: (profile: BotProfileInput, look?: BotLook) => withStoreLock(async () => {
       const bots = await readLocked();
       const id = randomUUID();
       const usedSlugs = new Set(bots.map((item) => item.slug));
@@ -383,6 +383,7 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
         ...(profile.avatar ? { avatar: profile.avatar } : {}),
         ...(profile.avatarColor ? { avatarColor: profile.avatarColor } : {}),
         cwd: profile.cwd?.trim() || DEFAULT_BOT_CWD,
+        ...(look ? { look } : {}),
         workspaceId: null,
         agentId: null,
         ...(agentConfig ? { agentConfig } : {}),

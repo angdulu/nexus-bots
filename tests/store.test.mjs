@@ -168,7 +168,6 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /\brmdirSync\s*\(/,
     /\bunlink\s*\(/,
     /\bunlinkSync\s*\(/,
-    /\bdefineAgentTool\s*\(/,
     /\bexecCommand\s*\(/,
     /\bspawnProcess\s*\(/,
     /\.setMetadata\s*\(/,
@@ -198,6 +197,11 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     for (const pattern of alwaysForbidden) {
       assert.equal(pattern.test(content), false, `${rel} must not match forbidden pattern ${pattern}`);
     }
+    const tools = [...content.matchAll(/\bdefineAgentTool\s*\(\s*\{\s*name:\s*"([^"]+)"/g)];
+    const definitions = [...content.matchAll(/\bdefineAgentTool\s*\(/g)];
+    assert.deepEqual(tools.map((match) => match[1]), rel === "server/decisions.ts" ? ["decision_inbox"] : [],
+      "The decision inbox is the only agent tool contributed by the plugin");
+    assert.equal(definitions.length, tools.length, `${rel} must declare any agent tool by name`);
     if (rel !== nativeLifecycleModule) {
       for (const pattern of nativeOnlyMutations) {
         assert.equal(pattern.test(content), false, `${rel} must not mutate Paseo (${pattern}); only ${nativeLifecycleModule} may`);

@@ -1,4 +1,9 @@
-import { mkdir, realpath } from "node:fs/promises";
+import { decisionsRpc } from "./shared/decisions.ts";
+import { createDecisionStore, createDecisionTool } from "./server/decisions.ts";
+import { botSchedulesRpc } from "./shared/schedules.ts";
+import { createScheduleStore } from "./server/schedules.ts";
+import { watchFile, unwatchFile } from "node:fs";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -20,7 +25,7 @@ import {
 import { createPhotoPreviewStore } from "./server/photo-previews.ts";
 import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
-import { createBotStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
+import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
 import { browserLiveViewRpc } from "./shared/browser.ts";
@@ -33,6 +38,7 @@ import {
   notifyRpc,
   botChanges,
   botRpc,
+  workerOutcomesRpc,
   sendToBotRpc,
   photoPreviewsRpc,
   type SendToBotInput,
@@ -52,6 +58,13 @@ type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][numbe
 const readableErrors = new Set([
   "AGENT_UNAVAILABLE",
   "BOT_NOT_FOUND",
+  "DECISION_NOT_FOUND",
+  "DECISION_CLOSED",
+  "DECISION_MESSAGE_ID_IN_USE",
+  "SCHEDULE_NOT_FOUND",
+  "SCHEDULE_INVALID_DATE",
+  "SCHEDULE_DELIVERY_PENDING",
+  "SCHEDULE_DELIVERY_UNCONFIRMED",
   "BOT_DELIVERY_UNCONFIRMED",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
@@ -133,11 +146,34 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     lock: options?.todoLock,
   });
   const listeners = new Set<() => Promise<void>>();
+  let stopBotWatch: (() => void) | undefined;
   const briefingListeners = new Set<() => Promise<void>>();
   const todoListeners = new Set<() => Promise<void>>();
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
   const now = options?.now ?? Date.now;
+  const decisions = createDecisionStore(dataPath, now);
+  const schedules = createScheduleStore(dataPath, now);
+  const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
+  const serializeOutcomes = createSerialQueue();
+  type WorkerOutcome = PluginHookEvents["agent.turn.after"]["outcome"]["kind"];
+
+  async function workerOutcomes(): Promise<Record<string, WorkerOutcome>> {
+    try { return JSON.parse(await readFile(await workerOutcomePath, "utf8")); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return {};
+    }
+  }
+
+  function recordWorkerOutcome(id: string, kind: WorkerOutcome) {
+    return serializeOutcomes(async () => {
+      const entries = Object.entries(await workerOutcomes()).filter(([key]) => key !== id);
+      entries.push([id, kind]);
+      await writeJsonAtomic(await workerOutcomePath, Object.fromEntries(entries.slice(-1_000)));
+    });
+  }
+  const decisionTool = createDecisionTool(decisions, async (id) => (await storeReady).get(id), errorCode);
   let closedBot: ClosedBot | undefined;
   const retiringAgents = new Set<string>();
 
@@ -292,7 +328,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           if (input.profile.agentConfig) {
             await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, input.profile.agentConfig);
           }
-          const bot = await store.create({ ...input.profile, cwd });
+          const bot = await store.create({ ...input.profile, cwd }, input.look);
           notify();
           return { bot: { ...bot, resolvedAgentId: null } };
         }
@@ -511,6 +547,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
 
   async function handleAgentOpenBefore(request: PluginSessionOpenRequest) {
     const store = await storeReady;
+    if (request.purpose === "interactive" && !request.background &&
+        typeof request.metadata[BOT_ID_METADATA_KEY] === "string") {
+      request.tools.push(decisionTool);
+    }
     return applyNativeBotMemoryOnOpen(request, {
       botsFile: store.paths.file,
       memoryDir: store.paths.memoryDir,
@@ -531,6 +571,9 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       }) | undefined;
       const labels = agent?.labels ?? {};
       const turnId = event?.turnId ?? "";
+      if (agent?.parentAgentId && event.outcome) {
+        await recordWorkerOutcome(agent.id, event.outcome.kind);
+      }
       if (notifications && event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
           !agent.internal && !agent.parentAgentId && !labels["paseo.parent-agent-id"] &&
           !labels["nexus-job"] && !labels["paseo.schedule-id"] &&
@@ -559,6 +602,30 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
 
   return {
     handleRpc,
+    async workerOutcomes(ids: string[]) {
+      const outcomes = await workerOutcomes();
+      return { outcomes: Object.fromEntries(ids.filter((id) => Object.hasOwn(outcomes, id)).map((id) => [id, outcomes[id]])) };
+    },
+    hasDueSchedules: schedules.hasDue,
+    tickSchedules: (paseo: Paseo) => schedules.tick(
+      (id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text })),
+    async handleSchedules(input: typeof botSchedulesRpc.input._output, paseo: Paseo) {
+      try {
+        return await schedules.rpc(input, async (id) => (await storeReady).get(id),
+          (id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text }));
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
+    async handleDecisions(input: typeof decisionsRpc.input._output, paseo: Paseo) {
+      try {
+        if (input.op === "list") return { cards: await decisions.list() };
+        return { card: await decisions.respond(input,
+          (id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text })) };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     async sendToBot(input: SendToBotInput, paseo: Paseo) {
       try {
         return { accepted: true, agentId: await rollover.sendToBot(paseo, input) };
@@ -602,7 +669,21 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     hasRolloverWork: rollover.hasRecoveryWork,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      if (listeners.size === 1) {
+        void dataPath.then((path) => {
+          if (!listeners.size || stopBotWatch) return;
+          const file = join(options?.botsDir ?? path, "bots.json");
+          watchFile(file, { interval: 2_000, persistent: false }, notify);
+          stopBotWatch = () => unwatchFile(file, notify);
+        }).catch(() => undefined);
+      }
+      return () => {
+        listeners.delete(listener);
+        if (!listeners.size) {
+          stopBotWatch?.();
+          stopBotWatch = undefined;
+        }
+      };
     },
     subscribeBriefings(listener: () => Promise<void>) {
       briefingListeners.add(listener);
@@ -624,6 +705,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     dispose() {
       rollover.dispose();
       listeners.clear();
+      stopBotWatch?.();
+      stopBotWatch = undefined;
       briefingListeners.clear();
       todoListeners.clear();
       if (stopTodoWatch) {
@@ -652,6 +735,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
+  server.handle(workerOutcomesRpc, ({ ids }) => service.workerOutcomes(ids));
+  server.handle(botSchedulesRpc, (input, { paseo }) => service.handleSchedules(input, paseo));
+  server.handle(decisionsRpc, (input, { paseo }) => service.handleDecisions(input, paseo));
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
   server.handle(photoPreviewsRpc, (input) => service.handlePhotoPreviews(input));
@@ -700,14 +786,31 @@ export default function contribute(server: PluginServerContext) {
     }
   }
   let recoveryRun = recoverRollover();
+  let scheduleTimer: ReturnType<typeof setTimeout> | undefined;
+  async function runSchedules() {
+    try {
+      if (await service.hasDueSchedules() && !stopped) {
+        await withLocalPaseo(home, (paseo) => service.tickSchedules(paseo));
+      }
+    } catch (error) {
+      console.error("Bot schedules:", error instanceof Error ? error.message : error);
+    } finally {
+      if (!stopped) {
+        scheduleTimer = setTimeout(() => { scheduleRun = runSchedules(); }, 15_000);
+        scheduleTimer.unref();
+      }
+    }
+  }
+  let scheduleRun = runSchedules();
 
   return async () => {
     stopped = true;
     clearTimeout(recoveryTimer);
+    clearTimeout(scheduleTimer);
     removeOpenHook();
     removeArchiveHook();
     removeTurnAfterHook();
     service.dispose();
-    await recoveryRun;
+    await Promise.all([recoveryRun, scheduleRun]);
   };
 }

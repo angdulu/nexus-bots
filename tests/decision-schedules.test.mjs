@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createDecisionStore } from "../server/decisions.ts";
+import { createScheduleStore, nextOccurrence } from "../server/schedules.ts";
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), "nexus-work-fixture-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("approval keeps its original message on retry, resolves the owning bot, and ages out", async (t) => {
+  const root = await fixture(t);
+  let now = Date.parse("2026-12-11T00:00:00Z");
+  const store = createDecisionStore(Promise.resolve(root), () => now);
+  const botId = randomUUID();
+  const card = await store.change({ op: "post", botId, title: "Review plan", body: "Short note", status: "review" });
+  await assert.rejects(store.change({ op: "close", botId: randomUUID(), id: card.id }), /DECISION_NOT_FOUND/);
+  const request = { op: "approve", id: card.id, messageId: randomUUID() };
+  const attempts = [];
+  await assert.rejects(store.respond(request, async (...args) => {
+    attempts.push(args);
+    throw new Error("connection lost");
+  }), /connection lost/);
+  await store.change({ op: "update", botId, id: card.id, title: "Reworded plan" });
+  const restored = createDecisionStore(Promise.resolve(root), () => now);
+  const closed = await restored.respond({ ...request, messageId: randomUUID() }, async (...args) => {
+    attempts.push(args);
+    return "fixture agent";
+  });
+  assert.deepEqual(attempts, Array(2).fill([botId, card.id, "approved, go ahead: Review plan"]));
+  assert.equal(closed.status, "done");
+  now += 86_400_000;
+  assert.deepEqual(await restored.list(), []);
+});
+
+test("monthly cadence skips months without the selected day, in the schedule's zone", () => {
+  const cadence = { kind: "monthly", day: 31, hour: 9, minute: 15, timeZone: "Asia/Kathmandu" };
+  assert.equal(nextOccurrence(cadence, Date.parse("2026-01-31T04:00:00Z")), Date.parse("2026-03-31T03:30:00Z"));
+});
+
+test("a due schedule keeps its message ID across a restart and finishes once", async (t) => {
+  const root = await fixture(t);
+  let now = Date.parse("2026-12-11T00:00:00Z");
+  const before = createScheduleStore(Promise.resolve(root), () => now);
+  const botId = randomUUID();
+  const schedule = {
+    op: "create", id: randomUUID(), botId, name: "Check in", prompt: "Send a summary",
+    cadence: { kind: "once", at: now + 60_000, timeZone: "UTC" },
+  };
+  const calls = [];
+  await before.rpc(schedule, async (id) => assert.equal(id, botId), async () => assert.fail("create delivered"));
+  now += 60_000;
+  assert.equal(await before.hasDue(), true);
+  await before.tick(async (...input) => {
+    calls.push(input);
+    throw new Error("connection lost");
+  });
+  const after = createScheduleStore(Promise.resolve(root), () => now);
+  assert.equal(await after.hasDue(), false);
+  now += 60_000;
+  await after.tick(async (...input) => { calls.push(input); });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[1][0], botId);
+  assert.equal(calls[1][2], schedule.prompt);
+  assert.equal(await after.hasDue(), false);
+});

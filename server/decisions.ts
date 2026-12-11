@@ -1,0 +1,107 @@
+import { defineAgentTool } from "@getpaseo/plugin/server";
+import { BOT_ID_METADATA_KEY } from "../shared/bots.ts";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { decisionCard, decisionToolInput, type DecisionToolInput, type decisionsRpc } from "../shared/decisions.ts";
+import { createSerialQueue, writeJsonAtomic } from "./store.ts";
+
+const fileSchema = z.object({
+  cards: z.array(decisionCard),
+  replies: z.record(z.uuid(), z.object({ cardId: z.uuid(), text: z.string() })),
+});
+
+export function createDecisionStore(root: Promise<string>, now: () => number) {
+  const path = root.then((directory) => join(directory, "decision-inbox.json"));
+  const serial = createSerialQueue();
+  async function read() {
+    try {
+      return fileSchema.parse(JSON.parse(await readFile(await path, "utf8")));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return fileSchema.parse({ cards: [], replies: {} });
+    }
+  }
+
+  return {
+    list: () => serial(async () => (await read()).cards.filter(
+      (card) => card.completedAt === undefined || now() - card.completedAt < 86_400_000,
+    )),
+    change: (input: DecisionToolInput) => serial(async () => {
+      const inbox = await read();
+      if (input.op === "post") {
+        const { botId, title, body, status } = input;
+        const card = { id: randomUUID(), botId, title, body, status, createdAt: now() };
+        inbox.cards.push(card);
+        await writeJsonAtomic(await path, inbox);
+        return card;
+      }
+      const card = inbox.cards.find((entry) => entry.id === input.id && entry.botId === input.botId);
+      if (!card) throw new Error("DECISION_NOT_FOUND");
+      if (input.op === "close") {
+        card.status = "done";
+        card.completedAt ??= now();
+      } else {
+        if (card.status === "done") throw new Error("DECISION_CLOSED");
+        if (input.title !== undefined) card.title = input.title;
+        if (input.body !== undefined) card.body = input.body;
+        if (input.status !== undefined) card.status = input.status;
+      }
+      await writeJsonAtomic(await path, inbox);
+      return card;
+    }),
+    respond: (input: Exclude<typeof decisionsRpc.input._output, { op: "list" }>,
+      send: (botId: string, messageId: string, text: string) => Promise<string>) => serial(async () => {
+      const inbox = await read();
+      const card = inbox.cards.find((entry) => entry.id === input.id);
+      if (!card) throw new Error("DECISION_NOT_FOUND");
+      const expected = input.op === "approve" ? "approved, go ahead: " : "Reply on ";
+      const text = input.op === "approve" ? expected + card.title : expected + card.title + "\n\n" + input.text;
+      // Approval is one action per card, including after the phone restarts.
+      const messageId = input.op === "approve" ? card.id : input.messageId;
+      const prior = inbox.replies[messageId];
+      if (prior && prior.cardId !== card.id) throw new Error("DECISION_MESSAGE_ID_IN_USE");
+      if (!prior) {
+        if (card.status === "done") {
+          if (input.op === "approve") return card;
+          throw new Error("DECISION_CLOSED");
+        }
+        inbox.replies[messageId] = { cardId: card.id, text };
+        await writeJsonAtomic(await path, inbox);
+      }
+      await send(card.botId, messageId, prior?.text ?? text);
+      if (input.op === "approve") {
+        card.status = "done";
+        card.completedAt ??= now();
+        await writeJsonAtomic(await path, inbox);
+      }
+      return card;
+    }),
+  };
+}
+
+export function createDecisionTool(
+  decisions: ReturnType<typeof createDecisionStore>,
+  ensureBot: (id: string) => Promise<unknown>,
+  errorCode: (error: unknown) => string,
+) {
+  return defineAgentTool({
+    name: "decision_inbox",
+    title: "Decision inbox",
+    description: "Post a question, review request, or planned task for Andrew, or update or close your own card. Use your Nexus bot ID.",
+    input: decisionToolInput,
+    async execute(input, { agent }) {
+      try {
+        if (agent.metadata[BOT_ID_METADATA_KEY] !== input.botId || agent.background || agent.parentAgentId) {
+          throw new Error("BOT_NOT_FOUND");
+        }
+        await ensureBot(input.botId);
+        const card = await decisions.change(input);
+        return { text: `Decision card ${card.id} (${card.status})`, structuredContent: card };
+      } catch (error) {
+        return { text: errorCode(error), isError: true };
+      }
+    },
+  });
+}
