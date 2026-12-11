@@ -547,15 +547,17 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
 
   async function handleAgentOpenBefore(request: PluginSessionOpenRequest) {
     const store = await storeReady;
-    if (request.purpose === "interactive" && !request.background &&
-        typeof request.metadata[BOT_ID_METADATA_KEY] === "string") {
-      request.tools.push(decisionTool);
-    }
-    return applyNativeBotMemoryOnOpen(request, {
+    const opened = await applyNativeBotMemoryOnOpen(request, {
       botsFile: store.paths.file,
       memoryDir: store.paths.memoryDir,
       handoffsDir: store.paths.handoffsDir,
     });
+    const botId = request.metadata[BOT_ID_METADATA_KEY];
+    if (!opened || request.purpose !== "interactive" || request.background || typeof botId !== "string") return opened;
+    return { ...opened, tools: [...opened.tools, {
+      ...decisionTool,
+      description: `${decisionTool.description} Your botId is ${botId}.`,
+    }] };
   }
 
   async function handleAgentTurnAfter(

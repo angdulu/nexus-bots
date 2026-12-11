@@ -547,6 +547,16 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       mcpServers: {},
     });
     assert.ok(openTarget);
+    const [tool] = openTarget.tools;
+    assert.equal(tool.name, "decision_inbox");
+    assert.ok(tool.description.includes(nativeBot.id));
+    const input = { op: "post", botId: nativeBot.id, title: "Decision fixture", body: "What should happen next?", status: "blocked" };
+    const agent = { metadata: { [BOT_ID_METADATA_KEY]: nativeBot.id }, background: false, parentAgentId: null };
+    assert.equal((await tool.execute(input, { agent })).isError, undefined);
+    assert.equal((await tool.execute(input, { agent: { ...agent, parentAgentId: "worker-parent" } })).isError, true);
+    const inbox = await service.handleDecisions({ op: "list" }, {});
+    assert.equal(inbox.cards[0].title, input.title);
+
     assert.match(openTarget.appendSystemPrompt[0], /Finish P3/);
     assert.match(openTarget.appendSystemPrompt[0], /Recent Session Handoff/);
     assert.match(openTarget.appendSystemPrompt[0], /\*\*Assistant:\*\* Hello!/);
