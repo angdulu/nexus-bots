@@ -85,6 +85,7 @@ export const botAgentConfig = z.object({
   model: shortId.optional(),
   thinkingOptionId: shortId.optional(),
   modeId: shortId.optional(),
+  useForRollover: z.literal(true).optional(),
 });
 export type BotAgentConfig = z.infer<typeof botAgentConfig>;
 
@@ -113,6 +114,22 @@ export const rolloverTimelineDataSchema = z.object({
 });
 export type RolloverTimelineData = z.infer<typeof rolloverTimelineDataSchema>;
 
+export const botLookSchema = z.object({
+  json: z.string().max(64_000).refine((value) => {
+    try {
+      const look: unknown = JSON.parse(value);
+      return !!look && typeof look === "object" && !Array.isArray(look);
+    } catch {
+      return false;
+    }
+  }),
+  png: z.base64().max(1_500_000).refine((value) => {
+    // Fixed PNG signature, 13-byte IHDR and 512 × 512 dimensions.
+    return value.startsWith("iVBORw0KGgoAAAANSUhEUgAAAgAAAAIA");
+  }),
+});
+export type BotLook = z.infer<typeof botLookSchema>;
+
 export const botProfile = z.object({
   name,
   portrait: portrait.optional(),
@@ -138,6 +155,7 @@ export const botSchema = z.object({
   color,
   avatar: avatar.optional(),
   avatarColor: color.optional(),
+  look: botLookSchema.optional(),
   cwd: workingDirectory,
   workspaceId: shortId.nullable().optional(),
   agentId: shortId.nullable().optional(),
@@ -187,6 +205,7 @@ export const botRpc = defineRpc({
     z.object({ op: z.literal("list") }),
     z.object({ op: z.literal("create"), profile: botProfile }),
     z.object({ op: z.literal("update"), id: botId, profile: botProfileUpdate }),
+    z.object({ op: z.literal("set-look"), id: botId, look: botLookSchema }),
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
     z.object({ op: z.literal("reopenRecent"), agentId: shortId }),

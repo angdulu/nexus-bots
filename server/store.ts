@@ -5,11 +5,13 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_BOT_CWD,
   defaultBotColor,
+  botLookSchema,
   isAvatarId,
   mergeBotOrder,
   portraitChoices,
   slugifyBotName,
   type BotRollover,
+  type BotLook,
   type Bot,
   type BotAgentConfig,
   type BotProfileInput,
@@ -61,6 +63,7 @@ function sanitizeAgentConfig(raw: unknown): BotAgentConfig | null {
     config.thinkingOptionId = obj.thinkingOptionId.trim();
   }
   if (typeof obj.modeId === "string" && obj.modeId.trim()) config.modeId = obj.modeId.trim();
+  if (obj.useForRollover === true) config.useForRollover = true;
   return config;
 }
 
@@ -215,6 +218,7 @@ function parseStoredEntries(
       ? null
       : (typeof entry.agentId === "string" && entry.agentId.trim() ? entry.agentId.trim() : null);
     const agentConfig = sanitizeAgentConfig(entry.agentConfig);
+    const look = botLookSchema.safeParse(entry.look).data;
     const rolePrompt = typeof entry.rolePrompt === "string" && entry.rolePrompt.trim()
       ? entry.rolePrompt.trim()
       : undefined;
@@ -227,6 +231,7 @@ function parseStoredEntries(
       color: isHexColor(entry.color) ? entry.color : defaultBotColor,
       ...(isAvatarId(entry.avatar) ? { avatar: entry.avatar } : {}),
       ...(isHexColor(entry.avatarColor) ? { avatarColor: entry.avatarColor } : {}),
+      ...(look ? { look } : {}),
       cwd: rawCwd,
       workspaceId,
       agentId,
@@ -424,6 +429,14 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
           ...profile.rollover,
         });
       }
+      await saveLocked(bots);
+      return bot;
+    }),
+
+    setLook: (id: string, look: BotLook) => withStoreLock(async () => {
+      const bots = await readLocked();
+      const bot = find(bots, id);
+      bot.look = look;
       await saveLocked(bots);
       return bot;
     }),

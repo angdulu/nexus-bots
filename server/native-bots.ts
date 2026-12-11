@@ -177,15 +177,19 @@ export async function resolveNativeAgentConfig(
   inheritedConfig?: BotAgentConfig | null,
 ): Promise<ResolvedBotConfig> {
   const providers = paseo.providers as ProviderCatalog;
-  if (inheritedConfig) {
+  const useSaved = bot.agentConfig?.useForRollover === true;
+  const primary = useSaved ? bot.agentConfig : inheritedConfig;
+  const fallback = useSaved ? inheritedConfig : bot.agentConfig;
+  if (primary) {
     try {
-      return await resolveBotConfig(providers, cwd, inheritedConfig);
-    } catch {
-      // Fall back to saved bot config or provider default when inherited config is no longer selectable.
+      return await resolveBotConfig(providers, cwd, primary);
+    } catch (error) {
+      // A previously selected model may have left the provider's catalog.
+      if (useSaved && !fallback) throw error;
     }
   }
-  return bot.agentConfig
-    ? resolveBotConfig(providers, cwd, bot.agentConfig)
+  return fallback
+    ? resolveBotConfig(providers, cwd, fallback)
     : selectDefaultConfig(providers, cwd);
 }
 

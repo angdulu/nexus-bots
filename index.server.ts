@@ -296,6 +296,11 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           notify();
           return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
         }
+        case "set-look": {
+          const bot = await store.setLook(input.id, input.look);
+          notify();
+          return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
+        }
         case "delete": {
           const bot = await store.get(input.id);
           await retireBotAgent(bot, async () => {

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { createBotService } from "../index.server.ts";
 import {
   NATIVE_WORKSPACE_MODE,
+  resolveNativeAgentConfig,
   SHARED_BOTS_WORKSPACE_MARKER,
   SHARED_BOTS_WORKSPACE_TITLE,
 } from "../server/native-bots.ts";
@@ -328,4 +329,19 @@ test("agent-options lists available providers, models, thinking options, and mod
     await rm(dataDir, { recursive: true, force: true });
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test("explicit bot defaults override rollover inheritance while older bots still inherit", async () => {
+  const { paseo } = createMockPaseo();
+  const active = { provider: "claude", model: "claude-opus-5-5", thinkingOptionId: "max" };
+  const saved = { provider: "antigravity", model: "gemini-4-neon", thinkingOptionId: "high" };
+  const legacy = await resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), active);
+  assert.equal(legacy.provider, "claude/claude-opus-5-5");
+  assert.equal(legacy.thinkingOptionId, "max");
+
+  const explicit = await resolveNativeAgentConfig(paseo, {
+    agentConfig: { ...saved, useForRollover: true },
+  }, tmpdir(), active);
+  assert.equal(explicit.provider, "antigravity/gemini-4-neon");
+  assert.equal(explicit.thinkingOptionId, "high");
 });

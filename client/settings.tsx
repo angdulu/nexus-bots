@@ -379,7 +379,10 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
           </View>
           <Label theme={theme} size="caption" muted>{selectedAvatar?.label ?? "Original"}</Label>
           <Portrait
-            pet={{ portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultBotColor, avatar, avatarColor }}
+            pet={{
+              portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultBotColor, avatar, avatarColor,
+              look: editingAvatar ? undefined : bot?.look,
+            }}
             size={28}
           />
           <Icon name={editingAvatar ? "ChevronUp" : "ChevronDown"} size={14} color={theme.colors.foregroundMuted} />
