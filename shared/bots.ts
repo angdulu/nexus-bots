@@ -230,6 +230,20 @@ export const sendToBotRpc = defineRpc({
 
 export type SendToBotInput = z.infer<typeof sendToBotRpc.input>;
 
+export const photoPreviewSchema = z.object({
+  id: shortId,
+  sourceName: z.string().min(1).max(255),
+  fileName: z.string().min(1).max(255),
+  data: z.string().min(1).max(131_072),
+});
+export type PhotoPreview = z.infer<typeof photoPreviewSchema>;
+
+export const photoPreviewsRpc = defineRpc({
+  name: "photo-previews",
+  input: z.object({ id: botId, messageId: z.uuid(), attachmentId: shortId.optional() }),
+  output: z.object({ photos: z.array(photoPreviewSchema).max(6).optional(), error: z.string().optional() }),
+});
+
 export const botRpc = defineRpc({
   name: "bots",
   input: z.discriminatedUnion("op", [

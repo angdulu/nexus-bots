@@ -1,0 +1,121 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdir, open, readFile, realpath } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
+import { photoPreviewSchema, type PhotoPreview, type SendToBotInput } from "../shared/bots.ts";
+import { writeJsonAtomic } from "./store.ts";
+
+export const MAX_PREVIEW_MESSAGES = 24;
+export const MAX_PREVIEWS_PER_MESSAGE = 6;
+const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
+const MAX_PREVIEW_BYTES = 96 * 1024;
+const MAX_PREVIEW_DIMENSION = 480;
+const uploadId = /^upload_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+type IndexEntry = { messageId: string; slot: number };
+type PreviewSlot = { messageId: string; previews: PhotoPreview[] };
+
+function hash(value: string) {
+  return createHash("sha256").update(value.toLowerCase()).digest("hex");
+}
+
+async function uploadedBytes(root: string, file: NonNullable<SendToBotInput["attachments"]>[number]) {
+  if (!uploadId.test(file.id) || basename(file.fileName) !== file.fileName ||
+      file.fileName === "." || file.fileName === "..") return null;
+  const uploads = await realpath(root);
+  // Only the daemon's upload ID and filename are used. The caller's path is never opened.
+  const path = join(uploads, file.id, file.fileName);
+  if (await realpath(path) !== path) return null;
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size !== file.size || info.size > MAX_SOURCE_BYTES) return null;
+    const bytes = Buffer.alloc(info.size);
+    return (await handle.read(bytes, 0, bytes.length, 0)).bytesRead === bytes.length ? bytes : null;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function thumbnail(id: string, name: string, bytes: Buffer | null): Promise<PhotoPreview | null> {
+  if (!bytes?.length || bytes.length > MAX_SOURCE_BYTES) return null;
+  const raster = bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) ||
+    bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ||
+    /^GIF8[79]a/.test(bytes.toString("ascii", 0, 6)) ||
+    (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP");
+  if (!raster) return null;
+  const { default: sharp } = await import("sharp");
+  const image = sharp(bytes, { limitInputPixels: 16_000_000 });
+  const resized = image.rotate()
+    .resize(MAX_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION, { fit: "inside", withoutEnlargement: true })
+    .flatten({ background: "#ffffff" });
+  let jpeg = await resized.clone().jpeg({ quality: 68 }).toBuffer();
+  if (jpeg.length > MAX_PREVIEW_BYTES) jpeg = await resized.jpeg({ quality: 45 }).toBuffer();
+  if (jpeg.length > MAX_PREVIEW_BYTES) return null;
+  return { id, sourceName: name, fileName: `${basename(name, extname(name)).slice(0, 180) || "Photo"}.jpg`, data: jpeg.toString("base64") };
+}
+
+async function readJson<T>(file: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await readFile(file, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+const slotFile = (directory: string, slot: number) => join(directory, `slot-${slot}.json`);
+
+export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: Promise<string>) {
+  const botDirectory = async (botId: string) => join(await dataPath, "photo-previews", hash(botId));
+
+  return {
+    // The send gate serializes updates for the same bot. Preview failures never change delivery.
+    async remember(input: SendToBotInput) {
+      const uploaded = (input.attachments ?? []).filter((file) => file.role === "image");
+      const inline = input.images ?? [];
+      if (uploaded.length === 0 && inline.length === 0) return;
+
+      const previews: PhotoPreview[] = [];
+      for (const file of uploaded.slice(0, MAX_PREVIEWS_PER_MESSAGE)) {
+        const bytes = await uploadedBytes(await uploadsPath, file).catch(() => null);
+        const preview = await thumbnail(file.id, file.fileName, bytes).catch(() => null);
+        if (preview && !previews.some(({ id }) => id === preview.id)) previews.push(preview);
+      }
+      for (const [index, image] of inline.slice(0, MAX_PREVIEWS_PER_MESSAGE - previews.length).entries()) {
+        if (!image.mimeType.startsWith("image/") || image.data.length > Math.ceil(MAX_SOURCE_BYTES / 3) * 4) continue;
+        const preview = await thumbnail(`inline-${index}`, `Photo ${index + 1}`, Buffer.from(image.data, "base64"))
+          .catch(() => null);
+        if (preview) previews.push(preview);
+      }
+      if (previews.length === 0) return;
+
+      const directory = await botDirectory(input.id);
+      const indexFile = join(directory, "index.json");
+      const index = await readJson<IndexEntry[]>(indexFile) ?? [];
+      const messageId = input.messageId.toLowerCase();
+      const previous = index.find((entry) => entry.messageId === messageId);
+      const freeSlot = Array.from({ length: MAX_PREVIEW_MESSAGES }, (_, slot) => slot)
+        .find((slot) => !index.some((entry) => entry.slot === slot));
+      const slot = previous?.slot ?? freeSlot ?? index.at(-1)?.slot;
+      if (slot === undefined) return;
+
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      // Fixed slots bound disk use without deleting files. Publish the index after the slot is ready.
+      await writeJsonAtomic(slotFile(directory, slot), { messageId, previews });
+      await writeJsonAtomic(indexFile, [{ messageId, slot }, ...index.filter((entry) => entry.slot !== slot)]);
+    },
+
+    async read(botId: string, messageId: string, attachmentId?: string): Promise<PhotoPreview[]> {
+      const directory = await botDirectory(botId);
+      const key = messageId.toLowerCase();
+      const index = await readJson<IndexEntry[]>(join(directory, "index.json"));
+      const entry = index?.find((item) => item.messageId === key);
+      if (!entry || !Number.isInteger(entry.slot) || entry.slot < 0 || entry.slot >= MAX_PREVIEW_MESSAGES) return [];
+      const saved = await readJson<PreviewSlot>(slotFile(directory, entry.slot));
+      // A concurrent writer may have reused this slot after we read the index.
+      if (saved?.messageId !== key) return [];
+      const previews = photoPreviewSchema.array().max(MAX_PREVIEWS_PER_MESSAGE).parse(saved.previews);
+      return attachmentId === undefined ? previews : previews.filter(({ id }) => id === attachmentId);
+    },
+  };
+}

@@ -17,6 +17,7 @@ import {
   validateWorkingDirectory,
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
+import { createPhotoPreviewStore } from "./server/photo-previews.ts";
 import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createBotStore, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
@@ -33,6 +34,7 @@ import {
   botChanges,
   botRpc,
   sendToBotRpc,
+  photoPreviewsRpc,
   type SendToBotInput,
   pushBody,
   type ClosedBot,
@@ -115,9 +117,11 @@ export type BotServiceOptions = {
   todoFile?: string;
   todoLock?: TodoLockOptions;
   todoWatchPollMs?: number;
+  photoUploadsDir?: string;
 };
 
 export function createBotService(dataPath: Promise<string>, options?: BotServiceOptions) {
+  const photoPreviews = createPhotoPreviewStore(dataPath, dataPath.then((path) => options?.photoUploadsDir ?? join(path, "uploads")));
   const storeReady = dataPath.then((path) => {
     const botsDir = options?.botsDir ?? path;
     const legacyFile = options?.legacyPetsFile !== undefined ? options.legacyPetsFile : join(path, "pets.json");
@@ -187,6 +191,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   }
 
   const rollover = createRolloverController({
+    rememberPhotos: photoPreviews.remember,
     storeReady,
     dataPath,
     currentHostId,
@@ -561,6 +566,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
+    async handlePhotoPreviews({ id, messageId, attachmentId }: { id: string; messageId: string; attachmentId?: string }) {
+      try {
+        return { photos: await photoPreviews.read(id, messageId, attachmentId) };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     async handleCoreFiles({ id, kind }: { id: string; kind?: CoreFileKind }) {
       try {
         const store = await storeReady;
@@ -629,6 +641,7 @@ export default function contribute(server: PluginServerContext) {
   const service = createBotService(dataPath, {
     botsDir: resolveBotsDir(),
     legacyPetsFile: join(root, "pets.json"),
+    photoUploadsDir: join(home, "uploads"),
   });
 
   // Completed to-dos used to stay in a Completed list; they now live in Trash.
@@ -641,6 +654,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
+  server.handle(photoPreviewsRpc, (input) => service.handlePhotoPreviews(input));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));

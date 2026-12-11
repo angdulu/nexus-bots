@@ -245,6 +245,7 @@ async function resolveContextUsage(
 export function createRolloverController(deps: {
   storeReady: Promise<BotStoreHandle>;
   dataPath: Promise<string>;
+  rememberPhotos?: (input: SendToBotInput) => Promise<void>;
   currentHostId: (paseo: PaseoClient) => Promise<string>;
   notify: () => void;
   options?: RolloverControllerOptions;
@@ -298,6 +299,9 @@ export function createRolloverController(deps: {
           activeTurnBehavior: "queue",
           images: input.images,
           attachments: input.attachments,
+        });
+        await deps.rememberPhotos?.(input).catch(() => {
+          console.error("Bots could not store photo previews for an accepted message.");
         });
         await writeJsonAtomic(file, { ...receipt, accepted: true });
       }

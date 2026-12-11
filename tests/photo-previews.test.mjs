@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import sharp from "sharp";
+import { createPhotoPreviewStore, MAX_PREVIEW_MESSAGES } from "../server/photo-previews.ts";
+
+const jpeg = sharp({ create: { width: 960, height: 720, channels: 3, background: "purple" } })
+  .jpeg().toBuffer();
+
+async function fixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), "nexus-photo-previews-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const uploads = join(directory, "uploads");
+  await mkdir(uploads);
+  const photos = createPhotoPreviewStore(Promise.resolve(directory), Promise.resolve(uploads));
+  return { directory, uploads, photos };
+}
+
+test("previews use the daemon upload receipt and read only by bot, message and attachment", async (t) => {
+  const { directory, uploads, photos } = await fixture(t);
+  const id = randomUUID();
+  const messageId = randomUUID();
+  const attachmentId = `upload_${randomUUID()}`;
+  const fileName = "Family photo.jpg";
+  const bytes = await jpeg;
+  await mkdir(join(uploads, attachmentId));
+  await writeFile(join(uploads, attachmentId, fileName), bytes);
+  const upload = { type: "uploaded_file", id: attachmentId, fileName, mimeType: "image/jpeg",
+    size: bytes.length, path: "/ignored/supplied/path", role: "image" };
+
+  await photos.remember({ id, messageId, text: "", attachments: [upload, upload] });
+
+  const [preview, ...duplicates] = await photos.read(id, messageId, attachmentId);
+  assert.equal(preview.id, attachmentId);
+  assert.equal(preview.sourceName, fileName);
+  assert.equal(duplicates.length, 0);
+  const result = Buffer.from(preview.data, "base64");
+  assert.ok(result.length <= 96 * 1024);
+  const image = await sharp(result).metadata();
+  assert.equal(image.format, "jpeg");
+  assert.equal(image.width, 480);
+  assert.equal(image.height, 360);
+  const base = join(directory, "photo-previews");
+  const [botDirectory] = await readdir(base);
+  const files = await readdir(join(base, botDirectory));
+  for (const file of files) {
+    assert.equal((await stat(join(base, botDirectory, file))).mode & 0o777, 0o600);
+  }
+  assert.deepEqual(await photos.read(randomUUID(), messageId), []);
+  assert.deepEqual(await photos.read(id, randomUUID()), []);
+  assert.deepEqual(await photos.read(id, messageId, randomUUID()), []);
+});
+
+test("preview retention is bounded and uploaded symlinks are ignored", async (t) => {
+  const { directory, uploads, photos } = await fixture(t);
+  const id = randomUUID();
+  const bytes = await jpeg;
+  const attachmentId = `upload_${randomUUID()}`;
+  const messageId = randomUUID();
+  const fileName = "outside.jpg";
+  await mkdir(join(uploads, attachmentId));
+  await writeFile(join(directory, fileName), bytes);
+  await symlink(join(directory, fileName), join(uploads, attachmentId, fileName));
+  await photos.remember({ id, messageId, text: "", attachments: [{
+    type: "uploaded_file", id: attachmentId, fileName, mimeType: "image/jpeg",
+    size: bytes.length, path: join(directory, fileName), role: "image",
+  }] });
+  assert.deepEqual(await photos.read(id, messageId), []);
+
+  const image = { mimeType: "image/jpeg", data: bytes.toString("base64") };
+  const oldest = randomUUID();
+  await photos.remember({ id, messageId: oldest, text: "", images: [image] });
+  for (let index = 0; index < MAX_PREVIEW_MESSAGES; index += 1) {
+    await photos.remember({ id, messageId: randomUUID(), text: "", images: [image] });
+  }
+  const latest = randomUUID();
+  await photos.remember({ id, messageId: latest, text: "", images: Array(10).fill(image) });
+
+  const base = join(directory, "photo-previews");
+  const [botDirectory] = await readdir(base);
+  const slots = (await readdir(join(base, botDirectory))).filter((file) => file.startsWith("slot-"));
+  assert.equal(slots.length, MAX_PREVIEW_MESSAGES);
+  assert.deepEqual(await photos.read(id, oldest), []);
+  assert.deepEqual((await photos.read(id, latest)).map(({ id }) => id),
+    ["inline-0", "inline-1", "inline-2", "inline-3", "inline-4", "inline-5"]);
+});

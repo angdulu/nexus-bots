@@ -29,7 +29,8 @@
     "zod": "^4.4.3"
   },
   "dependencies": {
-    "@getpaseo/client": "0.20.2"
+    "@getpaseo/client": "0.20.2",
+    "sharp": "^0.34.5"
   },
   "overrides": {
     "@getpaseo/client": {
