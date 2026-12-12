@@ -172,7 +172,13 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   return false;
 }
 
-async function hasActiveOrRecentChild(paseo: PaseoClient, parentAgentId: string, nowMs: number): Promise<boolean> {
+function isBusy(agent: AgentSnapshot): boolean {
+  return agent.status === "running" || agent.status === "initializing" || Boolean(agent.pendingPermissions?.length);
+}
+
+type RolloverReason = "threshold" | "manual" | "overflow";
+
+async function hasBlockingChild(paseo: PaseoClient, parentAgentId: string, nowMs: number, reason: RolloverReason): Promise<boolean> {
   let cursor: string | undefined;
   do {
     // Must pass includeBackground: true so agents in background bot workspaces are returned.
@@ -182,7 +188,8 @@ async function hasActiveOrRecentChild(paseo: PaseoClient, parentAgentId: string,
       const extra = agent as typeof agent & { parentAgentId?: string | null };
       const isChild = extra.parentAgentId === parentAgentId || agent.labels?.["paseo.parent-agent-id"] === parentAgentId;
       if (!isChild) continue;
-      if (agent.status === "running" || agent.status === "initializing") return true;
+      if (isBusy(agent)) return true;
+      if (reason === "manual") continue;
       // Paseo updates updatedAt for terminal turn events and exposes it in the agent list.
       const ageMs = nowMs - Date.parse(agent.updatedAt);
       if (ageMs >= 0 && ageMs < RECENT_CHILD_ACTIVITY_MS) return true;
@@ -366,10 +373,6 @@ export function createRolloverController(deps: {
     } while (cursor);
   }
 
-  function isBusy(agent: AgentSnapshot): boolean {
-    return agent.status === "running" || agent.status === "initializing" || Boolean(agent.pendingPermissions?.length);
-  }
-
   async function processRecovery(paseo: PaseoClient, agentId: string, finished?: FinishedTurn): Promise<string | null> {
     return serializeAgent(agentId, async () => {
       const entry = await recovery.get(agentId);
@@ -525,7 +528,7 @@ export function createRolloverController(deps: {
     paseo: PaseoClient,
     bot: StoredBot,
     agentId: string,
-    { allowOverflowStatus }: { allowOverflowStatus: boolean },
+    { reason, allowOverflowStatus }: { reason: RolloverReason; allowOverflowStatus: boolean },
   ): Promise<
     | { ready: true; snap: AgentSnapshot; usage: Awaited<ReturnType<typeof resolveContextUsage>>; atHardCeiling: boolean }
     | { ready: false; code: string; deferrable: boolean }
@@ -562,7 +565,7 @@ export function createRolloverController(deps: {
       return { ready: false, code: "ROLLOVER_BUSY", deferrable: true };
     }
 
-    if (await hasActiveOrRecentChild(paseo, agentId, now())) {
+    if (await hasBlockingChild(paseo, agentId, now(), reason)) {
       return { ready: false, code: "ROLLOVER_SUBAGENTS_ACTIVE", deferrable: true };
     }
 
@@ -623,7 +626,7 @@ export function createRolloverController(deps: {
     botId: string,
     params: {
       expectedAgentId?: string;
-      reason: "threshold" | "manual" | "overflow";
+      reason: RolloverReason;
       skipWrapUp?: boolean;
       failedTurnId?: string | null;
       usage?: { usedTokens: number | null; maxTokens: number | null };
@@ -675,6 +678,7 @@ export function createRolloverController(deps: {
       }
 
       const readiness = await checkReadiness(paseo, bot, oldAgentId, {
+        reason: params.reason,
         allowOverflowStatus: params.reason === "overflow" || Boolean(params.skipWrapUp),
       });
       if (!readiness.ready) {
@@ -686,7 +690,7 @@ export function createRolloverController(deps: {
 
       const oldRef = paseo.agents.ref(oldAgentId);
       let latestSnap = readiness.snap;
-      let effectiveReason: "threshold" | "manual" | "overflow" = params.reason;
+      let effectiveReason: RolloverReason = params.reason;
       let wrapUpSummary: string | null = null;
       const usage = readiness.usage.usedTokens === null ? params.usage ?? readiness.usage : readiness.usage;
 

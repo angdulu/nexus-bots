@@ -1018,7 +1018,30 @@ test("manual rollover requires wrap-up; legacy linked chats remain excluded from
       { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "Manual wrap test" } },
       { seqStart: 2, turnId: "t1", item: { type: "assistant_message", text: "Manual reply" } },
     ];
-    const rolled = await service.handleRpc({ op: "newSession", id: atlas.id, wrapUp: true }, paseo);
+    const roll = () => service.handleRpc({ op: "newSession", id: atlas.id, wrapUp: true }, paseo);
+    liveAtlas.status = "running";
+    assert.equal((await roll()).error, "ROLLOVER_BUSY");
+    liveAtlas.status = "idle";
+    state.queues[firstId] = [{ messageId: "queued", text: "Wait" }];
+    assert.equal((await roll()).error, "ROLLOVER_BUSY");
+    state.queues[firstId] = [];
+    liveAtlas.backgroundWork = { count: 1 };
+    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
+    liveAtlas.backgroundWork = { count: 0 };
+
+    const child = { id: "worker", parentAgentId: firstId, status: "running", pendingPermissions: [] };
+    state.agents.push(child);
+    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
+    child.status = "initializing";
+    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
+    child.status = "idle";
+    child.pendingPermissions = [{ id: "permission" }];
+    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
+    assert.equal(state.runCalls.length, 0);
+
+    child.pendingPermissions = [];
+    child.updatedAt = new Date().toISOString();
+    const rolled = await roll();
     assert.equal(rolled.error, undefined);
     assert.equal(state.runCalls.length, 1);
     const secondId = rolled.agent.id;
