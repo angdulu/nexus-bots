@@ -157,7 +157,11 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
   const allServerFiles = ["index.server.ts", ...serverEntries];
   const nativeLifecycleModule = "server/native-bots.ts";
   const rolloverModule = "server/rollover.ts";
-  const handoffModule = "server/handoff.ts";
+  const timelineModules = new Set(["server/handoff.ts", "server/cards.ts"]);
+  const agentTools = new Map([
+    ["server/decisions.ts", ["decision_inbox"]],
+    ["server/cards.ts", ["bighelp_render_card"]],
+  ]);
   const hookEntryModule = "index.server.ts";
 
   // Strictly forbidden across EVERY server module.
@@ -199,8 +203,8 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     }
     const tools = [...content.matchAll(/\bdefineAgentTool\s*\(\s*\{\s*name:\s*"([^"]+)"/g)];
     const definitions = [...content.matchAll(/\bdefineAgentTool\s*\(/g)];
-    assert.deepEqual(tools.map((match) => match[1]), rel === "server/decisions.ts" ? ["decision_inbox"] : [],
-      "The decision inbox is the only agent tool contributed by the plugin");
+    assert.deepEqual(tools.map((match) => match[1]), agentTools.get(rel) ?? [],
+      `Unexpected agent tool in ${rel}`);
     assert.equal(definitions.length, tools.length, `${rel} must declare any agent tool by name`);
     if (rel !== nativeLifecycleModule) {
       for (const pattern of nativeOnlyMutations) {
@@ -212,8 +216,8 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
         assert.equal(pattern.test(content), false, `${rel} must not call ${pattern}; only ${rolloverModule} may`);
       }
     }
-    if (rel !== handoffModule) {
-      assert.equal(/timeline\.append\s*\(/.test(content), false, `${rel} must not append timeline items; only ${handoffModule} may`);
+    if (!timelineModules.has(rel)) {
+      assert.equal(/timeline\.append\s*\(/.test(content), false, `${rel} must not append timeline items; only handoff and card delivery may`);
     }
     if (rel !== hookEntryModule) {
       assert.equal(hookRegistrationPattern.test(content), false, `${rel} must not register hooks; only ${hookEntryModule} may`);

@@ -1,3 +1,4 @@
+import { createCardTool } from "./server/cards.ts";
 import { decisionsRpc } from "./shared/decisions.ts";
 import { createDecisionStore, createDecisionTool } from "./server/decisions.ts";
 import { botSchedulesRpc } from "./shared/schedules.ts";
@@ -173,6 +174,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       await writeJsonAtomic(await workerOutcomePath, Object.fromEntries(entries.slice(-1_000)));
     });
   }
+  const cardTool = createCardTool();
   const decisionTool = createDecisionTool(decisions, async (id) => (await storeReady).get(id), errorCode);
   let closedBot: ClosedBot | undefined;
   const retiringAgents = new Set<string>();
@@ -557,7 +559,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     return { ...opened, tools: [...opened.tools, {
       ...decisionTool,
       description: `${decisionTool.description} Your botId is ${botId}.`,
-    }] };
+    }, cardTool] };
   }
 
   async function handleAgentTurnAfter(
