@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readFile, realpath } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
-import { photoPreviewSchema, type PhotoPreview, type SendToBotInput } from "../shared/bots.ts";
+import { photoPreviewSchema, type PhotoPreview, type PhotoUpload, type SendToBotInput } from "../shared/bots.ts";
 import { writeJsonAtomic } from "./store.ts";
 
 export const MAX_PREVIEW_MESSAGES = 24;
@@ -18,7 +18,7 @@ function hash(value: string) {
   return createHash("sha256").update(value.toLowerCase()).digest("hex");
 }
 
-async function uploadedBytes(root: string, file: NonNullable<SendToBotInput["attachments"]>[number]) {
+async function uploadedBytes(root: string, file: PhotoUpload) {
   if (!uploadId.test(file.id) || basename(file.fileName) !== file.fileName ||
       file.fileName === "." || file.fileName === "..") return null;
   const uploads = await realpath(root);
@@ -68,6 +68,18 @@ const slotFile = (directory: string, slot: number) => join(directory, `slot-${sl
 export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: Promise<string>) {
   const botDirectory = async (botId: string) => join(await dataPath, "photo-previews", hash(botId));
 
+  async function readStored(botId: string, messageId: string): Promise<PhotoPreview[]> {
+    const directory = await botDirectory(botId);
+    const key = messageId.toLowerCase();
+    const index = await readJson<IndexEntry[]>(join(directory, "index.json"));
+    const entry = index?.find((item) => item.messageId === key);
+    if (!entry || !Number.isInteger(entry.slot) || entry.slot < 0 || entry.slot >= MAX_PREVIEW_MESSAGES) return [];
+    const saved = await readJson<PreviewSlot>(slotFile(directory, entry.slot));
+    // A concurrent writer may have reused this slot after we read the index.
+    if (saved?.messageId !== key) return [];
+    return photoPreviewSchema.array().max(MAX_PREVIEWS_PER_MESSAGE).parse(saved.previews);
+  }
+
   return {
     // The send gate serializes updates for the same bot. Preview failures never change delivery.
     async remember(input: SendToBotInput) {
@@ -105,17 +117,19 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
       await writeJsonAtomic(indexFile, [{ messageId, slot }, ...index.filter((entry) => entry.slot !== slot)]);
     },
 
-    async read(botId: string, messageId: string, attachmentId?: string): Promise<PhotoPreview[]> {
-      const directory = await botDirectory(botId);
-      const key = messageId.toLowerCase();
-      const index = await readJson<IndexEntry[]>(join(directory, "index.json"));
-      const entry = index?.find((item) => item.messageId === key);
-      if (!entry || !Number.isInteger(entry.slot) || entry.slot < 0 || entry.slot >= MAX_PREVIEW_MESSAGES) return [];
-      const saved = await readJson<PreviewSlot>(slotFile(directory, entry.slot));
-      // A concurrent writer may have reused this slot after we read the index.
-      if (saved?.messageId !== key) return [];
-      const previews = photoPreviewSchema.array().max(MAX_PREVIEWS_PER_MESSAGE).parse(saved.previews);
-      return attachmentId === undefined ? previews : previews.filter(({ id }) => id === attachmentId);
+    async read(botId: string, messageId: string, attachmentId?: string, uploads: PhotoUpload[] = []) {
+      const stored = await readStored(botId, messageId);
+      if (stored.length) return attachmentId === undefined ? stored : stored.filter(({ id }) => id === attachmentId);
+
+      const previews: PhotoPreview[] = [];
+      for (const file of uploads.slice(0, MAX_PREVIEWS_PER_MESSAGE)) {
+        if (!file.mimeType.startsWith("image/") || (attachmentId !== undefined && file.id !== attachmentId) ||
+            previews.some(({ id }) => id === file.id)) continue;
+        const bytes = await uploadedBytes(await uploadsPath, file).catch(() => null);
+        const preview = await thumbnail(file.id, file.fileName, bytes).catch(() => null);
+        if (preview) previews.push(preview);
+      }
+      return previews;
     },
   };
 }

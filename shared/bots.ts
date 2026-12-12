@@ -238,9 +238,17 @@ export const photoPreviewSchema = z.object({
 });
 export type PhotoPreview = z.infer<typeof photoPreviewSchema>;
 
+const photoUploadSchema = uploadedAttachment.pick({ id: true, fileName: true, mimeType: true, size: true });
+export type PhotoUpload = z.infer<typeof photoUploadSchema>;
+
 export const photoPreviewsRpc = defineRpc({
   name: "photo-previews",
-  input: z.object({ id: botId, messageId: z.uuid(), attachmentId: shortId.optional() }),
+  input: z.object({
+    id: botId,
+    messageId: shortId,
+    attachmentId: shortId.optional(),
+    uploads: photoUploadSchema.array().max(6).optional(),
+  }),
   output: z.object({ photos: z.array(photoPreviewSchema).max(6).optional(), error: z.string().optional() }),
 });
 

@@ -87,3 +87,32 @@ test("preview retention is bounded and uploaded symlinks are ignored", async (t)
   assert.deepEqual((await photos.read(id, latest)).map(({ id }) => id),
     ["inline-0", "inline-1", "inline-2", "inline-3", "inline-4", "inline-5"]);
 });
+
+test("Paseo timeline uploads get bounded read-only previews and reject path escapes", async (t) => {
+  const { directory, uploads, photos } = await fixture(t);
+  const id = randomUUID();
+  const messageId = "external-message";
+  const fileName = "Paseo photo.jpg";
+  const bytes = await jpeg;
+  const original = { id: `upload_${randomUUID()}`, fileName, mimeType: "image/jpeg", size: bytes.length };
+  const escaped = { ...original, id: `upload_${randomUUID()}` };
+  await mkdir(join(uploads, original.id));
+  await writeFile(join(uploads, original.id, fileName), bytes);
+  await writeFile(join(directory, fileName), bytes);
+  await symlink(directory, join(uploads, escaped.id));
+  const refs = [
+    escaped,
+    { ...original, fileName: `../../${fileName}` },
+    { ...original, mimeType: "text/plain" },
+  ];
+  assert.deepEqual(await photos.read(id, messageId, undefined, refs), []);
+
+  const previews = await photos.read(id, messageId, undefined, [...refs, original]);
+  assert.deepEqual(previews.map(({ id, sourceName }) => [id, sourceName]), [[original.id, fileName]]);
+  const data = Buffer.from(previews[0].data, "base64");
+  assert.ok(data.length <= 96 * 1024);
+  const { format, width, height } = await sharp(data).metadata();
+  assert.deepEqual({ format, width, height }, { format: "jpeg", width: 480, height: 360 });
+  assert.deepEqual(await photos.read(id, messageId), []);
+  assert.deepEqual((await readdir(directory)).sort(), [fileName, "uploads"].sort());
+});

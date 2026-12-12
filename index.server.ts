@@ -637,9 +637,9 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
-    async handlePhotoPreviews({ id, messageId, attachmentId }: { id: string; messageId: string; attachmentId?: string }) {
+    async handlePhotoPreviews({ id, messageId, attachmentId, uploads }: typeof photoPreviewsRpc.input._output) {
       try {
-        return { photos: await photoPreviews.read(id, messageId, attachmentId) };
+        return { photos: await photoPreviews.read(id, messageId, attachmentId, uploads) };
       } catch (error) {
         return { error: errorCode(error) };
       }
