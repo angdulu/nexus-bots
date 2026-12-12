@@ -70,3 +70,27 @@ test("a due schedule keeps its message ID across a restart and finishes once", a
   assert.equal(calls[1][2], schedule.prompt);
   assert.equal(await after.hasDue(), false);
 });
+
+test("choice approval validates current offer and delivers once to its owner", async t => {
+  const { decisionsRpc, decisionToolInput } = await import("../shared/decisions.ts");
+  const root = Promise.resolve(await fixture(t));
+  const store = createDecisionStore(root, Date.now);
+  const botId = randomUUID();
+  const post = { op: "post", title: "Trip", body: "Pick one", botId, choices: ["Train", "Bus"] };
+  assert.throws(() => decisionToolInput.parse({ ...post, choices: ["Bus", " Bus "] }));
+  const original = await store.change(decisionToolInput.parse(post));
+  const card = await store.change({ op: "update", botId, id: original.id, body: "New times" });
+  const request = decisionsRpc.input.parse({ op: "approve", id: card.id, messageId: randomUUID(),
+    revision: card.revision, answer: "Train" });
+  const sent = [];
+  const send = async (...args) => { sent.push(args); return "fixture"; };
+  for (const patch of [{ answer: undefined }, { answer: "Boat" }, { revision: original.revision }]) {
+    await assert.rejects(store.respond({ ...request, ...patch }, send), /DECISION_CHANGED/);
+  }
+  await assert.rejects(store.respond(request, async () => { throw Error("offline"); }), /offline/);
+  const restored = createDecisionStore(root, Date.now);
+  await assert.rejects(restored.respond({ ...request, answer: "Bus" }, send), /DECISION_CHANGED/);
+  await Promise.all([request, { ...request, messageId: randomUUID() }].map(r => restored.respond(r, send)));
+  assert.deepEqual(sent, [[botId, card.id, "approved, go ahead: Trip\n\nAnswer: Train"]]);
+  assert.equal((await restored.list())[0].answer, "Train");
+});

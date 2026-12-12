@@ -32,7 +32,7 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
       const inbox = await read();
       if (input.op === "post") {
         const { botId, title, body, status } = input;
-        const card = { id: randomUUID(), botId, title, body, status, createdAt: now() };
+        const card = { id: randomUUID(), botId, title, body, status, choices: input.choices, revision: randomUUID(), createdAt: now() };
         inbox.cards.push(card);
         await writeJsonAtomic(await path, inbox);
         return card;
@@ -44,6 +44,9 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
         card.completedAt ??= now();
       } else {
         if (card.status === "done") throw new Error("DECISION_CLOSED");
+        if (inbox.replies[card.id] && (card.choices || input.choices)) throw new Error("DECISION_PENDING");
+        card.revision = randomUUID();
+        if (input.choices) card.choices = input.choices;
         if (input.title !== undefined) card.title = input.title;
         if (input.body !== undefined) card.body = input.body;
         if (input.status !== undefined) card.status = input.status;
@@ -56,17 +59,28 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
       const inbox = await read();
       const card = inbox.cards.find((entry) => entry.id === input.id);
       if (!card) throw new Error("DECISION_NOT_FOUND");
+      if (input.op === "approve") {
+        if ((input.revision && input.revision !== card.revision) ||
+            (card.choices ? !input.answer || !card.choices.includes(input.answer) || !input.revision
+                          : input.answer !== undefined) ||
+            (card.answer && card.answer !== input.answer)) throw new Error("DECISION_CHANGED");
+        if (card.status === "done") {
+          if (card.choices && !card.answer) throw new Error("DECISION_CLOSED");
+          return card;
+        }
+        card.answer = input.answer;
+      } else if (input.messageId === card.id) {
+        throw new Error("DECISION_MESSAGE_ID_IN_USE");
+      }
       const expected = input.op === "approve" ? "approved, go ahead: " : "Reply on ";
-      const text = input.op === "approve" ? expected + card.title : expected + card.title + "\n\n" + input.text;
+      const text = input.op === "approve" ? expected + card.title + (card.answer ? "\n\nAnswer: " + card.answer : "")
+        : expected + card.title + "\n\n" + input.text;
       // Approval is one action per card, including after the phone restarts.
       const messageId = input.op === "approve" ? card.id : input.messageId;
       const prior = inbox.replies[messageId];
       if (prior && prior.cardId !== card.id) throw new Error("DECISION_MESSAGE_ID_IN_USE");
       if (!prior) {
-        if (card.status === "done") {
-          if (input.op === "approve") return card;
-          throw new Error("DECISION_CLOSED");
-        }
+        if (card.status === "done") throw new Error("DECISION_CLOSED");
         inbox.replies[messageId] = { cardId: card.id, text };
         await writeJsonAtomic(await path, inbox);
       }
@@ -91,6 +105,7 @@ export function createDecisionTool(
     title: "Decision inbox",
     description:
       "Post a card for Andrew only when work stops without his answer; update or close your own card with your Nexus bot ID.\n" +
+      "For single-pick approvals, supply choices as 2–12 distinct answer strings. Andrew selects one before approving.\n" +
       "Keep one card per matter (update the existing card instead of posting duplicates).\n" +
       "Close the card once Andrew has answered.",
     input: decisionToolInput,
