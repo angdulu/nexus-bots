@@ -62,7 +62,14 @@ export function createSpaces(root: Promise<string>, now: () => number,
       return { rows: [], receipts: [] };
     }
   }
-  const save = async (db: z.infer<typeof store>) => writeJsonAtomic(await path, db);
+  // This plugin is the sole writer. Avoid parsing all saved cards on each scheduler tick.
+  let nextDue: number | undefined;
+  const earliest = (db: z.infer<typeof store>) =>
+    db.rows.reduce((min, r) => Math.min(min, r.next ?? Infinity), Infinity);
+  async function save(db: z.infer<typeof store>) {
+    await writeJsonAtomic(await path, db);
+    nextDue = earliest(db);
+  }
   const prepare = (agentId: string, input: z.infer<typeof draft>) => serial(async () => {
     const db = await read();
     let r = db.rows.find(r => r.agentId === agentId && r.spaceId === input.spaceId);
@@ -84,7 +91,11 @@ export function createSpaces(root: Promise<string>, now: () => number,
       data_sources: [], root: "space", elements: { space: { type: "space_draft", props, children: [] } } }, new Date(now()));
   });
 
-  async function run(r: Row, send: Send) {
+  async function run(r: Row, send: Send, operationId?: string) {
+    // The same occurrence uses the same delivery receipt after a crash.
+    const key = [r.agentId, r.spaceId, r.live?.revision, operationId ?? r.next].join("/");
+    const hash = createHash("sha256").update(key).digest("hex");
+
     const v = r.live!;
     r.next = now() + v.minutes * 60000;
     r.failed = false;
@@ -93,7 +104,8 @@ export function createSpaces(root: Promise<string>, now: () => number,
       v.updated = now();
       return "now";
     }
-    const ticket = r.ticket = randomUUID();
+    const ticket = r.ticket = [hash.slice(0, 8), hash.slice(8, 12), "4" + hash.slice(13, 16),
+      "8" + hash.slice(17, 20), hash.slice(20, 32)].join("-");
     await send(r.agentId, ticket, [
       "Refresh this approved Today space using bighelp_refresh_space. Return only card data through that tool.",
       "spaceId=" + r.spaceId + " ticket=" + ticket, "Task: " + v.data.task,
@@ -139,7 +151,7 @@ export function createSpaces(root: Promise<string>, now: () => number,
           Object.assign(r, changes);
           if (title) r.live.title = title;
         } else {
-          try { ran = await run(r, send); }
+          try { ran = await run(r, send, input.operationId); }
           catch { return { error: "routine_failed" }; }
         }
       }
@@ -152,10 +164,14 @@ export function createSpaces(root: Promise<string>, now: () => number,
   const due = (r: Row) => !!r.live && !!r.next && r.next <= now();
   return {
     rpc,
-    hasDue: () => serial(async () => (await read()).rows.some(due)),
+    hasDue: () => serial(async () => {
+      nextDue ??= earliest(await read());
+      return nextDue <= now();
+    }),
     tick: (send: Send) => serial(async () => {
+      if (nextDue !== undefined && nextDue > now()) return;
       const db = await read();
-      for (const r of db.rows.filter(due)) {
+      for (const r of db.rows.filter(due).slice(0, 8)) {
         try { await run(r, send); } catch { r.failed = true; }
         await save(db);
       }

@@ -636,10 +636,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       await spaces.tick(send);
     },
     async handleSpaces(input: typeof spacesRpc.input._output, paseo: Paseo) {
-      if (input.op !== "list") {
-        try { await (await storeReady).get(input.agentId); } catch { return { error: "profile_not_found" }; }
+      const ids = new Set((await (await storeReady).list()).map(bot => bot.id));
+      const send = (id: string, messageId: string, text: string) => rollover.sendToBot(paseo, { id, messageId, text });
+      if (input.op === "list") {
+        const result = await spaces.rpc({ ...input, agentIds: input.agentIds.filter(id => ids.has(id)) }, send);
+        return { ...result, agents: Object.fromEntries(input.agentIds.map(id => [id, ids.has(id) ? "ok" : "profile_not_found"])) };
       }
-      return spaces.rpc(input, (id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text }));
+      if (!ids.has(input.agentId)) return { error: "profile_not_found" };
+      return spaces.rpc(input, send);
     },
     async handleSchedules(input: typeof botSchedulesRpc.input._output, paseo: Paseo) {
       try {

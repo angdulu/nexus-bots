@@ -157,10 +157,11 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
   const allServerFiles = ["index.server.ts", ...serverEntries];
   const nativeLifecycleModule = "server/native-bots.ts";
   const rolloverModule = "server/rollover.ts";
-  const timelineModules = new Set(["server/handoff.ts", "server/cards.ts"]);
+  const timelineModules = new Set(["server/handoff.ts", "server/cards.ts", "server/spaces.ts"]);
   const agentTools = new Map([
     ["server/decisions.ts", ["decision_inbox"]],
     ["server/cards.ts", ["bighelp_render_card"]],
+    ["server/spaces.ts", ["bighelp_draft_space", "bighelp_refresh_space"]],
   ]);
   const hookEntryModule = "index.server.ts";
 
