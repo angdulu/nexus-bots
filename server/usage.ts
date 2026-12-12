@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { z } from "zod";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
@@ -155,4 +158,47 @@ export async function readUsageHistory(file: string, now = Date.now()) {
     if (samples.some((sample) => sample.ts < now - USAGE_HISTORY_MS)) break;
   }
   return { asOf: now, providers: aggregateUsage([...rotated.reverse().flat(), ...active], now) };
+}
+
+const liveReports = z.array(z.object({
+  sourceId: z.string(), fetchedAt: z.string().nullish(),
+  report: z.object({
+    status: z.string(), windows: z.array(z.object({
+      label: z.string().nullish(), id: z.string().optional(),
+      remainingPct: z.number().nullish(), usedPct: z.number().nullish(),
+      resetsAt: z.string().nullish(), durationSeconds: z.number().nullish(),
+    })).nullish(),
+  }).nullish(),
+}));
+
+async function fetchReports(): Promise<unknown> {
+  const { stdout } = await promisify(execFile)("paseo", ["usage", "--refresh", "--json"],
+    { timeout: 15_000, maxBuffer: 4_000_000 });
+  return JSON.parse(stdout);
+}
+
+// Keep scheduled history read-only. A forced daemon call can still return cached windows.
+export async function refreshUsage(file: string, fetch = fetchReports) {
+  const freshSince = Date.now();
+  const [history, raw] = await Promise.all([readUsageHistory(file), fetch()]);
+  const reports = liveReports.parse(raw);
+  const asOf = Date.now();
+  const lines = reports.flatMap(({ sourceId, fetchedAt, report }) =>
+    (report?.windows ?? []).map(window => JSON.stringify({
+      ...window, label: window.label ?? window.id, sourceId, fetchedAt,
+      ts: new Date(asOf).toISOString(), status: report?.status,
+    })));
+  const live = aggregateUsage(parseUsageLines(lines.join("\n")), asOf);
+  for (const provider of history.providers) {
+    const current = live.find(p => p.sourceId === provider.sourceId)!;
+    for (const window of current.windows) {
+      if (window.status !== "available" || window.remainingPct === null ||
+          window.fetchedAt === null || window.fetchedAt < freshSince) continue;
+      const old = provider.windows.find(w => w.label === window.label);
+      if (old) Object.assign(old, window, { history: old.history });
+      else provider.windows.push(window);
+      provider.status = "available";
+    }
+  }
+  return { ...history, asOf, freshSince };
 }

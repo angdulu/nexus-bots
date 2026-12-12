@@ -29,6 +29,6 @@ export type UsageProvider = z.infer<typeof providerSchema>;
 
 export const usageRpc = defineRpc({
   name: "usage",
-  input: z.object({}),
-  output: z.object({ asOf: z.number(), providers: z.array(providerSchema) }),
+  input: z.object({ refresh: z.boolean().optional() }),
+  output: z.object({ asOf: z.number(), freshSince: z.number().optional(), providers: z.array(providerSchema) }),
 });

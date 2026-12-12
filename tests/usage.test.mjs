@@ -87,3 +87,17 @@ test("reads the active log and correctly named archives, including during rotati
   assert.deepEqual(snapshot.providers[0].windows[0].history.map((point) => point.remainingPct), [77, 66, 55]);
   assert.equal(snapshot.providers[0].windows[0].remainingPct, 55);
 });
+
+test("manual refresh uses source time and rejects cached readings", async t => {
+  const { refreshUsage } = await import("../server/usage.ts");
+  const root = await mkdtemp(join(tmpdir(), "usage-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const result = await refreshUsage(join(root, "data.jsonl"), async () =>
+    ["claude", "codex"].map((sourceId, i) => ({
+      sourceId, fetchedAt: iso(Date.now() - i * hour),
+      report: { status: "available", windows: [{ label: "Weekly", usedPct: 37 }] },
+    })));
+  const { providers } = usageRpc.output.parse(result);
+  assert.equal(providers[0].windows[0].remainingPct, 63);
+  assert.equal(providers[1].windows.length, 0);
+});

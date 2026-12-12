@@ -48,7 +48,7 @@ import {
   type Bot,
 } from "./shared/bots.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
-import { readUsageHistory, resolveUsageFilePath } from "./server/usage.ts";
+import { refreshUsage, readUsageHistory, resolveUsageFilePath } from "./server/usage.ts";
 import { usageRpc } from "./shared/usage.ts";
 import { coreFilesRpc } from "./shared/core-files.ts";
 import { coreFileKinds, coreFilePaths, readCoreFile, type CoreFileKind } from "./server/core-files.ts";
@@ -750,7 +750,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
   const usageFile = resolveUsageFilePath();
-  server.handle(usageRpc, () => readUsageHistory(usageFile));
+  server.handle(usageRpc, ({ refresh }) => refresh ? refreshUsage(usageFile) : readUsageHistory(usageFile));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(botChanges, (_, { push, signal }) => {
     const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });
