@@ -89,7 +89,10 @@ export function createDecisionTool(
   return defineAgentTool({
     name: "decision_inbox",
     title: "Decision inbox",
-    description: "Post a question, review request, or planned task for Andrew, or update or close your own card. Use your Nexus bot ID.",
+    description:
+      "Post a card for Andrew only when work stops without his answer; update or close your own card with your Nexus bot ID.\n" +
+      "Keep one card per matter (update the existing card instead of posting duplicates).\n" +
+      "Close the card once Andrew has answered.",
     input: decisionToolInput,
     async execute(input, { agent }) {
       try {
