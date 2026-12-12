@@ -94,3 +94,29 @@ test("choice approval validates current offer and delivers once to its owner", a
   assert.deepEqual(sent, [[botId, card.id, "approved, go ahead: Trip\n\nAnswer: Train"]]);
   assert.equal((await restored.list())[0].answer, "Train");
 });
+
+test("owner edits invalidate stale actions and archive never delivers or approves", async t => {
+  const { decisionsRpc } = await import("../shared/decisions.ts");
+  const root = Promise.resolve(await fixture(t));
+  const store = createDecisionStore(root, Date.now);
+  const botId = randomUUID();
+  const card = await store.change({ op: "post", botId, title: "Trip", body: "Pick", status: "review", choices: ["A", "B"] });
+  const act = input => store.respond(decisionsRpc.input.parse(input), async () => assert.fail("unexpected delivery"));
+  const ref = { id: card.id, revision: card.revision };
+  const edit = { ...ref, op: "edit", title: "New trip", body: "Choose" };
+  const updated = await act(edit);
+  assert.deepEqual(updated.choices, card.choices);
+  assert.equal(updated.title, edit.title);
+  assert.notEqual(updated.revision, card.revision);
+  for (const action of [edit, { ...ref, op: "archive" }, { ...ref, op: "approve", answer: "A", messageId: randomUUID() }]) {
+    await assert.rejects(act(action), /DECISION_CHANGED/);
+  }
+  const current = { id: card.id, revision: updated.revision };
+  const archived = await act({ ...current, op: "archive" });
+  assert.equal(archived.status, "review");
+  assert.equal(archived.completedAt, undefined);
+  assert.deepEqual(await act({ ...current, op: "archive" }), archived);
+  assert.deepEqual(await createDecisionStore(root, Date.now).list(), []);
+  await assert.rejects(act({ ...current, op: "approve", answer: "B", messageId: randomUUID() }), /DECISION_ARCHIVED/);
+  await assert.rejects(store.change({ op: "update", botId, id: card.id, title: "Again" }), /DECISION_ARCHIVED/);
+});

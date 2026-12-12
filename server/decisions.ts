@@ -26,7 +26,7 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
 
   return {
     list: () => serial(async () => (await read()).cards.filter(
-      (card) => card.completedAt === undefined || now() - card.completedAt < 86_400_000,
+      (card) => card.archivedAt === undefined && (card.completedAt === undefined || now() - card.completedAt < 86_400_000),
     )),
     change: (input: DecisionToolInput) => serial(async () => {
       const inbox = await read();
@@ -39,6 +39,7 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
       }
       const card = inbox.cards.find((entry) => entry.id === input.id && entry.botId === input.botId);
       if (!card) throw new Error("DECISION_NOT_FOUND");
+      if (card.archivedAt !== undefined) throw new Error("DECISION_ARCHIVED");
       if (input.op === "close") {
         card.status = "done";
         card.completedAt ??= now();
@@ -59,9 +60,29 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
       const inbox = await read();
       const card = inbox.cards.find((entry) => entry.id === input.id);
       if (!card) throw new Error("DECISION_NOT_FOUND");
+      if (input.revision !== undefined && input.revision !== (card.revision ?? null)) {
+        throw new Error("DECISION_CHANGED");
+      }
+      if (card.archivedAt !== undefined) {
+        if (input.op === "archive") return card;
+        throw new Error("DECISION_ARCHIVED");
+      }
+      // Owner changes share the delivery queue. Never alter an unconfirmed approval.
+      if (input.op === "archive" || input.op === "edit") {
+        if (card.status !== "done" && inbox.replies[card.id]) throw new Error("DECISION_PENDING");
+        if (input.op === "archive") {
+          card.archivedAt = now();
+        } else {
+          if (card.status === "done") throw new Error("DECISION_CLOSED");
+          card.title = input.title;
+          card.body = input.body;
+          card.revision = randomUUID();
+        }
+        await writeJsonAtomic(await path, inbox);
+        return card;
+      }
       if (input.op === "approve") {
-        if ((input.revision && input.revision !== card.revision) ||
-            (card.choices ? !input.answer || !card.choices.includes(input.answer) || !input.revision
+        if ((card.choices ? !input.answer || !card.choices.includes(input.answer) || !input.revision
                           : input.answer !== undefined) ||
             (card.answer && card.answer !== input.answer)) throw new Error("DECISION_CHANGED");
         if (card.status === "done") {
