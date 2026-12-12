@@ -107,6 +107,7 @@ test("owner edits invalidate stale actions and archive never delivers or approve
   const updated = await act(edit);
   assert.deepEqual(updated.choices, card.choices);
   assert.equal(updated.title, edit.title);
+  assert.equal(updated.body, card.body);
   assert.notEqual(updated.revision, card.revision);
   for (const action of [edit, { ...ref, op: "archive" }, { ...ref, op: "approve", answer: "A", messageId: randomUUID() }]) {
     await assert.rejects(act(action), /DECISION_CHANGED/);
@@ -119,4 +120,21 @@ test("owner edits invalidate stale actions and archive never delivers or approve
   assert.deepEqual(await createDecisionStore(root, Date.now).list(), []);
   await assert.rejects(act({ ...current, op: "approve", answer: "B", messageId: randomUUID() }), /DECISION_ARCHIVED/);
   await assert.rejects(store.change({ op: "update", botId, id: card.id, title: "Again" }), /DECISION_ARCHIVED/);
+});
+
+test("custom answers require explicit opt-in on the current offer", async t => {
+  const { decisionsRpc, decisionToolInput } = await import("../shared/decisions.ts");
+  const store = createDecisionStore(Promise.resolve(await fixture(t)), Date.now);
+  const botId = randomUUID();
+  const post = decisionToolInput.parse({ op: "post", botId, title: "Trip", body: "How?", choices: ["A", "B"], allowCustomAnswer: true });
+  const open = await store.change(post);
+  const request = card => decisionsRpc.input.parse({ op: "approve", id: card.id, revision: card.revision, messageId: randomUUID(), answer: " C " });
+  const sent = [];
+  const send = async (...args) => { sent.push(args); return "ok"; };
+  assert.equal((await store.respond(request(open), send)).answer, "C");
+  assert.match(sent[0][2], /Answer: C$/);
+  const other = await store.change(post);
+  const strict = await store.change(decisionToolInput.parse({ op: "update", id: other.id, botId, choices: ["A", "B"] }));
+  await assert.rejects(store.respond(request(strict), send), /DECISION_CHANGED/);
+  assert.equal(sent.length, 1);
 });

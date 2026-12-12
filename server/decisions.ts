@@ -32,7 +32,9 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
       const inbox = await read();
       if (input.op === "post") {
         const { botId, title, body, status } = input;
-        const card = { id: randomUUID(), botId, title, body, status, choices: input.choices, revision: randomUUID(), createdAt: now() };
+        const card = { id: randomUUID(), botId, title, body, status, choices: input.choices,
+          allowCustomAnswer: input.choices ? input.allowCustomAnswer : undefined,
+          needsInput: input.needsInput, revision: randomUUID(), createdAt: now() };
         inbox.cards.push(card);
         await writeJsonAtomic(await path, inbox);
         return card;
@@ -47,7 +49,13 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
         if (card.status === "done") throw new Error("DECISION_CLOSED");
         if (inbox.replies[card.id] && (card.choices || input.choices)) throw new Error("DECISION_PENDING");
         card.revision = randomUUID();
-        if (input.choices) card.choices = input.choices;
+        if (input.choices) {
+          card.choices = input.choices;
+          card.allowCustomAnswer = input.allowCustomAnswer;
+        } else if (card.choices && input.allowCustomAnswer !== undefined) {
+          card.allowCustomAnswer = input.allowCustomAnswer;
+        }
+        if (input.needsInput !== undefined) card.needsInput = input.needsInput;
         if (input.title !== undefined) card.title = input.title;
         if (input.body !== undefined) card.body = input.body;
         if (input.status !== undefined) card.status = input.status;
@@ -75,14 +83,13 @@ export function createDecisionStore(root: Promise<string>, now: () => number) {
         } else {
           if (card.status === "done") throw new Error("DECISION_CLOSED");
           card.title = input.title;
-          card.body = input.body;
           card.revision = randomUUID();
         }
         await writeJsonAtomic(await path, inbox);
         return card;
       }
       if (input.op === "approve") {
-        if ((card.choices ? !input.answer || !card.choices.includes(input.answer) || !input.revision
+        if ((card.choices ? !input.answer || (!card.allowCustomAnswer && !card.choices.includes(input.answer)) || !input.revision
                           : input.answer !== undefined) ||
             (card.answer && card.answer !== input.answer)) throw new Error("DECISION_CHANGED");
         if (card.status === "done") {
@@ -127,6 +134,7 @@ export function createDecisionTool(
     description:
       "Post a card for Andrew only when work stops without his answer; update or close your own card with your Nexus bot ID.\n" +
       "For single-pick approvals, supply choices as 2–12 distinct answer strings. Andrew selects one before approving.\n" +
+      "Only for open choices, set allowCustomAnswer=true alongside choices to allow a typed alternative (240 characters max). Omit for strict approvals. For a free-text question use blocked with needsInput=true and no choices.\n" +
       "Keep one card per matter (update the existing card instead of posting duplicates).\n" +
       "Close the card once Andrew has answered.",
     input: decisionToolInput,
