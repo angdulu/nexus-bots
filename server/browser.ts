@@ -29,9 +29,11 @@ export async function captureBrowserSnapshot(
   fetchJson: typeof fetch = fetch,
   createSocket: (url: string) => WebSocket = (url) => new WebSocket(url),
 ): Promise<{ data: string; mimeType: "image/jpeg"; title?: string; url?: string } | { error: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2_000);
   try {
     const res = await fetchJson("http://127.0.0.1:9222/json/list", {
-      signal: AbortSignal.timeout(2_000),
+      signal: controller.signal,
     });
     if (!res.ok) return { error: "Browser snapshot is unavailable." };
     const targets = (await res.json()) as Array<{
@@ -93,5 +95,7 @@ export async function captureBrowserSnapshot(
     };
   } catch {
     return { error: "Browser snapshot is unavailable." };
+  } finally {
+    clearTimeout(timer);
   }
 }

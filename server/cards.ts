@@ -6,7 +6,7 @@ import { BOT_ID_METADATA_KEY } from "../shared/bots.ts";
 const text = z.string().trim().min(1).max(500);
 const label = z.string().trim().min(1).max(80);
 const common = { title: label, spoken_summary: text };
-const cardInput = z.discriminatedUnion("kind", [
+export const cardInput = z.discriminatedUnion("kind", [
   z.strictObject({ ...common, kind: z.literal("summary"), highlights: z.array(text).min(1).max(8) }),
   z.strictObject({
     ...common, kind: z.literal("chart"), series: label,
@@ -64,7 +64,7 @@ function canonicalJSON(value: JsonValue): string {
   return JSON.stringify(value);
 }
 
-function renderCard(input: CardInput, now: Date) {
+export function renderCard(input: CardInput, now: Date) {
   const children = contents(input);
   const document = {
     schema: "loopdy.card", version: 1, title: input.title, spoken_summary: input.spoken_summary,
@@ -74,6 +74,10 @@ function renderCard(input: CardInput, now: Date) {
       ...children,
     ]),
   };
+  return sealCard(document, now);
+}
+
+export function sealCard(document: Record<string, JsonValue>, now: Date) {
   const contentHash = createHash("sha256").update(canonicalJSON(document)).digest("hex");
   return {
     ...document,

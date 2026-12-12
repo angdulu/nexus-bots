@@ -1,3 +1,5 @@
+import { createSpaces } from "./server/spaces.ts";
+import { spacesRpc } from "./shared/spaces.ts";
 import { createCardTool } from "./server/cards.ts";
 import { decisionsRpc } from "./shared/decisions.ts";
 import { createDecisionStore, createDecisionTool } from "./server/decisions.ts";
@@ -157,6 +159,21 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   const now = options?.now ?? Date.now;
   const decisions = createDecisionStore(dataPath, now);
   const schedules = createScheduleStore(dataPath, now);
+  const spaces = createSpaces(dataPath, now, async (source, title) => {
+    if (source === "todos" || source === "briefings") {
+      const rows = source === "todos" ? (await todoStore.list()).todos : (await (await inboxReady).list()).items;
+      return { kind: "summary", title, spoken_summary: title,
+        highlights: rows.length ? rows.slice(0, 8).map(row => row.title.slice(0, 500)) : ["Nothing yet"] };
+    }
+    const usage = await readUsageHistory(resolveUsageFilePath());
+    const window = usage.providers.find(p => p.sourceId === source)?.windows[0];
+    const points = (window?.history ?? []).slice(-40).map(p => ({
+      label: new Date(p.ts).toISOString().slice(5, 16).replace("T", " ") + " UTC", value: p.remainingPct,
+    }));
+    if (points.length >= 2) return { kind: "chart", title, spoken_summary: title, series: "Remaining %", points };
+    return { kind: "summary", title, spoken_summary: title,
+      highlights: [window?.remainingPct == null ? "No usage data yet" : window.remainingPct + "% remaining"] };
+  });
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
   type WorkerOutcome = PluginHookEvents["agent.turn.after"]["outcome"]["kind"];
@@ -561,7 +578,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     return { ...opened, tools: [...opened.tools, {
       ...decisionTool,
       description: `${decisionTool.description} Your botId is ${botId}.`,
-    }, cardTool] };
+    }, cardTool, ...spaces.tools] };
   }
 
   async function handleAgentTurnAfter(
@@ -612,9 +629,18 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       const outcomes = await workerOutcomes();
       return { outcomes: Object.fromEntries(ids.filter((id) => Object.hasOwn(outcomes, id)).map((id) => [id, outcomes[id]])) };
     },
-    hasDueSchedules: schedules.hasDue,
-    tickSchedules: (paseo: Paseo) => schedules.tick(
-      (id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text })),
+    hasDueSchedules: async () => await schedules.hasDue() || await spaces.hasDue(),
+    async tickSchedules(paseo: Paseo) {
+      const send = (id: string, messageId: string, text: string) => rollover.sendToBot(paseo, { id, messageId, text });
+      await schedules.tick(send);
+      await spaces.tick(send);
+    },
+    async handleSpaces(input: typeof spacesRpc.input._output, paseo: Paseo) {
+      if (input.op !== "list") {
+        try { await (await storeReady).get(input.agentId); } catch { return { error: "profile_not_found" }; }
+      }
+      return spaces.rpc(input, (id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text }));
+    },
     async handleSchedules(input: typeof botSchedulesRpc.input._output, paseo: Paseo) {
       try {
         return await schedules.rpc(input, async (id) => (await storeReady).get(id),
@@ -744,6 +770,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(browserSnapshotRpc, () => captureBrowserSnapshot());
   server.handle(workerOutcomesRpc, ({ ids }) => service.workerOutcomes(ids));
   server.handle(botSchedulesRpc, (input, { paseo }) => service.handleSchedules(input, paseo));
+  server.handle(spacesRpc, (input, { paseo }) => service.handleSpaces(input, paseo));
   server.handle(decisionsRpc, (input, { paseo }) => service.handleDecisions(input, paseo));
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
