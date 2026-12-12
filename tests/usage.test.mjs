@@ -101,3 +101,34 @@ test("manual refresh uses source time and rejects cached readings", async t => {
   assert.equal(providers[0].windows[0].remainingPct, 63);
   assert.equal(providers[1].windows.length, 0);
 });
+
+test("overlapping refreshes share a cutoff, retire replaced labels and keep genuine gaps", async t => {
+  const { refreshUsage } = await import("../server/usage.ts");
+  const dir = await mkdtemp(join(tmpdir(), "usage-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "usage.jsonl");
+  await writeFile(file, [
+    line({ sourceId: "codex", label: "30-day" }),
+    line({ sourceId: "antigravity", label: "Gemini · 5h · Disabled" }),
+    line({ sourceId: "antigravity", label: "Gemini · Weekly" }),
+    line(),
+  ].join("\n"));
+  let calls = 0;
+  const fetch = async () => {
+    calls++;
+    return [["codex", "5-hour"], ["antigravity", "Gemini · 5h"]].map(([sourceId, label]) => ({
+      sourceId, fetchedAt: iso(Date.now()), report: { status: "available", windows: [{ label, usedPct: 50 }] },
+    }));
+  };
+  const [a, b] = await Promise.all([refreshUsage(file, fetch), refreshUsage(file, fetch)]);
+  assert.equal(calls, 1);
+  assert.equal(a.freshSince, b.freshSince);
+  const [claude, codex, gemini] = usageRpc.output.parse(a).providers;
+  assert.equal(claude.status, "unavailable");
+  assert.equal(claude.windows[0].remainingPct, 80);
+  assert.deepEqual(codex.windows.map(w => w.label), ["5-hour"]);
+  assert.deepEqual(gemini.windows.map(w => w.label).sort(), ["Gemini · 5h", "Gemini · Weekly"]);
+  assert.ok(gemini.windows.find(w => w.label.endsWith("Weekly")).fetchedAt < a.freshSince);
+  await refreshUsage(file, fetch);
+  assert.equal(calls, 2);
+});

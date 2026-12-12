@@ -88,6 +88,25 @@ function downsample(points: UsagePoint[], now: number): UsagePoint[] {
   return [...buckets.values()];
 }
 
+// Disabled is a state of the same Antigravity limit. Codex changed from
+// a monthly plan to paired short/weekly windows. Keep gaps within a plan.
+function activeWindows(provider: UsageProvider) {
+  const latest = new Map<string, UsageWindow>();
+  for (const window of provider.windows) {
+    const key = provider.sourceId === "antigravity" ? window.label.replace(/ · Disabled$/, "") : window.label;
+    const previous = latest.get(key);
+    if (!previous || (window.fetchedAt ?? 0) >= (previous.fetchedAt ?? 0)) latest.set(key, window);
+  }
+  if (provider.sourceId === "codex") {
+    const monthly = latest.get("30-day")?.fetchedAt;
+    const paired = Math.max(latest.get("5-hour")?.fetchedAt ?? 0, latest.get("Weekly")?.fetchedAt ?? 0);
+    if (monthly && paired && monthly !== paired) {
+      for (const label of monthly < paired ? ["30-day"] : ["5-hour", "Weekly"]) latest.delete(label);
+    }
+  }
+  return [...latest.values()];
+}
+
 export function aggregateUsage(samples: UsageSample[], now: number): UsageProvider[] {
   const ordered = samples.filter((sample) => sample.ts <= now).sort((a, b) => a.ts - b.ts);
   return USAGE_PROVIDERS.map((sourceId) => {
@@ -157,7 +176,9 @@ export async function readUsageHistory(file: string, now = Date.now()) {
     rotated.push(samples);
     if (samples.some((sample) => sample.ts < now - USAGE_HISTORY_MS)) break;
   }
-  return { asOf: now, providers: aggregateUsage([...rotated.reverse().flat(), ...active], now) };
+  const providers = aggregateUsage([...rotated.reverse().flat(), ...active], now);
+  for (const provider of providers) provider.windows = activeWindows(provider);
+  return { asOf: now, providers };
 }
 
 const liveReports = z.array(z.object({
@@ -178,7 +199,17 @@ async function fetchReports(): Promise<unknown> {
 }
 
 // Keep scheduled history read-only. A forced daemon call can still return cached windows.
-export async function refreshUsage(file: string, fetch = fetchReports) {
+const pending = new Map<string, ReturnType<typeof readLiveUsage>>();
+
+export function refreshUsage(file: string, fetch = fetchReports) {
+  const running = pending.get(file);
+  if (running) return running;
+  const request = readLiveUsage(file, fetch).finally(() => pending.delete(file));
+  pending.set(file, request);
+  return request;
+}
+
+async function readLiveUsage(file: string, fetch: typeof fetchReports) {
   const freshSince = Date.now();
   const [history, raw] = await Promise.all([readUsageHistory(file), fetch()]);
   const reports = liveReports.parse(raw);
@@ -191,6 +222,7 @@ export async function refreshUsage(file: string, fetch = fetchReports) {
   const live = aggregateUsage(parseUsageLines(lines.join("\n")), asOf);
   for (const provider of history.providers) {
     const current = live.find(p => p.sourceId === provider.sourceId)!;
+    provider.status = "unavailable";
     for (const window of current.windows) {
       if (window.status !== "available" || window.remainingPct === null ||
           window.fetchedAt === null || window.fetchedAt < freshSince) continue;
@@ -199,6 +231,8 @@ export async function refreshUsage(file: string, fetch = fetchReports) {
       else provider.windows.push(window);
       provider.status = "available";
     }
+    provider.windows = activeWindows(provider);
+    if (current.windows.some(w => w.remainingPct === null)) provider.status = "unavailable";
   }
   return { ...history, asOf, freshSince };
 }
