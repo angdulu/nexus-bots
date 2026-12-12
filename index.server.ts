@@ -14,7 +14,7 @@ import type {
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import { listBotAgentOptions, resolveBotConfig, type ProviderCatalog } from "./server/agent-config.ts";
-import { startBrowserLiveView } from "./server/browser.ts";
+import { captureBrowserSnapshot, startBrowserLiveView } from "./server/browser.ts";
 import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
@@ -28,7 +28,7 @@ import { createRolloverController, type RolloverControllerOptions } from "./serv
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
-import { browserLiveViewRpc } from "./shared/browser.ts";
+import { browserLiveViewRpc, browserSnapshotRpc } from "./shared/browser.ts";
 import {
   DEFAULT_BOT_CWD,
   BOT_ID_METADATA_KEY,
@@ -737,6 +737,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
+  server.handle(browserSnapshotRpc, () => captureBrowserSnapshot());
   server.handle(workerOutcomesRpc, ({ ids }) => service.workerOutcomes(ids));
   server.handle(botSchedulesRpc, (input, { paseo }) => service.handleSchedules(input, paseo));
   server.handle(decisionsRpc, (input, { paseo }) => service.handleDecisions(input, paseo));

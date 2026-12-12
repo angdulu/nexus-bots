@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { startBrowserLiveView } from "../server/browser.ts";
-import { browserLiveViewRpc } from "../shared/browser.ts";
+import { captureBrowserSnapshot, startBrowserLiveView } from "../server/browser.ts";
+import { browserLiveViewRpc, browserSnapshotRpc } from "../shared/browser.ts";
 
 const url = "http://100.127.255.2:6080/vnc.html?autoconnect=true&resize=scale";
 
@@ -46,4 +46,52 @@ test("browser.live-view reports launcher failures without exposing stderr", asyn
     error: "Could not start browser live view.",
   });
   assert.equal(log.mock.callCount(), 1);
+});
+
+test("browser.snapshot returns a JPEG screenshot from CDP", async () => {
+  assert.equal(browserSnapshotRpc.name, "browser.snapshot");
+  assert.equal(browserSnapshotRpc.input.safeParse({ extra: 1 }).success, false);
+  const listeners = new Map();
+  const fakeSocket = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    send(payload) {
+      const req = JSON.parse(payload);
+      listeners.get("message")?.({
+        data: JSON.stringify({ id: req.id, result: { data: "ZmFrZS1qcGVn" } }),
+      });
+    },
+    close() {},
+  };
+  const result = await captureBrowserSnapshot(
+    async () => ({
+      ok: true,
+      async json() {
+        return [{
+          type: "page",
+          title: "Example",
+          url: "https://example.com",
+          webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/1",
+        }];
+      },
+    }),
+    () => {
+      queueMicrotask(() => listeners.get("open")?.());
+      return fakeSocket;
+    },
+  );
+  assert.deepEqual(browserSnapshotRpc.output.parse(result), {
+    data: "ZmFrZS1qcGVn",
+    mimeType: "image/jpeg",
+    title: "Example",
+    url: "https://example.com",
+  });
+});
+
+test("browser.snapshot reports unavailable when CDP fails", async () => {
+  const result = await captureBrowserSnapshot(async () => {
+    throw new Error("ECONNREFUSED");
+  });
+  assert.deepEqual(browserSnapshotRpc.output.parse(result), {
+    error: "Browser snapshot is unavailable.",
+  });
 });

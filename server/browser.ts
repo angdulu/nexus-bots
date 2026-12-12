@@ -24,3 +24,74 @@ export async function startBrowserLiveView(run = runScript) {
     return { error: "Could not start browser live view." };
   }
 }
+
+export async function captureBrowserSnapshot(
+  fetchJson: typeof fetch = fetch,
+  createSocket: (url: string) => WebSocket = (url) => new WebSocket(url),
+): Promise<{ data: string; mimeType: "image/jpeg"; title?: string; url?: string } | { error: string }> {
+  try {
+    const res = await fetchJson("http://127.0.0.1:9222/json/list", {
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!res.ok) return { error: "Browser snapshot is unavailable." };
+    const targets = (await res.json()) as Array<{
+      type?: string;
+      title?: string;
+      url?: string;
+      webSocketDebuggerUrl?: string;
+    }>;
+    const target = targets.find(
+      (t) => t.type === "page" && typeof t.webSocketDebuggerUrl === "string"
+        && t.webSocketDebuggerUrl.startsWith("ws://127.0.0.1:9222/"),
+    );
+    if (!target?.webSocketDebuggerUrl) {
+      return { error: "No active browser page." };
+    }
+    const base64 = await new Promise<string>((resolve, reject) => {
+      const ws = createSocket(target.webSocketDebuggerUrl!);
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        reject(new Error("timeout"));
+      }, 3_000);
+      const finish = (fn: () => void) => {
+        clearTimeout(timer);
+        try { ws.close(); } catch {}
+        fn();
+      };
+      ws.addEventListener("open", () => {
+        const send = ws.send.bind(ws);
+        send(JSON.stringify({
+          id: 1,
+          method: "Page.captureScreenshot",
+          params: { format: "jpeg", quality: 75 },
+        }));
+      });
+      ws.addEventListener("message", (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            id?: number;
+            result?: { data?: string };
+            error?: { message?: string };
+          };
+          if (msg.id !== 1) return;
+          if (typeof msg.result?.data === "string" && msg.result.data.length > 0) {
+            finish(() => resolve(msg.result!.data!));
+          } else {
+            finish(() => reject(new Error(msg.error?.message ?? "empty screenshot")));
+          }
+        } catch (err) {
+          finish(() => reject(err));
+        }
+      });
+      ws.addEventListener("error", () => finish(() => reject(new Error("ws error"))));
+    });
+    return {
+      data: base64,
+      mimeType: "image/jpeg",
+      ...(target.title ? { title: target.title } : {}),
+      ...(target.url ? { url: target.url } : {}),
+    };
+  } catch {
+    return { error: "Browser snapshot is unavailable." };
+  }
+}

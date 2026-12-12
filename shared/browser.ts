@@ -10,3 +10,17 @@ export const browserLiveViewRpc = defineRpc({
   input: z.strictObject({}),
   output: z.union([z.object({ url: liveViewUrl }), z.object({ error: z.string() })]),
 });
+
+export const browserSnapshotRpc = defineRpc({
+  name: "browser.snapshot",
+  input: z.strictObject({}),
+  output: z.union([
+    z.object({
+      data: z.string().min(1),
+      mimeType: z.literal("image/jpeg"),
+      title: z.string().optional(),
+      url: z.string().optional(),
+    }),
+    z.object({ error: z.string() }),
+  ]),
+});
