@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -115,4 +115,18 @@ test("Paseo timeline uploads get bounded read-only previews and reject path esca
   assert.deepEqual({ format, width, height }, { format: "jpeg", width: 480, height: 360 });
   assert.deepEqual(await photos.read(id, messageId), []);
   assert.deepEqual((await readdir(directory)).sort(), [fileName, "uploads"].sort());
+});
+
+test("tool photos require matching content in the attachment store and never accept paths", async (t) => {
+  const { directory, uploads } = await fixture(t);
+  const bytes = await jpeg;
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const name = digest + ".jpg";
+  const photos = createPhotoPreviewStore(Promise.resolve(directory), Promise.resolve(uploads), directory);
+  const read = (...files) => photos.read("bot", "worker", undefined, [], files);
+  await writeFile(join(directory, name), bytes);
+  await writeFile(join(directory, "0".repeat(64) + ".jpg"), bytes);
+  await symlink(join(directory, name), join(directory, digest + ".png"));
+  assert.deepEqual(await read("../" + name, "0".repeat(64) + ".jpg", digest + ".png", name + ".txt"), []);
+  assert.deepEqual((await read(name, name)).map(p => p.id), [digest]);
 });

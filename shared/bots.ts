@@ -248,6 +248,7 @@ export const photoPreviewsRpc = defineRpc({
     messageId: shortId,
     attachmentId: shortId.optional(),
     uploads: photoUploadSchema.array().max(6).optional(),
+    files: z.array(z.string().regex(/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/)).max(6).optional(),
   }),
   output: z.object({ photos: z.array(photoPreviewSchema).max(6).optional(), error: z.string().optional() }),
 });

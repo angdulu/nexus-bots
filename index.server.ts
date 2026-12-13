@@ -140,10 +140,11 @@ export type BotServiceOptions = {
   todoLock?: TodoLockOptions;
   todoWatchPollMs?: number;
   photoUploadsDir?: string;
+  photoAttachmentsDir?: string;
 };
 
 export function createBotService(dataPath: Promise<string>, options?: BotServiceOptions) {
-  const photoPreviews = createPhotoPreviewStore(dataPath, dataPath.then((path) => options?.photoUploadsDir ?? join(path, "uploads")));
+  const photoPreviews = createPhotoPreviewStore(dataPath, dataPath.then((path) => options?.photoUploadsDir ?? join(path, "uploads")), options?.photoAttachmentsDir);
   const storeReady = dataPath.then((path) => {
     const botsDir = options?.botsDir ?? path;
     const legacyFile = options?.legacyPetsFile !== undefined ? options.legacyPetsFile : join(path, "pets.json");
@@ -722,9 +723,9 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
-    async handlePhotoPreviews({ id, messageId, attachmentId, uploads }: typeof photoPreviewsRpc.input._output) {
+    async handlePhotoPreviews({ id, messageId, attachmentId, uploads, files }: typeof photoPreviewsRpc.input._output) {
       try {
-        return { photos: await photoPreviews.read(id, messageId, attachmentId, uploads) };
+        return { photos: await photoPreviews.read(id, messageId, attachmentId, uploads, files) };
       } catch (error) {
         return { error: errorCode(error) };
       }
@@ -819,6 +820,7 @@ export default function contribute(server: PluginServerContext) {
     botsDir: resolveBotsDir(),
     legacyPetsFile: join(root, "pets.json"),
     photoUploadsDir: join(home, "uploads"),
+    photoAttachmentsDir: join(home, "paseo-attachments"),
   });
 
   // Completed to-dos used to stay in a Completed list; they now live in Trash.

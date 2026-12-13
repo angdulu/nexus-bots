@@ -24,11 +24,15 @@ async function uploadedBytes(root: string, file: PhotoUpload) {
   const uploads = await realpath(root);
   // Only the daemon's upload ID and filename are used. The caller's path is never opened.
   const path = join(uploads, file.id, file.fileName);
+  return boundedFile(path, file.size);
+}
+
+async function boundedFile(path: string, size?: number) {
   if (await realpath(path) !== path) return null;
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size !== file.size || info.size > MAX_SOURCE_BYTES) return null;
+    if (!info.isFile() || (size !== undefined && info.size !== size) || info.size > MAX_SOURCE_BYTES) return null;
     const bytes = Buffer.alloc(info.size);
     return (await handle.read(bytes, 0, bytes.length, 0)).bytesRead === bytes.length ? bytes : null;
   } finally {
@@ -65,7 +69,7 @@ async function readJson<T>(file: string): Promise<T | undefined> {
 
 const slotFile = (directory: string, slot: number) => join(directory, `slot-${slot}.json`);
 
-export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: Promise<string>) {
+export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: Promise<string>, attachmentsDir?: string) {
   const botDirectory = async (botId: string) => join(await dataPath, "photo-previews", hash(botId));
 
   async function readStored(botId: string, messageId: string): Promise<PhotoPreview[]> {
@@ -117,7 +121,22 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
       await writeJsonAtomic(indexFile, [{ messageId, slot }, ...index.filter((entry) => entry.slot !== slot)]);
     },
 
-    async read(botId: string, messageId: string, attachmentId?: string, uploads: PhotoUpload[] = []) {
+    async read(botId: string, messageId: string, attachmentId?: string, uploads: PhotoUpload[] = [], files: string[] = []) {
+      if (files.length) {
+        if (!attachmentsDir) return [];
+        const root = await realpath(attachmentsDir);
+        const photos: PhotoPreview[] = [];
+        for (const name of new Set(files.slice(0, MAX_PREVIEWS_PER_MESSAGE))) {
+          if (!/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/.test(name)) continue;
+          const id = name.slice(0, 64);
+          if (attachmentId !== undefined && attachmentId !== id) continue;
+          const bytes = await boundedFile(join(root, name)).catch(() => null);
+          if (!bytes || createHash("sha256").update(bytes).digest("hex") !== id) continue;
+          const photo = await thumbnail(id, name, bytes).catch(() => null);
+          if (photo) photos.push(photo);
+        }
+        return photos;
+      }
       const stored = await readStored(botId, messageId);
       if (stored.length) return attachmentId === undefined ? stored : stored.filter(({ id }) => id === attachmentId);
 
