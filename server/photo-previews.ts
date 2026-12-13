@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { mkdir, open, readFile, realpath } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { photoPreviewSchema, type PhotoPreview, type PhotoUpload, type SendToBotInput } from "../shared/bots.ts";
@@ -40,6 +42,22 @@ async function boundedFile(path: string, size?: number) {
   }
 }
 
+// Paseo evaluates the server as a bundled CommonJS factory. Sharp must resolve
+// its platform-specific binary relative to the installed package on disk.
+let nativeSharp: typeof import("sharp") | undefined;
+async function imageProcessor() {
+  if (nativeSharp) return nativeSharp;
+  const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const config = await readJson<{ plugins?: { "nexus-bots"?: { path?: string } } }>(join(home, "config.json"));
+  const path = config?.plugins?.["nexus-bots"]?.path;
+  if (!path?.startsWith(join(home, "plugins", "nexus-bots") + "/")) {
+    return (await import("sharp")).default;
+  }
+  const load = createRequire(join(path, "package.json"));
+  nativeSharp = load("sharp") as typeof import("sharp");
+  return nativeSharp;
+}
+
 async function thumbnail(id: string, name: string, bytes: Buffer | null): Promise<PhotoPreview | null> {
   if (!bytes?.length || bytes.length > MAX_SOURCE_BYTES) return null;
   const raster = bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) ||
@@ -47,7 +65,7 @@ async function thumbnail(id: string, name: string, bytes: Buffer | null): Promis
     /^GIF8[79]a/.test(bytes.toString("ascii", 0, 6)) ||
     (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP");
   if (!raster) return null;
-  const { default: sharp } = await import("sharp");
+  const sharp = await imageProcessor();
   const image = sharp(bytes, { limitInputPixels: 16_000_000 });
   const resized = image.rotate()
     .resize(MAX_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION, { fit: "inside", withoutEnlargement: true })
