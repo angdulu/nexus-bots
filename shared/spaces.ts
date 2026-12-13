@@ -18,7 +18,7 @@ export const spacesRpc = defineRpc({
       knownSha256: z.string().length(64).optional() }),
     z.object({ op: z.literal("page_data"), agentId: z.uuid(), appId: appID }),
     z.object({ op: z.literal("add"), ...mutation, draftRevision: z.number().int().positive(),
-      size: size.optional(), position: position.optional() }),
+      executorId: z.uuid().optional(), size: size.optional(), position: position.optional() }),
     z.object({ op: z.literal("update"), ...mutation, changes: z.strictObject({
       executorId: z.uuid().optional(), title: title.optional(), size: size.optional(), position: position.optional(), hidden: z.boolean().optional(),
     }) }),

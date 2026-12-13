@@ -273,6 +273,12 @@ export function createSpaces(
         if (!r.live && db.rows.filter((x) => x.agentId === r.agentId && x.live).length >= 24) {
           return { error: "spaces_full" };
         }
+        if (input.executorId) {
+          if (r.draft.data.kind !== "ai") return { error: "invalid_request" };
+          const ids = await eligible?.();
+          if (!ids?.has(input.executorId) || !ids.has(r.agentId)) return { error: "profile_not_found" };
+          r.executorId = input.executorId;
+        }
         const sameCadence = r.live?.minutes === r.draft.minutes;
         r.live = r.draft;
         if (r.live.data.kind === "source") delete r.executorId;

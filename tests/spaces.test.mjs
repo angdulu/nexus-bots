@@ -319,11 +319,12 @@ test("eligible editors keep the owner key, schedule and independent AI executor"
   const ai = { kind: "ai", task: "Summarize", preview: card };
   await draft(editor, ai, spaceId);
   assert.equal((await rpc("refresh")).ran, "now");
-  assert.equal((await rpc("add", { draftRevision: 3 })).space.routine.executorId, agentId);
+  assert.equal((await rpc("add", { draftRevision: 3, executorId: outsider })).error, "profile_not_found");
+  assert.equal((await rpc("add", { draftRevision: 3, executorId: editor })).space.routine.executorId, editor);
   assert.equal((await change(outsider)).error, "profile_not_found");
   await rpc("refresh");
   await change(executor);
-  assert.equal((await s.refreshTool.execute({ spaceId, ticket: sent[0][1], card }, ctx(agentId))).isError, true);
+  assert.equal((await s.refreshTool.execute({ spaceId, ticket: sent[0][1], card }, ctx(editor))).isError, true);
   await draft(editor, ai, spaceId);
   assert.equal((await rpc("add", { draftRevision: 4 })).space.routine.executorId, executor);
   time += 901000;
