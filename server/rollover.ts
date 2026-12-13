@@ -20,6 +20,7 @@ import {
   type PaseoClient,
 } from "./native-bots.ts";
 import { createRolloverStore, ROLLOVER_STATE_TTL_MS } from "./rollover-store.ts";
+import { createWorkerOwnershipStore, type WorkerOwnershipStore } from "./worker-ownership.ts";
 import { writeJsonAtomic, type StoredBot } from "./store.ts";
 import {
   extractCompletedTurnsFromTimeline,
@@ -178,18 +179,31 @@ function isBusy(agent: AgentSnapshot): boolean {
 
 type RolloverReason = "threshold" | "manual" | "overflow";
 
-async function hasBlockingChild(paseo: PaseoClient, parentAgentId: string, nowMs: number, reason: RolloverReason): Promise<boolean> {
+function agentParentId(agent: { parentAgentId?: string | null; labels?: Record<string, unknown> }): string | null {
+  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) return agent.parentAgentId.trim();
+  const label = agent.labels?.["paseo.parent-agent-id"];
+  return typeof label === "string" && label.trim() ? label.trim() : null;
+}
+
+async function hasBlockingChild(
+  paseo: PaseoClient,
+  parentAgentId: string,
+  nowMs: number,
+  reason: RolloverReason,
+  ownedDetachedIds?: ReadonlySet<string>,
+): Promise<boolean> {
   let cursor: string | undefined;
   do {
     // Must pass includeBackground: true so agents in background bot workspaces are returned.
     const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
     for (const { agent } of page.entries) {
       if (agent.archivedAt) continue;
-      const extra = agent as typeof agent & { parentAgentId?: string | null };
-      const isChild = extra.parentAgentId === parentAgentId || agent.labels?.["paseo.parent-agent-id"] === parentAgentId;
-      if (!isChild) continue;
+      const parent = agentParentId(agent as typeof agent & { parentAgentId?: string | null });
+      const isDirectChild = parent === parentAgentId;
+      const isDetachedOwned = !parent && Boolean(ownedDetachedIds?.has(agent.id));
+      if (!isDirectChild && !isDetachedOwned) continue;
       if (isBusy(agent)) return true;
-      if (reason === "manual") continue;
+      if (reason === "manual" || isDetachedOwned) continue;
       // Paseo updates updatedAt for terminal turn events and exposes it in the agent list.
       const ageMs = nowMs - Date.parse(agent.updatedAt);
       if (ageMs >= 0 && ageMs < RECENT_CHILD_ACTIVITY_MS) return true;
@@ -252,6 +266,7 @@ async function resolveContextUsage(
 export function createRolloverController(deps: {
   storeReady: Promise<BotStoreHandle>;
   dataPath: Promise<string>;
+  workerOwnership?: WorkerOwnershipStore;
   rememberPhotos?: (input: SendToBotInput) => Promise<void>;
   currentHostId: (paseo: PaseoClient) => Promise<string>;
   notify: () => void;
@@ -269,6 +284,7 @@ export function createRolloverController(deps: {
   const cooldownUntil = new Map<string, number>();
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const recovery = createRolloverStore(deps.dataPath);
+  const workerOwnership = deps.workerOwnership ?? createWorkerOwnershipStore(deps.dataPath);
   const pendingWork = new Map<string, Promise<unknown>>();
   const pendingBotWork = new Map<string, Promise<unknown>>();
 
@@ -347,30 +363,78 @@ export function createRolloverController(deps: {
   }
 
   async function handOverChildren(paseo: PaseoClient, bot: StoredBot, parentAgentId: string): Promise<void> {
+    type ListedAgent = Awaited<ReturnType<PaseoClient["agents"]["list"]>>["entries"][number]["agent"];
+    const activeAgents: ListedAgent[] = [];
     let cursor: string | undefined;
     do {
       const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
       for (const { agent } of page.entries) {
-        if (agent.archivedAt) continue;
-        const extra = agent as typeof agent & { parentAgentId?: string | null };
-        const isChild = extra.parentAgentId === parentAgentId || agent.labels?.["paseo.parent-agent-id"] === parentAgentId;
-        if (!isChild || !isBusy(agent)) continue;
-        await serializeAgent(agent.id, async () => {
-          // Persist before detach so recovery can finish the handover if the plugin stops here.
-          await recovery.set(agent.id, {
-            kind: "child", botId: bot.id, parentAgentId, createdAt: now(),
-            turnId: agent.activeTurn?.turnId ?? null,
-          });
-          try {
-            await paseo.agents.ref(agent.id).detach();
-          } catch (error) {
-            console.error(`Bots rollover detach (${bot.slug}, ${agent.id}):`, error instanceof Error ? error.message : error);
-            throw error;
-          }
-        });
+        if (!agent.archivedAt) activeAgents.push(agent);
       }
       cursor = page.pageInfo?.nextCursor ?? undefined;
     } while (cursor);
+
+    const byId = new Map(activeAgents.map((agent) => [agent.id, agent]));
+    const isDescendant = (agent: ListedAgent): boolean => {
+      let cur = agentParentId(agent as ListedAgent & { parentAgentId?: string | null });
+      const seen = new Set<string>([agent.id]);
+      while (cur && !seen.has(cur)) {
+        if (cur === parentAgentId) return true;
+        seen.add(cur);
+        const next = byId.get(cur);
+        if (!next) return false;
+        cur = agentParentId(next as ListedAgent & { parentAgentId?: string | null });
+      }
+      return false;
+    };
+
+    for (const agent of activeAgents) {
+      if (isOwnedNativeAgent(agent, bot) || agent.metadata?.["paseo-pets.pet-id"]) continue;
+      const parent = agentParentId(agent as ListedAgent & { parentAgentId?: string | null });
+      if (parent !== parentAgentId) {
+        // Record nested descendants under this bot without detaching them from their still-alive parent worker.
+        if (parent && isDescendant(agent)) {
+          await workerOwnership.record({
+            workerId: agent.id,
+            botId: bot.id,
+            originParentAgentId: parent,
+            detachedAt: null,
+            now: now(),
+          });
+        }
+        continue;
+      }
+
+      const busy = isBusy(agent);
+      await serializeAgent(agent.id, async () => {
+        const ts = now();
+        // Record persistent stable bot ownership before detach so both active and finished workers
+        // remain discoverable and accessible after rollover without relying on reserved Paseo labels.
+        await workerOwnership.record({
+          workerId: agent.id,
+          botId: bot.id,
+          originParentAgentId: parentAgentId,
+          detachedAt: ts,
+          now: ts,
+        });
+        if (busy) {
+          // Persist completion relay before detach so recovery can finish handover if the plugin stops here.
+          // Finished children are NOT added to recovery so they never trigger a duplicate completion relay.
+          await recovery.set(agent.id, {
+            kind: "child", botId: bot.id, parentAgentId, createdAt: ts,
+            turnId: agent.activeTurn?.turnId ?? null,
+          });
+        }
+        try {
+          // Detach both busy and finished non-archived children so archiving the old session
+          // does not cascade-archive them.
+          await paseo.agents.ref(agent.id).detach();
+        } catch (error) {
+          console.error(`Bots rollover detach (${bot.slug}, ${agent.id}):`, error instanceof Error ? error.message : error);
+          throw error;
+        }
+      });
+    }
   }
 
   async function processRecovery(paseo: PaseoClient, agentId: string, finished?: FinishedTurn): Promise<string | null> {
@@ -450,9 +514,17 @@ export function createRolloverController(deps: {
         return archivedId;
       }
 
+      // Backfill persistent ownership for any pre-existing handover entry in rollover-state.json.
+      await workerOwnership.record({
+        workerId: agentId,
+        botId: entry.botId,
+        originParentAgentId: entry.parentAgentId,
+        detachedAt: entry.createdAt,
+        now: entry.createdAt,
+      }).catch(() => undefined);
+
       if (!bot.agentId || bot.agentId === entry.parentAgentId || bot.agentId === agentId) return null;
-      const parentAgentId = (snap as AgentSnapshot & { parentAgentId?: string | null }).parentAgentId
-        ?? snap.labels?.["paseo.parent-agent-id"];
+      const parentAgentId = agentParentId(snap as AgentSnapshot & { parentAgentId?: string | null });
       if (parentAgentId === entry.parentAgentId) await ref.detach();
 
       let relay = entry.relay;
@@ -565,7 +637,13 @@ export function createRolloverController(deps: {
       return { ready: false, code: "ROLLOVER_BUSY", deferrable: true };
     }
 
-    if (await hasBlockingChild(paseo, agentId, now(), reason)) {
+    const ownedDetached = new Set(
+      (await workerOwnership.list(bot.id)).filter((item) => item.detachedAt !== null).map((item) => item.workerId),
+    );
+    for (const [workerId, rec] of await recovery.list()) {
+      if (rec.kind === "child" && rec.botId === bot.id) ownedDetached.add(workerId);
+    }
+    if (await hasBlockingChild(paseo, agentId, now(), reason, ownedDetached)) {
       return { ready: false, code: "ROLLOVER_SUBAGENTS_ACTIVE", deferrable: true };
     }
 
@@ -996,9 +1074,23 @@ export function createRolloverController(deps: {
     cooldownUntil.clear();
   }
 
+  async function listPendingChildHandovers() {
+    const entries = await recovery.list();
+    return entries
+      .filter((entry): entry is [string, Extract<(typeof entries)[number][1], { kind: "child" }>] => entry[1].kind === "child")
+      .map(([workerId, entry]) => ({
+        workerId,
+        botId: entry.botId,
+        originParentAgentId: entry.parentAgentId,
+        detachedAt: entry.createdAt,
+        updatedAt: entry.createdAt,
+      }));
+  }
+
   return {
     openBot,
     sendToBot,
+    listPendingChildHandovers,
     hasRecoveryWork: async () => (await recovery.list()).length > 0,
     recover,
     handleAgentTurnAfter,

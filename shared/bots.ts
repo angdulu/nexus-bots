@@ -374,3 +374,24 @@ export const workerOutcomesRpc = defineRpc({
   input: z.object({ ids: z.array(shortId).max(100) }),
   output: z.object({ outcomes: z.record(shortId, z.enum(["completed", "canceled", "failed"])) }),
 });
+
+export const botWorkerOwnershipSchema = z.object({
+  workerId: shortId,
+  botId,
+  originParentAgentId: shortId,
+  detachedAt: z.number().nullable().optional(),
+  updatedAt: z.number(),
+});
+export type BotWorkerOwnership = z.infer<typeof botWorkerOwnershipSchema>;
+
+export const botWorkersRpc = defineRpc({
+  name: "bot-workers",
+  input: z.object({
+    botId: botId.optional(),
+    includeArchived: z.boolean().optional(),
+  }),
+  output: z.object({
+    workers: z.array(botWorkerOwnershipSchema).optional(),
+    error: z.string().optional(),
+  }),
+});

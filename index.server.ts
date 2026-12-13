@@ -30,6 +30,7 @@ import {
 import { createPhotoPreviewStore } from "./server/photo-previews.ts";
 import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
+import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
@@ -44,6 +45,8 @@ import {
   botChanges,
   botRpc,
   workerOutcomesRpc,
+  botWorkersRpc,
+  type BotWorkerOwnership,
   sendToBotRpc,
   photoPreviewsRpc,
   type SendToBotInput,
@@ -114,6 +117,31 @@ async function listActiveAgents(paseo: Paseo): Promise<ListedAgent[]> {
   return found;
 }
 
+async function listKnownAgents(paseo: Paseo, includeArchived: boolean): Promise<ListedAgent[]> {
+  const found: ListedAgent[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await paseo.agents.list({
+      includeBackground: true,
+      ...(includeArchived ? { includeArchived: true } : {}),
+      page: { limit: 100, cursor },
+    });
+    for (const { agent } of page.entries) {
+      const extra = agent as ListedAgent & { internal?: boolean };
+      if (!agent.background && !extra.internal) found.push(agent);
+    }
+    cursor = page.pageInfo?.nextCursor ?? undefined;
+  } while (cursor);
+  return found;
+}
+
+function readParentAgentId(agent: { parentAgentId?: string | null; labels?: Record<string, unknown> } | undefined): string | null {
+  if (!agent) return null;
+  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) return agent.parentAgentId.trim();
+  const label = agent.labels?.["paseo.parent-agent-id"];
+  return typeof label === "string" && label.trim() ? label.trim() : null;
+}
+
 async function resolveActiveAgentById(
   paseo: Paseo,
   agentId: string,
@@ -173,6 +201,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     if (source === "usage" || source === "bot_usage") return buildBotUsageSpace(title, usage.providers);
     return buildProviderUsageSpace(title, usage.providers.find((p) => p.sourceId === source));
   }, async () => new Set((await (await storeReady).list()).map(bot => bot.id)));
+  const workerOwnership = createWorkerOwnershipStore(dataPath);
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
   type WorkerOutcome = PluginHookEvents["agent.turn.after"]["outcome"]["kind"];
@@ -254,6 +283,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     rememberPhotos: photoPreviews.remember,
     storeReady,
     dataPath,
+    workerOwnership,
     currentHostId,
     notify,
     options: {
@@ -614,6 +644,23 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       };
     }
     const store = await storeReady;
+    const parentId = typeof request.labels?.["paseo.parent-agent-id"] === "string"
+      ? request.labels["paseo.parent-agent-id"].trim()
+      : "";
+    if (request.agentId && parentId && typeof botId !== "string" &&
+        typeof request.metadata?.[SPACE_REFRESH_METADATA_KEY] !== "string") {
+      const parentBot = await store.findByAgentId(parentId);
+      const ownerBotId = parentBot?.id ?? (await workerOwnership.get(parentId))?.botId;
+      if (ownerBotId) {
+        await workerOwnership.record({
+          workerId: request.agentId,
+          botId: ownerBotId,
+          originParentAgentId: parentId,
+          detachedAt: null,
+          now: now(),
+        }).catch(() => undefined);
+      }
+    }
     const opened = await applyNativeBotMemoryOnOpen(request, {
       botsFile: store.paths.file,
       memoryDir: store.paths.memoryDir,
@@ -647,8 +694,26 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         await spaces.markFailedIfPending(refreshBotId, refreshSpaceId, refreshTicket);
         return;
       }
-      if (agent?.parentAgentId && event.outcome) {
-        await recordWorkerOutcome(agent.id, event.outcome.kind);
+      const turnParentId = readParentAgentId(agent);
+      if (agent?.id && turnParentId && typeof refreshBotId !== "string" && typeof refreshSpaceId !== "string") {
+        const store = await storeReady;
+        const parentBot = await store.findByAgentId(turnParentId);
+        const ownerBotId = parentBot?.id ?? (await workerOwnership.get(turnParentId))?.botId;
+        if (ownerBotId) {
+          await workerOwnership.record({
+            workerId: agent.id,
+            botId: ownerBotId,
+            originParentAgentId: turnParentId,
+            detachedAt: null,
+            now: now(),
+          }).catch(() => undefined);
+        }
+      }
+      if (agent?.id && event.outcome) {
+        const isOwnedWorker = Boolean(turnParentId) || Boolean(await workerOwnership.get(agent.id));
+        if (isOwnedWorker && typeof refreshBotId !== "string") {
+          await recordWorkerOutcome(agent.id, event.outcome.kind);
+        }
       }
       if (notifications && event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
           !agent.internal && !agent.parentAgentId && !labels["paseo.parent-agent-id"] &&
@@ -681,6 +746,97 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     async workerOutcomes(ids: string[]) {
       const outcomes = await workerOutcomes();
       return { outcomes: Object.fromEntries(ids.filter((id) => Object.hasOwn(outcomes, id)).map((id) => [id, outcomes[id]])) };
+    },
+    async handleBotWorkers(input: typeof botWorkersRpc.input._output, paseo: Paseo) {
+      try {
+        const store = await storeReady;
+        const bots = await store.list();
+        if (input.botId && !bots.some((bot) => bot.id === input.botId)) {
+          throw new Error("BOT_NOT_FOUND");
+        }
+        const botByCurrentAgent = new Map<string, string>();
+        for (const bot of bots) {
+          if (bot.agentId) botByCurrentAgent.set(bot.agentId, bot.id);
+        }
+        const includeArchived = Boolean(input.includeArchived);
+        const listed = await listKnownAgents(paseo, true);
+        const listedById = new Map(listed.map((agent) => [agent.id, agent]));
+        const isMainOrSpaceAgent = (agent: ListedAgent | undefined) =>
+          Boolean(agent?.metadata?.[BOT_ID_METADATA_KEY] || agent?.metadata?.[SPACE_REFRESH_METADATA_KEY]);
+
+        const merged = new Map<string, BotWorkerOwnership>();
+        for (const rec of await workerOwnership.list(input.botId)) {
+          const live = listedById.get(rec.workerId);
+          if (!live || isMainOrSpaceAgent(live)) continue;
+          if (!includeArchived && live.archivedAt) continue;
+          merged.set(rec.workerId, {
+            workerId: rec.workerId,
+            botId: rec.botId,
+            originParentAgentId: rec.originParentAgentId,
+            detachedAt: rec.detachedAt,
+            updatedAt: Math.max(rec.updatedAt, Date.parse(live.updatedAt) || 0),
+          });
+        }
+        for (const pending of await rollover.listPendingChildHandovers()) {
+          if (input.botId && pending.botId !== input.botId) continue;
+          if (merged.has(pending.workerId)) continue;
+          const live = listedById.get(pending.workerId);
+          if (!live || isMainOrSpaceAgent(live)) continue;
+          if (!includeArchived && live.archivedAt) continue;
+          merged.set(pending.workerId, {
+            ...pending,
+            updatedAt: Math.max(pending.updatedAt, Date.parse(live.updatedAt) || 0),
+          });
+        }
+
+        // Also resolve any live Paseo native parent chains (including nested descendants).
+        const allPersisted = await workerOwnership.list();
+        const ownerByWorkerId = new Map<string, string>(allPersisted.map((rec) => [rec.workerId, rec.botId]));
+        for (const [workerId, rec] of merged) ownerByWorkerId.set(workerId, rec.botId);
+
+        const resolveLiveBotId = (agent: ListedAgent): string | null => {
+          let cursor = readParentAgentId(agent as ListedAgent & { parentAgentId?: string | null });
+          const seen = new Set<string>([agent.id]);
+          while (cursor && !seen.has(cursor)) {
+            const directBot = botByCurrentAgent.get(cursor);
+            if (directBot) return directBot;
+            const ownedBot = ownerByWorkerId.get(cursor);
+            if (ownedBot) return ownedBot;
+            const ancestor = listedById.get(cursor);
+            if (!ancestor) return null;
+            const metaBot = ancestor.metadata?.[BOT_ID_METADATA_KEY];
+            if (typeof metaBot === "string" && bots.some((b) => b.id === metaBot) && !ancestor.metadata?.[SPACE_REFRESH_METADATA_KEY]) {
+              return metaBot;
+            }
+            seen.add(cursor);
+            cursor = readParentAgentId(ancestor as ListedAgent & { parentAgentId?: string | null });
+          }
+          return null;
+        };
+
+        for (const agent of listed) {
+          if (isMainOrSpaceAgent(agent)) continue;
+          if (!includeArchived && agent.archivedAt) continue;
+          if (merged.has(agent.id)) continue;
+          const parentId = readParentAgentId(agent as ListedAgent & { parentAgentId?: string | null });
+          if (!parentId) continue;
+          const ownerBotId = resolveLiveBotId(agent);
+          if (!ownerBotId) continue;
+          if (input.botId && ownerBotId !== input.botId) continue;
+          merged.set(agent.id, {
+            workerId: agent.id,
+            botId: ownerBotId,
+            originParentAgentId: parentId,
+            detachedAt: null,
+            updatedAt: Date.parse(agent.updatedAt) || now(),
+          });
+        }
+
+        const workers = [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        return { workers };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
     },
     hasDueSchedules: async () => await schedules.hasDue() || await spaces.hasDue(),
     async tickSchedules(paseo: Paseo) {
@@ -833,6 +989,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(browserLiveViewRpc, () => startBrowserLiveView());
   server.handle(browserSnapshotRpc, () => captureBrowserSnapshot());
   server.handle(workerOutcomesRpc, ({ ids }) => service.workerOutcomes(ids));
+  server.handle(botWorkersRpc, (input, { paseo }) => service.handleBotWorkers(input, paseo));
   server.handle(botSchedulesRpc, (input, { paseo }) => service.handleSchedules(input, paseo));
   server.handle(spacesRpc, (input, { paseo }) => service.handleSpaces(input, paseo));
   server.handle(decisionsRpc, (input, { paseo }) => service.handleDecisions(input, paseo));
