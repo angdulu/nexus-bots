@@ -13,7 +13,7 @@ import { createSerialQueue, writeJsonAtomic } from "./store.ts";
 export const SPACE_REFRESH_METADATA_KEY = "nexus.space_refresh.spaceId";
 export const SPACE_REFRESH_TICKET_KEY = "nexus.space_refresh.ticket";
 
-const source = z.enum(["todos", "briefings", "usage", "bot_usage", "claude", "codex", "antigravity"]);
+const source = z.enum(["todos", "briefings", "usage", "bot_usage", "primary_usage", "claude", "codex", "antigravity"]);
 const spec = z.strictObject({
   title,
   description: z.string().trim().min(1).max(240),
@@ -286,7 +286,7 @@ export function createSpaces(
     name: "bighelp_draft_space",
     title: "Draft a Today space",
     input: draft,
-    description: "Make or revise a Today dashboard space. Supply spaceId to revise. Always prefer deterministic kind=\"source\" for usage/bot_usage (all-provider Bot Usage), claude, codex, antigravity, todos, or briefings so updates run quietly without AI. Use kind=\"ai\" only when the user explicitly requests AI synthesis (such as news summaries with linked detail sections); AI refreshes run quietly in the background. Cards support summary, chart (bar/line/area, single or multi-series with axes/units/bounds), schedule, list, table, metrics, and progress. Nothing runs until Add.",
+    description: "Make or revise a Today dashboard space. Supply spaceId to revise. Always prefer deterministic kind=\"source\" for usage/bot_usage (all-provider Bot Usage), primary_usage (Claude, Codex and Antigravity Gemini only, 5-hour and weekly quota left), claude, codex, antigravity, todos, or briefings so updates run quietly without AI. Use kind=\"ai\" only when the user explicitly requests AI synthesis (such as news summaries with linked detail sections); AI refreshes run quietly in the background. Cards support summary, chart (bar/line/area, single or multi-series with axes/units/bounds), schedule, list, table, metrics, and progress. Nothing runs until Add.",
     async execute(input, { agent, paseo }) {
       const id = agent.metadata[BOT_ID_METADATA_KEY];
       if (typeof id !== "string" || agent.background || agent.parentAgentId) return { text: "Bot chat required", isError: true };

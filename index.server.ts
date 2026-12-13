@@ -1,5 +1,5 @@
 import { createSpaces, SPACE_REFRESH_METADATA_KEY, SPACE_REFRESH_TICKET_KEY } from "./server/spaces.ts";
-import { buildBotUsageSpace, buildBriefingsSpace, buildProviderUsageSpace, buildTodosSpace } from "./server/space-sources.ts";
+import { buildPrimaryUsageSpace, buildBotUsageSpace, buildBriefingsSpace, buildProviderUsageSpace, buildTodosSpace } from "./server/space-sources.ts";
 import { spacesRpc } from "./shared/spaces.ts";
 import { createCardTool } from "./server/cards.ts";
 import { decisionsRpc } from "./shared/decisions.ts";
@@ -168,6 +168,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     if (source === "todos") return buildTodosSpace(title, (await todoStore.list()).todos);
     if (source === "briefings") return buildBriefingsSpace(title, (await (await inboxReady).list()).items);
     const usage = await readUsageHistory(resolveUsageFilePath());
+    if (source === "primary_usage") return buildPrimaryUsageSpace(title, usage.providers);
     if (source === "usage" || source === "bot_usage") return buildBotUsageSpace(title, usage.providers);
     return buildProviderUsageSpace(title, usage.providers.find((p) => p.sourceId === source));
   });

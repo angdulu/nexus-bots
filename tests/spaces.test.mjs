@@ -59,7 +59,7 @@ test("Today draft, approval, persistence, revision, schedule and deletion", asyn
 import { createHash } from "node:crypto";
 import { createBotService } from "../index.server.ts";
 import { SPACE_REFRESH_METADATA_KEY, SPACE_REFRESH_TICKET_KEY } from "../server/spaces.ts";
-import { buildBotUsageSpace, buildProviderUsageSpace, buildTodosSpace, buildBriefingsSpace } from "../server/space-sources.ts";
+import { buildPrimaryUsageSpace, buildBotUsageSpace, buildProviderUsageSpace, buildTodosSpace, buildBriefingsSpace } from "../server/space-sources.ts";
 import { renderSpaceDetailPage, sanitizeHttpUrl, spaceAppId } from "../server/space-pages.ts";
 
 test("deterministic sources format Bot Usage, provider history, todos, and briefings without AI", () => {
@@ -96,6 +96,15 @@ test("deterministic sources format Bot Usage, provider history, todos, and brief
   assert.equal(usage.card.datasets.length, 2);
   assert.deepEqual(usage.card.datasets[0].points.map((p) => p.label), ["Claude", "Codex", "Claude/GPT", "Gemini"]);
   assert.equal(usage.detail.table.rows.length, 8);
+
+  const primary = buildPrimaryUsageSpace("Quota left", providers);
+  assert.deepEqual(primary.card.datasets.map(({ label, points }) => [label, ...points.map(p => [p.label, p.value])]), [
+    ["5-hour", ["Claude", 97], ["Codex", 98], ["Gemini", 99]],
+    ["Weekly", ["Claude", 5], ["Codex", 54], ["Gemini", 99]],
+  ]);
+  assert.equal(primary.detail.table.rows.length, 6);
+  assert.doesNotMatch(JSON.stringify(primary), /GPT/);
+  assert.equal(providers[2].windows.length, 4);
 
   const claude = buildProviderUsageSpace("Claude History", providers[0]);
   assert.equal(claude.card.kind, "chart");

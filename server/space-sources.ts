@@ -4,7 +4,7 @@ import type { UsageProvider, UsageWindow } from "../shared/usage.ts";
 import type { CardInput } from "./cards.ts";
 import type { SpaceDetail } from "./space-pages.ts";
 
-export type SpaceSourceKey = "todos" | "briefings" | "usage" | "bot_usage" | "claude" | "codex" | "antigravity";
+export type SpaceSourceKey = "todos" | "briefings" | "usage" | "bot_usage" | "primary_usage" | "claude" | "codex" | "antigravity";
 
 export type SpaceSourceResult = {
   card: CardInput;
@@ -61,6 +61,17 @@ function usageDetailTable(providers: readonly UsageProvider[]): SpaceDetail["tab
     columns: ["Model", "Window", "Remaining", "Resets", "Status"],
     rows: rows.slice(0, 50),
   };
+}
+
+export function buildPrimaryUsageSpace(title: string, providers: readonly UsageProvider[]): SpaceSourceResult {
+  return buildBotUsageSpace(title, providers.map((provider) => ({
+    ...provider,
+    windows: provider.windows.filter(({ label }) => {
+      const { model, bucket } = shortModelName(provider.sourceId, label);
+      const expected = provider.sourceId === "antigravity" ? "Gemini" : PROVIDER_DISPLAY[provider.sourceId];
+      return model === expected && bucket !== "Other";
+    }),
+  })));
 }
 
 export function buildBotUsageSpace(title: string, providers: readonly UsageProvider[]): SpaceSourceResult {
