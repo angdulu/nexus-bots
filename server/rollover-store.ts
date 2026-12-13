@@ -25,7 +25,12 @@ const rolloverEntry = z.discriminatedUnion("kind", [
     kind: z.literal("child"),
     parentAgentId: z.string(),
     turnId: z.string().nullable(),
-    relay: z.object({ targetAgentId: z.string(), messageId: z.string(), text: z.string() }).optional(),
+    relay: z.object({
+      targetAgentId: z.string(),
+      messageId: z.string(),
+      text: z.string(),
+      activeTurnBehavior: z.enum(["queue", "steer"]).optional(),
+    }).optional(),
   }),
 ]);
 export type RolloverEntry = z.infer<typeof rolloverEntry>;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { SendToBotInput } from "../shared/bots.ts";
+import type { BotActiveTurnBehavior, BotQueuedItem, SendToBotInput } from "../shared/bots.ts";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import { appendRolloverItem, buildRolloverCardData, readHandoffTimeline, saveSessionHandoff } from "./handoff.ts";
 import {
@@ -213,17 +213,116 @@ async function hasBlockingChild(
   return false;
 }
 
-async function hasQueuedMessages(ref: ReturnType<PaseoClient["agents"]["ref"]>): Promise<boolean> {
+type QueueListItem = Awaited<ReturnType<NonNullable<ReturnType<PaseoClient["agents"]["ref"]>["queue"]>["list"]>>["items"][number];
+
+const UNSUPPORTED_QUEUE_ERROR_PATTERN = /not supported|not implemented|unknown method|unsupported|method not found/i;
+const LEADING_SLASH_COMMAND_PATTERN = /^\/[A-Za-z0-9_-]+(?:\s|$)/;
+const CODEX_SKILL_MENTION_PATTERN = /(?:^|\s)\$[A-Za-z0-9_-]+/;
+
+export function isUnsafeSteerPrompt(text: string, provider?: string | null): boolean {
+  const trimmed = text.trim();
+  if (LEADING_SLASH_COMMAND_PATTERN.test(trimmed)) return true;
+  const normalizedProvider = (provider ?? "").trim().toLowerCase();
+  if ((normalizedProvider === "codex" || normalizedProvider.startsWith("codex/")) &&
+      CODEX_SKILL_MENTION_PATTERN.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+export function canSafelySteerSnapshot(
+  snap: (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null | undefined,
+  text?: string,
+  options?: { isRollingOver?: boolean },
+): boolean {
+  if (options?.isRollingOver) return false;
+  if (!snap || snap.archivedAt) return false;
+  if (snap.status !== "running") return false;
+  if (!snap.activeTurn?.turnId) return false;
+  if (snap.capabilities?.supportsActiveTurnSteering !== true) return false;
+  if ((snap.pendingPermissions?.length ?? 0) > 0) return false;
+  if (snap.attentionReason === "permission") return false;
+  if (typeof text === "string" && isUnsafeSteerPrompt(text, snap.provider)) return false;
+  return true;
+}
+
+type QueueInspection =
+  | { status: "ok"; held: boolean; items: readonly QueueListItem[] }
+  | { status: "unsupported" }
+  | { status: "error"; error: unknown };
+
+async function inspectQueue(ref: ReturnType<PaseoClient["agents"]["ref"]>): Promise<QueueInspection> {
   const queueHandle = ref.queue;
-  if (!queueHandle || typeof queueHandle.list !== "function") return false;
+  if (!queueHandle || typeof queueHandle.list !== "function") return { status: "unsupported" };
   try {
     const state = await queueHandle.list();
-    return (state?.items?.length ?? 0) > 0;
-  } catch {
-    // Be conservative if queue state cannot be inspected? Wait: if a mock or older server doesn't support queue,
-    // treat unsupported errors as empty; real Paseo 0.19.3 always returns { items }.
-    return false;
+    return { status: "ok", held: Boolean(state?.held), items: state?.items ?? [] };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error ?? "");
+    if (UNSUPPORTED_QUEUE_ERROR_PATTERN.test(message)) {
+      return { status: "unsupported" };
+    }
+    return { status: "error", error };
   }
+}
+
+async function hasQueuedMessages(ref: ReturnType<PaseoClient["agents"]["ref"]>): Promise<boolean> {
+  const inspected = await inspectQueue(ref);
+  if (inspected.status === "unsupported") return false;
+  // Conservative on transient inspection errors: assume non-empty so rollover/reload never races a hidden queue.
+  if (inspected.status === "error") return true;
+  return inspected.items.length > 0;
+}
+
+function isEditableQueuedItem(item: QueueListItem): boolean {
+  if (item.state !== "queued") return false;
+  if (item.providerSwitch) return false;
+  if (item.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) return false;
+  return item.sender?.kind === "user";
+}
+
+function isPrefixSafeForSteer(items: readonly QueueListItem[], targetIndex: number, provider?: string | null): boolean {
+  if (targetIndex < 0 || targetIndex >= items.length) return false;
+  for (let i = 0; i <= targetIndex; i += 1) {
+    const item = items[i];
+    if (item.state !== "queued") return false;
+    if (item.providerSwitch) return false;
+    if (item.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) return false;
+    if (isUnsafeSteerPrompt(item.text ?? "", provider)) return false;
+  }
+  return true;
+}
+
+function toBotQueuedItems(
+  items: readonly QueueListItem[],
+  snap: (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null | undefined,
+  isRollingOver: boolean,
+): BotQueuedItem[] {
+  const baseSteerable = canSafelySteerSnapshot(snap, undefined, { isRollingOver });
+  return items.map((item, index) => {
+    const rawAttachments = Array.isArray(item.attachments) ? item.attachments : [];
+    const attachmentNames = rawAttachments.map((att) => {
+      if (att && typeof att === "object" && "fileName" in att && typeof (att as { fileName?: unknown }).fileName === "string") {
+        return (att as { fileName: string }).fileName;
+      }
+      return "Attachment";
+    });
+    const editable = !isRollingOver && isEditableQueuedItem(item);
+    const steerable = editable && baseSteerable && isPrefixSafeForSteer(items, index, snap?.provider);
+    return {
+      id: item.id,
+      seq: item.seq,
+      enqueuedAt: item.enqueuedAt,
+      text: item.text ?? "",
+      attachmentCount: rawAttachments.length,
+      attachmentNames,
+      held: Boolean(item.held),
+      state: item.state,
+      senderKind: item.sender?.kind ?? "unknown",
+      editable,
+      steerable,
+    };
+  });
 }
 
 async function resolveContextUsage(
@@ -296,14 +395,25 @@ export function createRolloverController(deps: {
     });
   }
 
-  async function sendToBot(paseo: PaseoClient, input: SendToBotInput): Promise<string> {
+  type SendToBotOutcome = {
+    agentId: string;
+    effectiveBehavior: BotActiveTurnBehavior;
+    deliveryStatus: "sent" | "steered" | "queued";
+  };
+
+  async function sendToBotDetailed(paseo: PaseoClient, input: SendToBotInput): Promise<SendToBotOutcome> {
     return serializeBot(input.id, async () => {
       const store = await deps.storeReady;
       const bot = await store.get(input.id);
       const directory = join(await deps.dataPath, "send-receipts");
       const key = createHash("sha256").update(JSON.stringify([bot.id, input.messageId])).digest("hex");
       const file = join(directory, key + ".json");
-      let receipt: { agentId: string; accepted: boolean };
+      let receipt: {
+        agentId: string;
+        accepted: boolean;
+        effectiveBehavior?: BotActiveTurnBehavior;
+        deliveryStatus?: "sent" | "steered" | "queued";
+      };
       try {
         receipt = JSON.parse(await readFile(file, "utf8"));
       } catch (error) {
@@ -317,18 +427,269 @@ export function createRolloverController(deps: {
       }
       if (!receipt.accepted) {
         if (receipt.agentId !== bot.agentId) throw new Error("BOT_DELIVERY_UNCONFIRMED");
-        await paseo.agents.ref(receipt.agentId).send(input.text, {
+        const ref = paseo.agents.ref(receipt.agentId);
+        let effectiveBehavior: BotActiveTurnBehavior = receipt.effectiveBehavior ?? "queue";
+        let snap: (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null = null;
+        if (!receipt.effectiveBehavior && input.activeTurnBehavior === "steer") {
+          snap = ((await ref.refresh().catch(() => null))?.agent ?? null) as
+            (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
+          if (canSafelySteerSnapshot(snap, input.text, { isRollingOver: rollingOver.has(bot.id) })) {
+            const inspected = await inspectQueue(ref);
+            const queueSafe = inspected.status === "unsupported"
+              || (inspected.status === "ok"
+                  && (inspected.items.length === 0 || isPrefixSafeForSteer(inspected.items, inspected.items.length - 1, snap?.provider)));
+            effectiveBehavior = queueSafe ? "steer" : "queue";
+          } else {
+            effectiveBehavior = "queue";
+          }
+          // Pin chosen effectiveBehavior before send so any retry after lost ack matches Paseo's request fingerprint.
+          receipt = { ...receipt, effectiveBehavior };
+          await writeJsonAtomic(file, receipt);
+        }
+        await ref.send(input.text, {
           messageId: input.messageId,
-          activeTurnBehavior: "queue",
+          activeTurnBehavior: effectiveBehavior,
           images: input.images,
           attachments: input.attachments,
         });
         await deps.rememberPhotos?.(input).catch(() => {
           console.error("Bots could not store photo previews for an accepted message.");
         });
-        await writeJsonAtomic(file, { ...receipt, accepted: true });
+        let deliveryStatus: "sent" | "steered" | "queued" = effectiveBehavior === "steer" ? "steered" : "sent";
+        if (effectiveBehavior === "queue") {
+          if (!snap && input.activeTurnBehavior !== undefined) {
+            snap = ((await ref.refresh().catch(() => null))?.agent ?? null) as
+              (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
+          }
+          if (snap && isBusy(snap)) deliveryStatus = "queued";
+        }
+        receipt = { ...receipt, accepted: true, effectiveBehavior, deliveryStatus };
+        await writeJsonAtomic(file, receipt);
       }
-      return receipt.agentId;
+      return {
+        agentId: receipt.agentId,
+        effectiveBehavior: receipt.effectiveBehavior ?? "queue",
+        deliveryStatus: receipt.deliveryStatus ?? (receipt.effectiveBehavior === "steer" ? "steered" : "sent"),
+      };
+    });
+  }
+
+  async function sendToBot(paseo: PaseoClient, input: SendToBotInput): Promise<string> {
+    return (await sendToBotDetailed(paseo, input)).agentId;
+  }
+
+  async function listBotQueue(paseo: PaseoClient, botId: string) {
+    const store = await deps.storeReady;
+    const bot = await store.get(botId);
+    const isRolling = rollingOver.has(bot.id);
+    if (!bot.agentId) {
+      return {
+        agentId: undefined,
+        held: false,
+        isRollingOver: isRolling,
+        canSteerNow: false,
+        items: [] as BotQueuedItem[],
+      };
+    }
+    const ref = paseo.agents.ref(bot.agentId);
+    const [snapRes, inspected] = await Promise.all([
+      ref.refresh().catch(() => null),
+      inspectQueue(ref),
+    ]);
+    if (inspected.status === "error") throw new Error("QUEUE_UNAVAILABLE");
+    const snap = (snapRes?.agent ?? null) as
+      (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
+    const rawItems = inspected.status === "ok" ? inspected.items : [];
+    const canSteerNow = canSafelySteerSnapshot(snap, undefined, { isRollingOver: isRolling });
+    return {
+      agentId: bot.agentId,
+      held: inspected.status === "ok" ? inspected.held : false,
+      isRollingOver: isRolling,
+      canSteerNow,
+      items: toBotQueuedItems(rawItems, snap, isRolling),
+    };
+  }
+
+  async function deleteBotQueuedMessage(paseo: PaseoClient, botId: string, messageId: string) {
+    return serializeBot(botId, async () => {
+      const store = await deps.storeReady;
+      const bot = await store.get(botId);
+      if (rollingOver.has(bot.id)) throw new Error("ROLLOVER_IN_PROGRESS");
+      if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
+      const ref = paseo.agents.ref(bot.agentId);
+      const inspected = await inspectQueue(ref);
+      if (inspected.status !== "ok" || !ref.queue?.withdraw) throw new Error("QUEUE_UNAVAILABLE");
+      const existing = inspected.items.find((item) => item.id === messageId);
+      if (!existing) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, withdrawn: false, reason: "not_found" };
+      }
+      if (!isEditableQueuedItem(existing)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, withdrawn: false, reason: existing.state === "dispatching" ? "already_dispatching" : "not_editable" };
+      }
+      const res = await ref.queue.withdraw(messageId);
+      const latest = await listBotQueue(paseo, botId);
+      return {
+        ...latest,
+        withdrawn: Boolean(res.withdrawn),
+        reason: res.withdrawn ? null : (res.reason ?? "already_dispatching"),
+      };
+    });
+  }
+
+  async function editBotQueuedMessage(
+    paseo: PaseoClient,
+    botId: string,
+    messageId: string,
+    text: string,
+    newMessageId?: string,
+  ) {
+    return serializeBot(botId, async () => {
+      const store = await deps.storeReady;
+      const bot = await store.get(botId);
+      if (rollingOver.has(bot.id)) throw new Error("ROLLOVER_IN_PROGRESS");
+      if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
+      const ref = paseo.agents.ref(bot.agentId);
+      const inspected = await inspectQueue(ref);
+      if (inspected.status !== "ok" || !ref.queue?.withdraw) throw new Error("QUEUE_UNAVAILABLE");
+
+      const replacementId = newMessageId?.trim() || randomUUID();
+      if (inspected.items.some((item) => item.id === replacementId)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, edited: true, newMessageId: replacementId, reason: null };
+      }
+
+      const targetIndex = inspected.items.findIndex((item) => item.id === messageId);
+      if (targetIndex < 0) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, edited: false, reason: "not_found" };
+      }
+      const target = inspected.items[targetIndex];
+      if (!isEditableQueuedItem(target)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, edited: false, reason: target.state === "dispatching" ? "already_dispatching" : "not_editable" };
+      }
+      const hasAttachments = Array.isArray(target.attachments) && target.attachments.length > 0;
+      if (!text.trim() && !hasAttachments) {
+        throw new Error("EMPTY_MESSAGE");
+      }
+
+      const trailingCandidates = inspected.items.slice(targetIndex + 1);
+      if (trailingCandidates.some((item) => item.providerSwitch)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, edited: false, reason: "queue_order_blocked" };
+      }
+
+      const withdrawTarget = await ref.queue.withdraw(messageId);
+      if (!withdrawTarget.withdrawn) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, edited: false, reason: withdrawTarget.reason ?? "already_dispatching" };
+      }
+      const originalTarget = withdrawTarget.item ?? target;
+
+      // Withdraw any subsequent queued items so FIFO order is preserved when re-enqueuing.
+      const withdrawnTrailing: QueueListItem[] = [];
+      for (const candidate of trailingCandidates) {
+        if (candidate.state !== "queued") continue;
+        if (candidate.sender?.kind !== "user" && candidate.sender?.kind !== "agent_message") continue;
+        if (candidate.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) continue;
+        const res = await ref.queue.withdraw(candidate.id).catch(() => ({ withdrawn: false as const, item: null }));
+        if (res.withdrawn) {
+          withdrawnTrailing.push(res.item ?? candidate);
+        }
+      }
+
+      const reenqueueItem = async (
+        item: QueueListItem,
+        override: { id: string; text: string },
+      ) => {
+        await ref.send(override.text, {
+          messageId: override.id,
+          activeTurnBehavior: "queue",
+          attachments: item.attachments as NonNullable<Parameters<typeof ref.send>[1]>["attachments"],
+          sourceAgentId: item.sender?.kind === "agent_message" ? item.sender.agentId : undefined,
+          sourceAgentServerId: item.sender?.kind === "agent_message" ? item.sender.serverId : undefined,
+        });
+      };
+
+      try {
+        await reenqueueItem(originalTarget, { id: replacementId, text });
+      } catch {
+        // Non-destructive rollback: restore original target and any withdrawn trailing items in order.
+        let restoredOriginal = false;
+        try {
+          await reenqueueItem(originalTarget, { id: randomUUID(), text: originalTarget.text ?? "" });
+          restoredOriginal = true;
+        } catch {
+          restoredOriginal = false;
+        }
+        for (const trailing of withdrawnTrailing) {
+          await reenqueueItem(trailing, { id: randomUUID(), text: trailing.text ?? "" }).catch(() => undefined);
+        }
+        const latest = await listBotQueue(paseo, botId).catch(() => ({
+          agentId: bot.agentId ?? undefined,
+          held: false,
+          isRollingOver: false,
+          canSteerNow: false,
+          items: [] as BotQueuedItem[],
+        }));
+        return {
+          ...latest,
+          edited: false,
+          reason: "reenqueue_failed",
+          error: "QUEUE_EDIT_FAILED",
+          ...(restoredOriginal ? {} : { restoredText: originalTarget.text ?? "" }),
+        };
+      }
+
+      for (const trailing of withdrawnTrailing) {
+        await reenqueueItem(trailing, { id: randomUUID(), text: trailing.text ?? "" }).catch((error) => {
+          console.error(`Bots queue edit restore trailing (${bot.slug}, ${trailing.id}):`, error instanceof Error ? error.message : error);
+        });
+      }
+
+      const latest = await listBotQueue(paseo, botId);
+      return { ...latest, edited: true, newMessageId: replacementId, reason: null };
+    });
+  }
+
+  async function steerBotQueuedMessage(paseo: PaseoClient, botId: string, messageId: string) {
+    return serializeBot(botId, async () => {
+      const store = await deps.storeReady;
+      const bot = await store.get(botId);
+      if (rollingOver.has(bot.id)) throw new Error("ROLLOVER_IN_PROGRESS");
+      if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
+      const ref = paseo.agents.ref(bot.agentId);
+      const [snapRes, inspected] = await Promise.all([
+        ref.refresh().catch(() => null),
+        inspectQueue(ref),
+      ]);
+      if (inspected.status !== "ok" || !ref.queue?.promote) throw new Error("QUEUE_UNAVAILABLE");
+      const snap = (snapRes?.agent ?? null) as
+        (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
+      const targetIndex = inspected.items.findIndex((item) => item.id === messageId);
+      if (targetIndex < 0) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, promoted: false, reason: "not_found" };
+      }
+      const target = inspected.items[targetIndex];
+      if (!isEditableQueuedItem(target)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, promoted: false, reason: target.state === "dispatching" ? "already_dispatching" : "not_editable" };
+      }
+      if (!canSafelySteerSnapshot(snap, target.text ?? "", { isRollingOver: rollingOver.has(bot.id) }) ||
+          !isPrefixSafeForSteer(inspected.items, targetIndex, snap?.provider)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, promoted: false, reason: "steer_unavailable" };
+      }
+      const res = await ref.queue.promote(messageId, "steer");
+      const latest = await listBotQueue(paseo, botId);
+      return {
+        ...latest,
+        promoted: Boolean(res.promoted),
+        reason: res.promoted ? null : (res.reason ?? "steer_unavailable"),
+      };
     });
   }
 
@@ -560,10 +921,17 @@ export function createRolloverController(deps: {
         }
         if (lastText) sections.push(`<agent-response>\n${lastText}\n</agent-response>`);
 
+        const targetSnap = ((await paseo.agents.ref(bot.agentId).refresh().catch(() => null))?.agent ?? null) as
+          (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
+        const relayText = sections.join("\n\n");
+        const relayBehavior: BotActiveTurnBehavior = canSafelySteerSnapshot(targetSnap, relayText, {
+          isRollingOver: rollingOver.has(bot.id),
+        }) ? "steer" : "queue";
         relay = {
           targetAgentId: bot.agentId,
           messageId: `nexus-bots:handover:${agentId}:${turnId ?? entry.createdAt}`,
-          text: sections.join("\n\n"),
+          text: relayText,
+          activeTurnBehavior: relayBehavior,
         };
         // Paseo deduplicates by recipient and message ID and checks the request fingerprint.
         // Freeze the entire request before sending, even if the bot rolls over again.
@@ -571,7 +939,7 @@ export function createRolloverController(deps: {
       }
       await paseo.agents.ref(relay.targetAgentId).send(relay.text, {
         messageId: relay.messageId,
-        activeTurnBehavior: "steer",
+        activeTurnBehavior: relay.activeTurnBehavior ?? "queue",
       });
       await recovery.set(agentId);
       return null;
@@ -1090,6 +1458,11 @@ export function createRolloverController(deps: {
   return {
     openBot,
     sendToBot,
+    sendToBotDetailed,
+    listBotQueue,
+    deleteBotQueuedMessage,
+    editBotQueuedMessage,
+    steerBotQueuedMessage,
     listPendingChildHandovers,
     hasRecoveryWork: async () => (await recovery.list()).length > 0,
     recover,

@@ -209,12 +209,16 @@ const uploadedAttachment = z.object({
   role: z.literal("image").optional(),
 });
 
+export const activeTurnBehaviorSchema = z.enum(["queue", "steer"]);
+export type BotActiveTurnBehavior = z.infer<typeof activeTurnBehaviorSchema>;
+
 export const sendToBotRpc = defineRpc({
   name: "send-to-bot",
   input: z.object({
     id: botId,
     messageId: z.uuid(),
     text: z.string().max(1_000_000),
+    activeTurnBehavior: activeTurnBehaviorSchema.optional(),
     images: z.array(z.object({
       data: z.string().min(1).max(12_000_000),
       mimeType: z.string().max(120),
@@ -224,6 +228,53 @@ export const sendToBotRpc = defineRpc({
   output: z.object({
     accepted: z.boolean().optional(),
     agentId: shortId.optional(),
+    effectiveBehavior: activeTurnBehaviorSchema.optional(),
+    deliveryStatus: z.enum(["sent", "steered", "queued"]).optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botQueuedItemSchema = z.object({
+  id: shortId,
+  seq: z.number().int(),
+  enqueuedAt: z.string(),
+  text: z.string(),
+  attachmentCount: z.number().int().min(0),
+  attachmentNames: z.array(z.string()),
+  held: z.boolean(),
+  state: z.string(),
+  senderKind: z.string(),
+  editable: z.boolean(),
+  steerable: z.boolean(),
+});
+export type BotQueuedItem = z.infer<typeof botQueuedItemSchema>;
+
+export const botQueueRpc = defineRpc({
+  name: "bot-queue",
+  input: z.discriminatedUnion("op", [
+    z.object({ op: z.literal("list"), id: botId }),
+    z.object({ op: z.literal("delete"), id: botId, messageId: shortId }),
+    z.object({
+      op: z.literal("edit"),
+      id: botId,
+      messageId: shortId,
+      text: z.string().max(1_000_000),
+      newMessageId: shortId.optional(),
+    }),
+    z.object({ op: z.literal("steer"), id: botId, messageId: shortId }),
+  ]),
+  output: z.object({
+    agentId: shortId.optional(),
+    held: z.boolean().optional(),
+    isRollingOver: z.boolean().optional(),
+    canSteerNow: z.boolean().optional(),
+    items: z.array(botQueuedItemSchema).optional(),
+    withdrawn: z.boolean().optional(),
+    edited: z.boolean().optional(),
+    promoted: z.boolean().optional(),
+    newMessageId: shortId.optional(),
+    reason: z.string().nullable().optional(),
+    restoredText: z.string().optional(),
     error: z.string().optional(),
   }),
 });

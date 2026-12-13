@@ -48,6 +48,7 @@ import {
   botWorkersRpc,
   type BotWorkerOwnership,
   sendToBotRpc,
+  botQueueRpc,
   photoPreviewsRpc,
   type SendToBotInput,
   pushBody,
@@ -78,6 +79,9 @@ const readableErrors = new Set([
   "SCHEDULE_ID_IN_USE",
   "SCHEDULE_MESSAGE_ID_IN_USE",
   "BOT_DELIVERY_UNCONFIRMED",
+  "QUEUE_UNAVAILABLE",
+  "QUEUE_EDIT_FAILED",
+  "EMPTY_MESSAGE",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
   "INVALID_WORKING_DIRECTORY",
@@ -874,7 +878,26 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     async sendToBot(input: SendToBotInput, paseo: Paseo) {
       try {
-        return { accepted: true, agentId: await rollover.sendToBot(paseo, input) };
+        const result = await rollover.sendToBotDetailed(paseo, input);
+        return input.activeTurnBehavior !== undefined
+          ? { accepted: true, ...result }
+          : { accepted: true, agentId: result.agentId };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
+    async handleBotQueue(input: typeof botQueueRpc.input._output, paseo: Paseo) {
+      try {
+        switch (input.op) {
+          case "list":
+            return await rollover.listBotQueue(paseo, input.id);
+          case "delete":
+            return await rollover.deleteBotQueuedMessage(paseo, input.id, input.messageId);
+          case "edit":
+            return await rollover.editBotQueuedMessage(paseo, input.id, input.messageId, input.text, input.newMessageId);
+          case "steer":
+            return await rollover.steerBotQueuedMessage(paseo, input.id, input.messageId);
+        }
       } catch (error) {
         return { error: errorCode(error) };
       }
@@ -995,6 +1018,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(decisionsRpc, (input, { paseo }) => service.handleDecisions(input, paseo));
   server.handle(botRpc, (input, { paseo }) => service.handleRpc(input, paseo));
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
+  server.handle(botQueueRpc, (input, { paseo }) => service.handleBotQueue(input, paseo));
   server.handle(photoPreviewsRpc, (input) => service.handlePhotoPreviews(input));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
