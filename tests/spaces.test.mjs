@@ -287,3 +287,49 @@ test("quiet background AI refresh uses background autoArchive helper without mai
   assert.equal(failed.space.routine.state, "failed");
   service.dispose();
 });
+
+test("eligible editors keep the owner key, schedule and independent AI executor", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spaces-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const agentId = randomUUID(), editor = randomUUID(), executor = randomUUID(), outsider = randomUUID();
+  const ids = new Set([agentId, editor, executor]);
+  const card = { kind: "summary", title: "Today", spoken_summary: "Today", highlights: ["One"] };
+  const sent = [];
+  let time = Date.now();
+  const open = () => createSpaces(Promise.resolve(root), () => time, async () => card, async () => ids);
+  const s = open();
+  const ctx = id => ({ agent: { id, metadata: { [BOT_ID_METADATA_KEY]: id } },
+    paseo: { agents: { ref: () => ({ timeline: { append() {} } }) } } });
+  const spec = { title: "Today", description: "Tasks", minutes: 15, data: { kind: "source", source: "todos" } };
+  const draft = (id, data = spec.data, spaceId) =>
+    s.draftTool.execute({ spec: { ...spec, data }, spaceId }, ctx(id));
+  const spaceId = (await draft(agentId)).structuredContent.card.elements.space.props.space_id;
+  const rpc = (op, extra = {}) => s.rpc(spacesRpc.input.parse({ agentId, spaceId, op,
+    operationId: randomUUID(), ...extra }), async (...args) => sent.push(args));
+  const change = executorId => rpc("update", { changes: { executorId } });
+  const added = await rpc("add", { draftRevision: 1 });
+  assert.equal((await change(editor)).error, "invalid_request");
+  await assert.rejects(draft(outsider, spec.data, spaceId), /profile_not_found/);
+  await draft(editor, spec.data, spaceId);
+  assert.equal((await rpc("get", { agentId: editor })).space.agentId, agentId);
+  assert.equal((await rpc("get", { agentId: executor })).error, "space_not_found");
+  time += 20000;
+  const revised = await rpc("add", { draftRevision: 2 });
+  assert.equal(revised.space.routine.nextRunAt, added.space.routine.nextRunAt);
+  const ai = { kind: "ai", task: "Summarize", preview: card };
+  await draft(editor, ai, spaceId);
+  assert.equal((await rpc("refresh")).ran, "now");
+  assert.equal((await rpc("add", { draftRevision: 3 })).space.routine.executorId, agentId);
+  assert.equal((await change(outsider)).error, "profile_not_found");
+  await rpc("refresh");
+  await change(executor);
+  assert.equal((await s.refreshTool.execute({ spaceId, ticket: sent[0][1], card }, ctx(agentId))).isError, true);
+  await draft(editor, ai, spaceId);
+  assert.equal((await rpc("add", { draftRevision: 4 })).space.routine.executorId, executor);
+  time += 901000;
+  await open().tick(async (...args) => sent.push(args));
+  assert.equal(sent[1][0], executor);
+  const input = { spaceId, ticket: sent[1][1], card };
+  assert.equal((await s.refreshTool.execute(input, ctx(editor))).isError, true);
+  assert.equal((await s.refreshTool.execute(input, ctx(executor))).text, "Updated Today.");
+});

@@ -37,6 +37,8 @@ const version = spec.extend({
 });
 const row = z.object({
   agentId: z.uuid(),
+  editorId: z.uuid().optional(),
+  executorId: z.uuid().optional(),
   spaceId: spaceID,
   size,
   hidden: z.boolean(),
@@ -106,6 +108,7 @@ function view(r: Row, v: Version, known?: string) {
     ...(known === card.content_hash ? {} : { card }),
     page: { appId: page.appId, htmlSha256: page.rendered.sha256, live: true },
     routine: {
+      ...(ai ? { executorId: r.executorId ?? r.agentId } : {}),
       kind: ai ? "ai" : "script", usesAI: ai, updates: updates(v), cadenceMinutes: v.minutes,
       state: pending ? "draft" : r.failed ? "failed" : "running",
       pendingChange: pending && !!r.live, ...(!pending && r.next ? { nextRunAt: iso(r.next) } : {}),
@@ -117,6 +120,7 @@ export function createSpaces(
   root: Promise<string>,
   now: () => number,
   readSource: (key: SpaceSourceKey, title: string) => Promise<CardInput | SpaceSourceResult>,
+  eligible?: () => Promise<Set<string>>,
 ) {
   const serial = createSerialQueue();
   const path = root.then((dir) => join(dir, "spaces.json"));
@@ -137,7 +141,12 @@ export function createSpaces(
   }
   const prepare = (agentId: string, input: z.infer<typeof draft>) => serial(async () => {
     const db = await read();
-    let r = db.rows.find((r) => r.agentId === agentId && r.spaceId === input.spaceId);
+    const ids = await eligible?.();
+    if (ids && !ids.has(agentId)) throw Error("profile_not_found");
+    // Keep the original storage key even when a different bot drafts a revision.
+    let r = db.rows.find(r => r.spaceId === input.spaceId &&
+      (r.agentId === agentId || (r.live && ids?.has(r.agentId))));
+    if (r) r.editorId = agentId;
     if (!r) {
       if (input.spaceId) throw Error("space_not_found");
       if (db.rows.filter((r) => r.agentId === agentId && !r.live).length >= 48) throw Error("spaces_full");
@@ -192,7 +201,10 @@ export function createSpaces(
       hash.slice(0, 8), hash.slice(8, 12), "4" + hash.slice(13, 16),
       "8" + hash.slice(17, 20), hash.slice(20, 32),
     ].join("-");
-    await send(r.agentId, ticket, [
+    const executor = r.executorId ?? r.agentId;
+    const ids = await eligible?.();
+    if (ids && (!ids.has(r.agentId) || !ids.has(executor))) throw Error("profile_not_found");
+    await send(executor, ticket, [
       "Quiet background refresh for an approved Today space.",
       "Call bighelp_refresh_space once with validated card data (and optional detail for the tap-through page).",
       "Do not send chat replies or notifications to the user.",
@@ -238,6 +250,12 @@ export function createSpaces(
       };
     }
     const r = db.rows.find((r) => r.agentId === input.agentId && r.spaceId === input.spaceId);
+    if (input.op === "get" && !r && eligible) {
+      const ids = await eligible();
+      const shared = db.rows.find(row => row.spaceId === input.spaceId && row.editorId === input.agentId
+        && ids.has(input.agentId) && ids.has(row.agentId));
+      if (shared) return { editorId: input.agentId, space: view(shared, (shared.draft ?? shared.live)!) };
+    }
     if (input.op === "get") return r ? { space: view(r, (r.draft ?? r.live)!) } : { error: "space_not_found" };
     const digest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
     const old = db.receipts.find((x) => x.id === input.operationId);
@@ -255,17 +273,28 @@ export function createSpaces(
         if (!r.live && db.rows.filter((x) => x.agentId === r.agentId && x.live).length >= 24) {
           return { error: "spaces_full" };
         }
+        const sameCadence = r.live?.minutes === r.draft.minutes;
         r.live = r.draft;
+        if (r.live.data.kind === "source") delete r.executorId;
         delete r.draft;
         delete r.ticket;
         r.failed = false;
         r.size = input.size ?? r.size;
         r.position = input.position ?? r.position;
-        r.next = now() + r.live.minutes * 60000;
+        if (!sameCadence || !r.next) r.next = now() + r.live.minutes * 60000;
       } else {
         if (!r.live) return { error: "space_not_found" };
         if (input.op === "update") {
-          const { title, ...changes } = input.changes;
+          const { title, executorId, ...changes } = input.changes;
+          if (executorId) {
+            if (r.live.data.kind !== "ai") return { error: "invalid_request" };
+            const ids = await eligible?.();
+            if (!ids?.has(executorId) || !ids.has(r.agentId)) return { error: "profile_not_found" };
+            if (executorId !== (r.executorId ?? r.agentId)) {
+              delete r.ticket;
+              r.executorId = executorId;
+            }
+          }
           Object.assign(r, changes);
           if (title) r.live.title = title;
         } else {
@@ -317,8 +346,9 @@ export function createSpaces(
         }
       }
       const db = await read();
-      const r = db.rows.find((r) => r.agentId === botId && r.spaceId === input.spaceId);
-      if (!r?.live || r.live.data.kind !== "ai" || r.ticket !== input.ticket) {
+      const r = db.rows.find((r) => (r.executorId ?? r.agentId) === botId && r.spaceId === input.spaceId);
+      const ids = await eligible?.();
+      if (!r?.live || (ids && (!ids.has(r.agentId) || !ids.has(botId))) || r.live.data.kind !== "ai" || r.ticket !== input.ticket) {
         return { text: "Expired or invalid refresh", isError: true };
       }
       delete r.ticket;
@@ -348,7 +378,7 @@ export function createSpaces(
     }),
     markFailedIfPending: (botId: string, spaceId: string, ticket: string) => serial(async () => {
       const db = await read();
-      const r = db.rows.find((row) => row.agentId === botId && row.spaceId === spaceId);
+      const r = db.rows.find((row) => (row.executorId ?? row.agentId) === botId && row.spaceId === spaceId);
       if (!r?.live || r.ticket !== ticket) return false;
       delete r.ticket;
       r.failed = true;

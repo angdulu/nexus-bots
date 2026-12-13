@@ -20,7 +20,7 @@ export const spacesRpc = defineRpc({
     z.object({ op: z.literal("add"), ...mutation, draftRevision: z.number().int().positive(),
       size: size.optional(), position: position.optional() }),
     z.object({ op: z.literal("update"), ...mutation, changes: z.strictObject({
-      title: title.optional(), size: size.optional(), position: position.optional(), hidden: z.boolean().optional(),
+      executorId: z.uuid().optional(), title: title.optional(), size: size.optional(), position: position.optional(), hidden: z.boolean().optional(),
     }) }),
     z.object({ op: z.literal("delete"), ...mutation }),
     z.object({ op: z.literal("refresh"), ...mutation }),

@@ -171,7 +171,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     if (source === "primary_usage") return buildPrimaryUsageSpace(title, usage.providers);
     if (source === "usage" || source === "bot_usage") return buildBotUsageSpace(title, usage.providers);
     return buildProviderUsageSpace(title, usage.providers.find((p) => p.sourceId === source));
-  });
+  }, async () => new Set((await (await storeReady).list()).map(bot => bot.id)));
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
   type WorkerOutcome = PluginHookEvents["agent.turn.after"]["outcome"]["kind"];
