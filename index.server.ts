@@ -3,8 +3,8 @@ import { spacesRpc } from "./shared/spaces.ts";
 import { createCardTool } from "./server/cards.ts";
 import { decisionsRpc } from "./shared/decisions.ts";
 import { createDecisionStore, createDecisionTool } from "./server/decisions.ts";
-import { botSchedulesRpc } from "./shared/schedules.ts";
-import { createScheduleStore } from "./server/schedules.ts";
+import { botSchedulesRpc, scheduleChanges } from "./shared/schedules.ts";
+import { createScheduleStore, createScheduleTools } from "./server/schedules.ts";
 import { watchFile, unwatchFile } from "node:fs";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -70,6 +70,8 @@ const readableErrors = new Set([
   "SCHEDULE_INVALID_DATE",
   "SCHEDULE_DELIVERY_PENDING",
   "SCHEDULE_DELIVERY_UNCONFIRMED",
+  "SCHEDULE_ID_IN_USE",
+  "SCHEDULE_MESSAGE_ID_IN_USE",
   "BOT_DELIVERY_UNCONFIRMED",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
@@ -154,11 +156,12 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   let stopBotWatch: (() => void) | undefined;
   const briefingListeners = new Set<() => Promise<void>>();
   const todoListeners = new Set<() => Promise<void>>();
+  const scheduleListeners = new Set<() => Promise<void>>();
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
   const now = options?.now ?? Date.now;
   const decisions = createDecisionStore(dataPath, now);
-  const schedules = createScheduleStore(dataPath, now);
+  const schedules = createScheduleStore(dataPath, now, { onChange: () => notifySchedules() });
   const spaces = createSpaces(dataPath, now, async (source, title) => {
     if (source === "todos" || source === "briefings") {
       const rows = source === "todos" ? (await todoStore.list()).todos : (await (await inboxReady).list()).items;
@@ -242,6 +245,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     for (const listener of todoListeners) void listener().catch(() => undefined);
   }
 
+  function notifySchedules() {
+    for (const listener of scheduleListeners) void listener().catch(() => undefined);
+  }
+
   function currentHostId(paseo: Paseo): Promise<string> {
     return selfServerId ??= paseo.hosts.list().then((dir) => dir.self.serverId)
       .catch((error) => { selfServerId = undefined; throw error; });
@@ -266,6 +273,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     console.error("Bots:", error instanceof Error ? error.message : error);
     return "OPERATION_FAILED";
   }
+
+  const scheduleTools = createScheduleTools(
+    schedules,
+    async (id) => (await storeReady).get(id),
+    (paseo, id, messageId, text) => rollover.sendToBot(paseo, { id, messageId, text }),
+    errorCode,
+  );
 
   // A change (notify) drops the shared promise so callers after a write never get pre-write data.
   function listBotsCoalesced(paseo: Paseo, store: Awaited<typeof storeReady>): Promise<Bot[]> {
@@ -578,7 +592,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     return { ...opened, tools: [...opened.tools, {
       ...decisionTool,
       description: `${decisionTool.description} Your botId is ${botId}.`,
-    }, cardTool, ...spaces.tools] };
+    }, cardTool, ...spaces.tools, ...scheduleTools] };
   }
 
   async function handleAgentTurnAfter(
@@ -725,6 +739,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       briefingListeners.add(listener);
       return () => { briefingListeners.delete(listener); };
     },
+    subscribeSchedules(listener: () => Promise<void>) {
+      scheduleListeners.add(listener);
+      return () => { scheduleListeners.delete(listener); };
+    },
     subscribeTodos(listener: () => Promise<void>) {
       todoListeners.add(listener);
       if (!stopTodoWatch) {
@@ -745,6 +763,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       stopBotWatch = undefined;
       briefingListeners.clear();
       todoListeners.clear();
+      scheduleListeners.clear();
       if (stopTodoWatch) {
         stopTodoWatch();
         stopTodoWatch = null;
@@ -797,6 +816,10 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(todoChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeTodos(() => push({ changed: true }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
+  server.handle(scheduleChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeSchedules(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
 

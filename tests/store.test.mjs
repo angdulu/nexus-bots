@@ -162,6 +162,13 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     ["server/decisions.ts", ["decision_inbox"]],
     ["server/cards.ts", ["bighelp_render_card"]],
     ["server/spaces.ts", ["bighelp_draft_space", "bighelp_refresh_space"]],
+    ["server/schedules.ts", [
+      "bot_schedules_list",
+      "bot_schedules_runs",
+      "bot_schedules_create",
+      "bot_schedules_update",
+      "bot_schedules_control",
+    ]],
   ]);
   const hookEntryModule = "index.server.ts";
 

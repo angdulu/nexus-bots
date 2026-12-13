@@ -16,6 +16,7 @@ import { browserLiveViewRpc } from "../shared/browser";
 import { mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
+import { BotSchedules } from "./schedules";
 import { BotSettings, errorMessages } from "./settings";
 import { todosDataFromList, todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
@@ -503,7 +504,7 @@ function MenuItem({ theme, compact, icon, label, onPress, busy = false }: {
   );
 }
 
-type BotAction = "settings" | "rollover";
+type BotAction = "settings" | "schedules" | "rollover";
 
 function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) {
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
@@ -566,6 +567,7 @@ function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) 
           </View>
         )}
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
+        <MenuItem theme={theme} compact={layout.compact} icon="CalendarClock" label="Schedules" onPress={() => run("schedules")} />
         <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
       </View>
     );
@@ -592,6 +594,24 @@ function CountBadge({ theme, count, tone }: { theme: Theme; count: number; tone:
   );
 }
 
+function BotSchedulesBody(props: Parameters<typeof BotSchedules>[0]) {
+  const schedules = <BotSchedules key={props.bot.id} {...props} />;
+  if (!props.compact) return schedules;
+
+  return (
+    <ScrollView
+      style={{ flex: 1, minHeight: 0 }}
+      contentContainerStyle={{ padding: 16 }}
+      automaticallyAdjustContentInsets={false}
+      contentInsetAdjustmentBehavior="never"
+      keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
+    >
+      {schedules}
+    </ScrollView>
+  );
+}
+
 function BotSettingsBody(props: Parameters<typeof BotSettings>[0]) {
   const settings = <BotSettings key={props.bot?.id ?? "new"} {...props} />;
   if (!props.compact) return settings;
@@ -615,7 +635,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   const callBriefings = useRpc(briefingsRpc);
   const callTodos = useRpc(todosRpc);
   const queryClient = useQueryClient();
-  const [modal, setModal] = useState<{ bot?: Bot } | null>(null);
+  const [modal, setModal] = useState<{ kind: "settings"; bot?: Bot } | { kind: "schedules"; bot: Bot } | null>(null);
   const [error, setError] = useState("");
   const [busyBotId, setBusyBotId] = useState<string | null>(null);
   const latestOpen = useRef(0);
@@ -713,7 +733,8 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
 
   const actionRef = useRef<(bot: Bot, action: BotAction) => void>(() => {});
   actionRef.current = (bot, action) => {
-    if (action === "settings") setModal({ bot });
+    if (action === "settings") setModal({ kind: "settings", bot });
+    else if (action === "schedules") setModal({ kind: "schedules", bot });
     else void rollOver(bot);
   };
 
@@ -919,7 +940,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
             accessibilityRole="button"
             accessibilityLabel="Add bot"
             hitSlop={8}
-            onPress={() => setModal({})}
+            onPress={() => setModal({ kind: "settings" })}
             style={({ pressed }) => ({
               width: layout.compact ? SIDEBAR_TOUCH_ACTION_BOX : SIDEBAR_ACTION_BOX,
               height: layout.compact ? SIDEBAR_TOUCH_ACTION_BOX : SIDEBAR_ACTION_BOX,
@@ -948,7 +969,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
         )}
 
         {!listQuery.isPending && bots.length === 0 && (
-          <Pressable onPress={() => setModal({})} style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
+          <Pressable onPress={() => setModal({ kind: "settings" })} style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
             <Label theme={theme} muted size="caption">No bots yet. Tap + to add one.</Label>
           </Pressable>
         )}
@@ -986,7 +1007,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
       {modal && (
         <Modal
           open
-          title={modal.bot ? modal.bot.name : "Add bot"}
+          title={modal.kind === "schedules" ? `${modal.bot.name} · Schedules` : modal.bot ? modal.bot.name : "Add bot"}
           icon={modal.bot ? <Portrait pet={modal.bot} size={22} /> : undefined}
           onOpenChange={(open) => { if (!open) setModal(null); }}
         >
@@ -995,14 +1016,23 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
             style={{ backgroundColor: theme.colors.surface0 }}
             contentContainerStyle={layout.compact ? { padding: 0 } : { paddingHorizontal: 24, paddingVertical: 16 }}
           >
-            <BotSettingsBody
-              compact={layout.compact}
-              theme={theme}
-              hostId={host.id}
-              bot={modal.bot}
-              onSaved={() => void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL)}
-              onClose={() => setModal(null)}
-            />
+            {modal.kind === "schedules" ? (
+              <BotSchedulesBody
+                compact={layout.compact}
+                theme={theme}
+                hostId={host.id}
+                bot={modal.bot}
+              />
+            ) : (
+              <BotSettingsBody
+                compact={layout.compact}
+                theme={theme}
+                hostId={host.id}
+                bot={modal.bot}
+                onSaved={() => void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL)}
+                onClose={() => setModal(null)}
+              />
+            )}
           </Modal.Content>
         </Modal>
       )}
