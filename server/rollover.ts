@@ -281,15 +281,29 @@ function isEditableQueuedItem(item: QueueListItem): boolean {
   return item.sender?.kind === "user";
 }
 
-function isPrefixSafeForSteer(items: readonly QueueListItem[], targetIndex: number, provider?: string | null): boolean {
+/**
+ * Paseo's `promoteInQueue` promotes EVERY queued item at index <= targetIndex (human, agent_message,
+ * agent_notification, etc.) and releases them as one steered batch. To never steer unrelated messages,
+ * only the first waiting (`state === "queued"`) item in the queue is eligible for "Steer now".
+ */
+function isHeadQueuedItem(items: readonly QueueListItem[], targetIndex: number): boolean {
   if (targetIndex < 0 || targetIndex >= items.length) return false;
-  for (let i = 0; i <= targetIndex; i += 1) {
-    const item = items[i];
-    if (item.state !== "queued") return false;
-    if (item.providerSwitch) return false;
-    if (item.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) return false;
-    if (isUnsafeSteerPrompt(item.text ?? "", provider)) return false;
+  if (items[targetIndex].state !== "queued") return false;
+  for (let i = 0; i < targetIndex; i += 1) {
+    if (items[i].state === "queued") return false;
   }
+  return true;
+}
+
+function isSteerableQueuedItem(
+  items: readonly QueueListItem[],
+  targetIndex: number,
+  provider?: string | null,
+): boolean {
+  if (!isHeadQueuedItem(items, targetIndex)) return false;
+  const item = items[targetIndex];
+  if (!isEditableQueuedItem(item)) return false;
+  if (isUnsafeSteerPrompt(item.text ?? "", provider)) return false;
   return true;
 }
 
@@ -299,6 +313,7 @@ function toBotQueuedItems(
   isRollingOver: boolean,
 ): BotQueuedItem[] {
   const baseSteerable = canSafelySteerSnapshot(snap, undefined, { isRollingOver });
+  const lastIndex = items.length - 1;
   return items.map((item, index) => {
     const rawAttachments = Array.isArray(item.attachments) ? item.attachments : [];
     const attachmentNames = rawAttachments.map((att) => {
@@ -307,8 +322,11 @@ function toBotQueuedItems(
       }
       return "Attachment";
     });
-    const editable = !isRollingOver && isEditableQueuedItem(item);
-    const steerable = editable && baseSteerable && isPrefixSafeForSteer(items, index, snap?.provider);
+    const deletable = !isRollingOver && isEditableQueuedItem(item);
+    // Without an atomic in-place daemon edit RPC, only the tail queued item can be edited
+    // without touching or reordering unrelated messages.
+    const editable = deletable && index === lastIndex;
+    const steerable = deletable && baseSteerable && isSteerableQueuedItem(items, index, snap?.provider);
     return {
       id: item.id,
       seq: item.seq,
@@ -320,9 +338,43 @@ function toBotQueuedItems(
       state: item.state,
       senderKind: item.sender?.kind ?? "unknown",
       editable,
+      deletable,
       steerable,
     };
   });
+}
+
+function deterministicUuid(namespace: string, parts: readonly string[]): string {
+  const bytes = createHash("sha256").update(JSON.stringify([namespace, ...parts])).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function reconcileMessagePresence(
+  ref: ReturnType<PaseoClient["agents"]["ref"]>,
+  messageId: string,
+): Promise<"present" | "absent" | "unknown"> {
+  const inspected = await inspectQueue(ref);
+  if (inspected.status === "ok" && inspected.items.some((item) => item.id === messageId)) {
+    return "present";
+  }
+  if (inspected.status === "error") {
+    return "unknown";
+  }
+  try {
+    const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
+    const entries = (page?.entries ?? []) as readonly RawTimelineEntry[];
+    const inTimeline = entries.some((entry) => {
+      const item = entry.item as { type?: string; messageId?: string; clientMessageId?: string } | undefined;
+      return item?.type === "user_message"
+        && (item.messageId === messageId || item.clientMessageId === messageId);
+    });
+    return inTimeline ? "present" : "absent";
+  } catch {
+    return "unknown";
+  }
 }
 
 async function resolveContextUsage(
@@ -436,8 +488,7 @@ export function createRolloverController(deps: {
           if (canSafelySteerSnapshot(snap, input.text, { isRollingOver: rollingOver.has(bot.id) })) {
             const inspected = await inspectQueue(ref);
             const queueSafe = inspected.status === "unsupported"
-              || (inspected.status === "ok"
-                  && (inspected.items.length === 0 || isPrefixSafeForSteer(inspected.items, inspected.items.length - 1, snap?.provider)));
+              || (inspected.status === "ok" && inspected.items.length === 0);
             effectiveBehavior = queueSafe ? "steer" : "queue";
           } else {
             effectiveBehavior = "queue";
@@ -538,6 +589,46 @@ export function createRolloverController(deps: {
     });
   }
 
+  type DurableQueueEditJournal = {
+    botId: string;
+    agentId: string;
+    originalMessageId: string;
+    replacementMessageId: string;
+    rollbackMessageId: string;
+    originalText: string;
+    newText: string;
+    attachments: unknown[];
+    phase: "withdrawing" | "sending_replacement" | "restoring" | "uncertain" | "done";
+    updatedAt: number;
+  };
+
+  async function queueEditJournalFile(botId: string, messageId: string): Promise<string> {
+    const dir = join(await deps.dataPath, "queue-edits");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const key = createHash("sha256").update(JSON.stringify([botId, messageId])).digest("hex");
+    return join(dir, `${key}.json`);
+  }
+
+  async function readQueueEditJournal(file: string): Promise<DurableQueueEditJournal | null> {
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8")) as DurableQueueEditJournal;
+      return parsed.phase === "done" ? null : parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  async function safeListBotQueue(paseo: PaseoClient, botId: string, fallbackAgentId?: string) {
+    return listBotQueue(paseo, botId).catch(() => ({
+      agentId: fallbackAgentId,
+      held: false,
+      isRollingOver: rollingOver.has(botId),
+      canSteerNow: false,
+      items: [] as BotQueuedItem[],
+    }));
+  }
+
   async function editBotQueuedMessage(
     paseo: PaseoClient,
     botId: string,
@@ -551,10 +642,77 @@ export function createRolloverController(deps: {
       if (rollingOver.has(bot.id)) throw new Error("ROLLOVER_IN_PROGRESS");
       if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
       const ref = paseo.agents.ref(bot.agentId);
+      const journalFile = await queueEditJournalFile(bot.id, messageId);
+      const priorJournal = await readQueueEditJournal(journalFile);
+
+      // Reconcile any prior unfinished edit for this message before touching the queue.
+      if (priorJournal && priorJournal.agentId === bot.agentId) {
+        const repPresence = await reconcileMessagePresence(ref, priorJournal.replacementMessageId);
+        if (repPresence === "present") {
+          await writeJsonAtomic(journalFile, { ...priorJournal, phase: "done", updatedAt: now() });
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return { ...latest, edited: true, newMessageId: priorJournal.replacementMessageId, reason: null };
+        }
+        const rbPresence = await reconcileMessagePresence(ref, priorJournal.rollbackMessageId);
+        if (rbPresence === "present") {
+          await writeJsonAtomic(journalFile, { ...priorJournal, phase: "done", updatedAt: now() });
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return { ...latest, edited: false, restored: true, reason: "restored", error: "QUEUE_EDIT_FAILED" };
+        }
+        if (repPresence === "unknown" || rbPresence === "unknown") {
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return {
+            ...latest,
+            edited: false,
+            restored: false,
+            newMessageId: priorJournal.replacementMessageId,
+            restoredText: priorJournal.originalText,
+            reason: "outcome_unconfirmed",
+            error: "QUEUE_EDIT_UNCONFIRMED",
+          };
+        }
+        // Confirmed absent from queue & timeline: if the original is also gone (already withdrawn),
+        // retry the exact pinned replacementMessageId idempotently rather than generating a fresh ID.
+        const origInspected = await inspectQueue(ref);
+        if (origInspected.status === "ok" && !origInspected.items.some((i) => i.id === messageId)) {
+          if (priorJournal.newText === text) {
+            try {
+              await ref.send(priorJournal.newText, {
+                messageId: priorJournal.replacementMessageId,
+                activeTurnBehavior: "queue",
+                attachments: priorJournal.attachments as NonNullable<Parameters<typeof ref.send>[1]>["attachments"],
+              });
+              await writeJsonAtomic(journalFile, { ...priorJournal, phase: "done", updatedAt: now() });
+              const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+              return { ...latest, edited: true, newMessageId: priorJournal.replacementMessageId, reason: null };
+            } catch {
+              const after = await reconcileMessagePresence(ref, priorJournal.replacementMessageId);
+              if (after === "present") {
+                await writeJsonAtomic(journalFile, { ...priorJournal, phase: "done", updatedAt: now() });
+                const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+                return { ...latest, edited: true, newMessageId: priorJournal.replacementMessageId, reason: null };
+              }
+              const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+              return {
+                ...latest,
+                edited: false,
+                restored: false,
+                newMessageId: priorJournal.replacementMessageId,
+                restoredText: priorJournal.originalText,
+                reason: after === "unknown" ? "outcome_unconfirmed" : "restore_failed",
+                error: after === "unknown" ? "QUEUE_EDIT_UNCONFIRMED" : "QUEUE_EDIT_RESTORE_FAILED",
+              };
+            }
+          }
+        }
+      }
+
       const inspected = await inspectQueue(ref);
       if (inspected.status !== "ok" || !ref.queue?.withdraw) throw new Error("QUEUE_UNAVAILABLE");
 
-      const replacementId = newMessageId?.trim() || randomUUID();
+      const replacementId = newMessageId?.trim() || deterministicUuid("nexus-bots:queue-edit", [bot.id, messageId, text]);
+      const rollbackId = deterministicUuid("nexus-bots:queue-rollback", [bot.id, messageId]);
+
       if (inspected.items.some((item) => item.id === replacementId)) {
         const latest = await listBotQueue(paseo, botId);
         return { ...latest, edited: true, newMessageId: replacementId, reason: null };
@@ -562,95 +720,150 @@ export function createRolloverController(deps: {
 
       const targetIndex = inspected.items.findIndex((item) => item.id === messageId);
       if (targetIndex < 0) {
+        if ((await reconcileMessagePresence(ref, replacementId)) === "present") {
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return { ...latest, edited: true, newMessageId: replacementId, reason: null };
+        }
         const latest = await listBotQueue(paseo, botId);
         return { ...latest, edited: false, reason: "not_found" };
       }
+
       const target = inspected.items[targetIndex];
       if (!isEditableQueuedItem(target)) {
         const latest = await listBotQueue(paseo, botId);
         return { ...latest, edited: false, reason: target.state === "dispatching" ? "already_dispatching" : "not_editable" };
       }
-      const hasAttachments = Array.isArray(target.attachments) && target.attachments.length > 0;
-      if (!text.trim() && !hasAttachments) {
+      // Never withdraw unrelated trailing messages. Fail closed if this is not the tail queued item.
+      if (targetIndex !== inspected.items.length - 1) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, edited: false, reason: "not_tail" };
+      }
+      const targetAttachments = Array.isArray(target.attachments) ? target.attachments : [];
+      if (!text.trim() && targetAttachments.length === 0) {
         throw new Error("EMPTY_MESSAGE");
       }
 
-      const trailingCandidates = inspected.items.slice(targetIndex + 1);
-      if (trailingCandidates.some((item) => item.providerSwitch)) {
-        const latest = await listBotQueue(paseo, botId);
-        return { ...latest, edited: false, reason: "queue_order_blocked" };
-      }
-
-      const withdrawTarget = await ref.queue.withdraw(messageId);
-      if (!withdrawTarget.withdrawn) {
-        const latest = await listBotQueue(paseo, botId);
-        return { ...latest, edited: false, reason: withdrawTarget.reason ?? "already_dispatching" };
-      }
-      const originalTarget = withdrawTarget.item ?? target;
-
-      // Withdraw any subsequent queued items so FIFO order is preserved when re-enqueuing.
-      const withdrawnTrailing: QueueListItem[] = [];
-      for (const candidate of trailingCandidates) {
-        if (candidate.state !== "queued") continue;
-        if (candidate.sender?.kind !== "user" && candidate.sender?.kind !== "agent_message") continue;
-        if (candidate.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) continue;
-        const res = await ref.queue.withdraw(candidate.id).catch(() => ({ withdrawn: false as const, item: null }));
-        if (res.withdrawn) {
-          withdrawnTrailing.push(res.item ?? candidate);
-        }
-      }
-
-      const reenqueueItem = async (
-        item: QueueListItem,
-        override: { id: string; text: string },
-      ) => {
-        await ref.send(override.text, {
-          messageId: override.id,
-          activeTurnBehavior: "queue",
-          attachments: item.attachments as NonNullable<Parameters<typeof ref.send>[1]>["attachments"],
-          sourceAgentId: item.sender?.kind === "agent_message" ? item.sender.agentId : undefined,
-          sourceAgentServerId: item.sender?.kind === "agent_message" ? item.sender.serverId : undefined,
-        });
+      // Persist durable pre-withdraw recovery record with pinned stable replacement/rollback IDs.
+      let journal: DurableQueueEditJournal = {
+        botId: bot.id,
+        agentId: bot.agentId,
+        originalMessageId: messageId,
+        replacementMessageId: replacementId,
+        rollbackMessageId: rollbackId,
+        originalText: target.text ?? "",
+        newText: text,
+        attachments: targetAttachments,
+        phase: "withdrawing",
+        updatedAt: now(),
       };
+      await writeJsonAtomic(journalFile, journal);
 
+      let withdrawTarget: Awaited<ReturnType<NonNullable<typeof ref.queue>["withdraw"]>>;
       try {
-        await reenqueueItem(originalTarget, { id: replacementId, text });
+        withdrawTarget = await ref.queue.withdraw(messageId);
       } catch {
-        // Non-destructive rollback: restore original target and any withdrawn trailing items in order.
-        let restoredOriginal = false;
-        try {
-          await reenqueueItem(originalTarget, { id: randomUUID(), text: originalTarget.text ?? "" });
-          restoredOriginal = true;
-        } catch {
-          restoredOriginal = false;
+        // Withdraw outcome is ambiguous: verify whether original is still queued before reporting.
+        const postWithdraw = await inspectQueue(ref);
+        if (postWithdraw.status === "ok" && postWithdraw.items.some((item) => item.id === messageId)) {
+          await writeJsonAtomic(journalFile, { ...journal, phase: "done", updatedAt: now() });
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return { ...latest, edited: false, restored: true, reason: "withdraw_failed", error: "QUEUE_EDIT_FAILED" };
         }
-        for (const trailing of withdrawnTrailing) {
-          await reenqueueItem(trailing, { id: randomUUID(), text: trailing.text ?? "" }).catch(() => undefined);
-        }
-        const latest = await listBotQueue(paseo, botId).catch(() => ({
-          agentId: bot.agentId ?? undefined,
-          held: false,
-          isRollingOver: false,
-          canSteerNow: false,
-          items: [] as BotQueuedItem[],
-        }));
+        await writeJsonAtomic(journalFile, { ...journal, phase: "uncertain", updatedAt: now() });
+        const latest = await safeListBotQueue(paseo, botId, bot.agentId);
         return {
           ...latest,
           edited: false,
-          reason: "reenqueue_failed",
-          error: "QUEUE_EDIT_FAILED",
-          ...(restoredOriginal ? {} : { restoredText: originalTarget.text ?? "" }),
+          restored: false,
+          restoredText: journal.originalText,
+          reason: "outcome_unconfirmed",
+          error: "QUEUE_EDIT_UNCONFIRMED",
         };
       }
 
-      for (const trailing of withdrawnTrailing) {
-        await reenqueueItem(trailing, { id: randomUUID(), text: trailing.text ?? "" }).catch((error) => {
-          console.error(`Bots queue edit restore trailing (${bot.slug}, ${trailing.id}):`, error instanceof Error ? error.message : error);
-        });
+      if (!withdrawTarget.withdrawn) {
+        await writeJsonAtomic(journalFile, { ...journal, phase: "done", updatedAt: now() });
+        const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+        return { ...latest, edited: false, reason: withdrawTarget.reason ?? "already_dispatching" };
       }
 
-      const latest = await listBotQueue(paseo, botId);
-      return { ...latest, edited: true, newMessageId: replacementId, reason: null };
+      const originalTarget = withdrawTarget.item ?? target;
+      const originalAttachments = Array.isArray(originalTarget.attachments) ? originalTarget.attachments : targetAttachments;
+      journal = {
+        ...journal,
+        originalText: originalTarget.text ?? journal.originalText,
+        attachments: originalAttachments,
+        phase: "sending_replacement",
+        updatedAt: now(),
+      };
+      await writeJsonAtomic(journalFile, journal);
+
+      try {
+        await ref.send(text, {
+          messageId: replacementId,
+          activeTurnBehavior: "queue",
+          attachments: originalAttachments as NonNullable<Parameters<typeof ref.send>[1]>["attachments"],
+        });
+        await writeJsonAtomic(journalFile, { ...journal, phase: "done", updatedAt: now() });
+        const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+        return { ...latest, edited: true, newMessageId: replacementId, reason: null };
+      } catch {
+        // Reconcile BEFORE any rollback so a lost ack after daemon acceptance never duplicates!
+        const presence = await reconcileMessagePresence(ref, replacementId);
+        if (presence === "present") {
+          await writeJsonAtomic(journalFile, { ...journal, phase: "done", updatedAt: now() });
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return { ...latest, edited: true, newMessageId: replacementId, reason: null };
+        }
+        if (presence === "unknown") {
+          await writeJsonAtomic(journalFile, { ...journal, phase: "uncertain", updatedAt: now() });
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return {
+            ...latest,
+            edited: false,
+            restored: false,
+            newMessageId: replacementId,
+            restoredText: journal.originalText,
+            reason: "outcome_unconfirmed",
+            error: "QUEUE_EDIT_UNCONFIRMED",
+          };
+        }
+
+        // Confirmed absent from both queue and timeline: attempt deterministic rollback with pinned rollbackId.
+        await writeJsonAtomic(journalFile, { ...journal, phase: "restoring", updatedAt: now() });
+        let restored = false;
+        try {
+          await ref.send(journal.originalText, {
+            messageId: rollbackId,
+            activeTurnBehavior: "queue",
+            attachments: originalAttachments as NonNullable<Parameters<typeof ref.send>[1]>["attachments"],
+          });
+          restored = true;
+        } catch {
+          restored = (await reconcileMessagePresence(ref, rollbackId)) === "present";
+        }
+        if (restored) {
+          await writeJsonAtomic(journalFile, { ...journal, phase: "done", updatedAt: now() });
+          const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+          return {
+            ...latest,
+            edited: false,
+            restored: true,
+            reason: "reenqueue_failed",
+            error: "QUEUE_EDIT_FAILED",
+          };
+        }
+        await writeJsonAtomic(journalFile, { ...journal, phase: "uncertain", updatedAt: now() });
+        const latest = await safeListBotQueue(paseo, botId, bot.agentId);
+        return {
+          ...latest,
+          edited: false,
+          restored: false,
+          restoredText: journal.originalText,
+          reason: "restore_failed",
+          error: "QUEUE_EDIT_RESTORE_FAILED",
+        };
+      }
     });
   }
 
@@ -678,8 +891,13 @@ export function createRolloverController(deps: {
         const latest = await listBotQueue(paseo, botId);
         return { ...latest, promoted: false, reason: target.state === "dispatching" ? "already_dispatching" : "not_editable" };
       }
-      if (!canSafelySteerSnapshot(snap, target.text ?? "", { isRollingOver: rollingOver.has(bot.id) }) ||
-          !isPrefixSafeForSteer(inspected.items, targetIndex, snap?.provider)) {
+      // Paseo promotes the entire queued prefix 0..targetIndex; fail closed if any queued item sits ahead
+      // (human or agent/notification) so unrelated messages are never swept into a steer.
+      if (!isHeadQueuedItem(inspected.items, targetIndex)) {
+        const latest = await listBotQueue(paseo, botId);
+        return { ...latest, promoted: false, reason: "not_head" };
+      }
+      if (!canSafelySteerSnapshot(snap, target.text ?? "", { isRollingOver: rollingOver.has(bot.id) })) {
         const latest = await listBotQueue(paseo, botId);
         return { ...latest, promoted: false, reason: "steer_unavailable" };
       }

@@ -245,6 +245,7 @@ export const botQueuedItemSchema = z.object({
   state: z.string(),
   senderKind: z.string(),
   editable: z.boolean(),
+  deletable: z.boolean().optional(),
   steerable: z.boolean(),
 });
 export type BotQueuedItem = z.infer<typeof botQueuedItemSchema>;
@@ -274,6 +275,7 @@ export const botQueueRpc = defineRpc({
     promoted: z.boolean().optional(),
     newMessageId: shortId.optional(),
     reason: z.string().nullable().optional(),
+    restored: z.boolean().optional(),
     restoredText: z.string().optional(),
     error: z.string().optional(),
   }),

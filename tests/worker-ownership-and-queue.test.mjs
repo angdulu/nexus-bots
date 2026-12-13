@@ -161,11 +161,19 @@ function createQueueMockPaseo(options = {}) {
             return { status: "idle", final: structuredClone(cur), error: null, lastMessage: "Wrapped up." };
           },
           async send(prompt, opts) {
-            if (state.failSendWhen && state.failSendWhen({ agentId: id, prompt, opts })) {
+            const action = state.failSendWhen ? state.failSendWhen({ agentId: id, prompt, opts }) : false;
+            if (action === true) {
               throw new Error("simulated send failure");
             }
             state.sendCalls.push({ agentId: id, prompt, opts: structuredClone(opts) });
             const cur = state.agents.find((a) => a.id === id);
+            if (action === "accept_into_timeline_then_throw") {
+              state.timelines[id] = [
+                ...(state.timelines[id] ?? []),
+                { seqStart: nextSeq++, turnId: "t-adv", item: { type: "user_message", messageId: opts.messageId, text: prompt } },
+              ];
+              throw new Error("simulated lost ack after timeline dispatch");
+            }
             if (opts?.activeTurnBehavior === "queue" && cur && (cur.status === "running" || cur.status === "initializing" || (cur.pendingPermissions?.length ?? 0) > 0)) {
               const q = ensureQueue(id);
               if (!q.items.some((item) => item.id === opts.messageId)) {
@@ -183,6 +191,9 @@ function createQueueMockPaseo(options = {}) {
                 });
               }
             }
+            if (action === "accept_then_throw") {
+              throw new Error("simulated lost ack after acceptance");
+            }
           },
           queue: {
             async list() {
@@ -192,6 +203,7 @@ function createQueueMockPaseo(options = {}) {
             },
             async withdraw(messageId) {
               state.withdrawCalls.push({ agentId: id, messageId });
+              if (state.onBeforeWithdraw) state.onBeforeWithdraw({ agentId: id, messageId, queue: ensureQueue(id) });
               const q = ensureQueue(id);
               const idx = q.items.findIndex((item) => item.id === messageId);
               if (idx < 0) return { withdrawn: false, item: null, reason: "not_found" };
@@ -432,36 +444,52 @@ test("send-to-bot steer safeguards, retry idempotency, and bot-queue edit/delete
   assert.equal(steerDenied.reason, "steer_unavailable");
   assert.equal(state.promoteCalls.length, 0);
 
-  // Edit msg2 (middle of queue) -> preserves exact order [permMsgId, editedMsg2, msg3] AND preserves attachment!
+  // Non-last edit MUST fail closed without withdrawing ANY message!
+  const withdrawsBeforeNonLast = state.withdrawCalls.length;
+  const nonLastEdit = await service.handleBotQueue({ op: "edit", id: claudeBot.id, messageId: msg2Id, text: "Should refuse" }, paseo);
+  assert.equal(nonLastEdit.edited, false);
+  assert.equal(nonLastEdit.reason, "not_tail");
+  assert.equal(state.withdrawCalls.length, withdrawsBeforeNonLast);
+  assert.equal(nonLastEdit.items[0].editable, false);
+  assert.equal(nonLastEdit.items[1].editable, false);
+  assert.equal(nonLastEdit.items[1].deletable, true);
+  assert.equal(nonLastEdit.items[2].editable, true);
+
+  // Delete middle item (msg3) cleanly, leaving msg2 (with attachment) as tail!
+  const delTailRes = await service.handleBotQueue({ op: "delete", id: claudeBot.id, messageId: msg3Id }, paseo);
+  assert.equal(delTailRes.withdrawn, true);
+  assert.deepEqual(delTailRes.items.map((i) => i.text), ["Wait for perm", "Second msg"]);
+
+  // Now edit tail item (msg2) -> succeeds without touching msg1 AND preserves attachment!
   const editNewId = randomUUID();
   const editRes = await service.handleBotQueue({ op: "edit", id: claudeBot.id, messageId: msg2Id, text: "Second msg edited", newMessageId: editNewId }, paseo);
   assert.equal(editRes.edited, true);
   assert.equal(editRes.newMessageId, editNewId);
-  assert.deepEqual(editRes.items.map((i) => i.text), ["Wait for perm", "Second msg edited", "Third msg"]);
+  assert.deepEqual(editRes.items.map((i) => i.text), ["Wait for perm", "Second msg edited"]);
   assert.equal(editRes.items[1].attachmentCount, 1);
   assert.deepEqual(editRes.items[1].attachmentNames, ["shot.png"]);
 
-  // Idempotent retry of same edit returns edited: true without duplicating!
+  // Idempotent retry of same tail edit returns edited: true without duplicating!
   const editRetry = await service.handleBotQueue({ op: "edit", id: claudeBot.id, messageId: msg2Id, text: "Second msg edited", newMessageId: editNewId }, paseo);
   assert.equal(editRetry.edited, true);
-  assert.equal(editRetry.items.length, 3);
+  assert.equal(editRetry.items.length, 2);
 
-  // Non-destructive rollback when re-enqueue fails during edit!
+  // Clean rollback with pinned deterministic rollbackId when send definitively fails before acceptance!
   const failEditId = randomUUID();
   state.failSendWhen = ({ opts }) => opts?.messageId === failEditId;
   const failedEdit = await service.handleBotQueue({ op: "edit", id: claudeBot.id, messageId: editNewId, text: "Will fail", newMessageId: failEditId }, paseo);
   state.failSendWhen = null;
   assert.equal(failedEdit.edited, false);
+  assert.equal(failedEdit.restored, true);
   assert.equal(failedEdit.error, "QUEUE_EDIT_FAILED");
-  // Original message and trailing message were restored in exact order!
-  assert.deepEqual(failedEdit.items.map((i) => i.text), ["Wait for perm", "Second msg edited", "Third msg"]);
+  assert.deepEqual(failedEdit.items.map((i) => i.text), ["Wait for perm", "Second msg edited"]);
   assert.equal(failedEdit.items[1].attachmentCount, 1);
 
-  // Delete middle item cleanly
-  const middleId = failedEdit.items[1].id;
-  const delRes = await service.handleBotQueue({ op: "delete", id: claudeBot.id, messageId: middleId }, paseo);
+  // Delete tail item cleanly
+  const tailId = failedEdit.items[1].id;
+  const delRes = await service.handleBotQueue({ op: "delete", id: claudeBot.id, messageId: tailId }, paseo);
   assert.equal(delRes.withdrawn, true);
-  assert.deepEqual(delRes.items.map((i) => i.text), ["Wait for perm", "Third msg"]);
+  assert.deepEqual(delRes.items.map((i) => i.text), ["Wait for perm"]);
 
   // Clear pending permission -> now steer-now is eligible and promotes!
   claudeAgent.pendingPermissions = [];
@@ -538,5 +566,132 @@ test("rollover race and lost-ack retry preserve target pinning, effectiveBehavio
   assert.equal(qList.items[1].steerable, false);
   const blockedSteer = await service.handleBotQueue({ op: "steer", id: bot.id, messageId: laterId }, paseo);
   assert.equal(blockedSteer.promoted, false);
-  assert.equal(blockedSteer.reason, "steer_unavailable");
+  assert.equal(blockedSteer.reason, "not_head");
+});
+
+
+test("queue edit failure modes: lost ack after acceptance (queue & timeline), restore failure, uncertain outcome, queue advancing, and head-only steer against human/agent prefixes", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-queue-fail-"));
+  const cwdDir = await mkdtemp(join(tmpdir(), "paseo-queue-fail-cwd-"));
+  t.after(() => Promise.all([rm(dataDir, { recursive: true, force: true }), rm(cwdDir, { recursive: true, force: true })]));
+
+  const { paseo, state } = createQueueMockPaseo();
+  const service = createBotService(Promise.resolve(dataDir), { legacyPetsFile: null });
+  t.after(() => service.dispose());
+
+  const bot = (await service.handleRpc({ op: "create", profile: { name: "Opus", cwd: cwdDir, agentConfig: { provider: "claude" } } }, paseo)).bot;
+  const open = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  const agent = state.agents.find((a) => a.id === open.agent.id);
+  agent.status = "running";
+  agent.activeTurn = { turnId: "t-1" };
+  agent.capabilities = { supportsActiveTurnSteering: true };
+
+  // 1. Lost ack after daemon accepted replacement into queue -> reconciled as edited: true, ZERO rollback / ZERO duplicate!
+  const m1 = randomUUID();
+  await service.sendToBot({ id: bot.id, messageId: m1, text: "Original 1", activeTurnBehavior: "queue" }, paseo);
+  const rep1 = randomUUID();
+  const sendsBefore1 = state.sendCalls.length;
+  state.failSendWhen = ({ opts }) => opts?.messageId === rep1 ? "accept_then_throw" : false;
+  const resLostAck = await service.handleBotQueue({ op: "edit", id: bot.id, messageId: m1, text: "Edited 1", newMessageId: rep1 }, paseo);
+  state.failSendWhen = null;
+  assert.equal(resLostAck.edited, true);
+  assert.equal(resLostAck.newMessageId, rep1);
+  assert.equal(state.sendCalls.length, sendsBefore1 + 1, "must NOT send rollback duplicate after lost ack");
+  assert.deepEqual(resLostAck.items.map((i) => i.text), ["Edited 1"]);
+
+  // 2. Lost ack after replacement was ALREADY dispatched into timeline -> reconciled as edited: true, ZERO rollback!
+  const rep2 = randomUUID();
+  const sendsBefore2 = state.sendCalls.length;
+  state.failSendWhen = ({ opts }) => opts?.messageId === rep2 ? "accept_into_timeline_then_throw" : false;
+  const resTimelineAck = await service.handleBotQueue({ op: "edit", id: bot.id, messageId: rep1, text: "Edited into timeline", newMessageId: rep2 }, paseo);
+  state.failSendWhen = null;
+  assert.equal(resTimelineAck.edited, true);
+  assert.equal(resTimelineAck.newMessageId, rep2);
+  assert.equal(state.sendCalls.length, sendsBefore2 + 1);
+
+  // 3. Restore failure: both replacement send AND rollback send fail -> reports restored: false + QUEUE_EDIT_RESTORE_FAILED + restoredText (never falsely claims restored!)
+  const m3 = randomUUID();
+  await service.sendToBot({ id: bot.id, messageId: m3, text: "Important original", activeTurnBehavior: "queue" }, paseo);
+  const rep3 = randomUUID();
+  state.failSendWhen = () => true;
+  const resRestoreFail = await service.handleBotQueue({ op: "edit", id: bot.id, messageId: m3, text: "New text", newMessageId: rep3 }, paseo);
+  state.failSendWhen = null;
+  assert.equal(resRestoreFail.edited, false);
+  assert.equal(resRestoreFail.restored, false);
+  assert.equal(resRestoreFail.error, "QUEUE_EDIT_RESTORE_FAILED");
+  assert.equal(resRestoreFail.restoredText, "Important original");
+
+  // Durable pre-withdraw journal allows clean idempotent recovery on retry once send works again!
+  const recovered = await service.handleBotQueue({ op: "edit", id: bot.id, messageId: m3, text: "New text", newMessageId: rep3 }, paseo);
+  assert.equal(recovered.edited, true);
+  assert.equal(recovered.newMessageId, rep3);
+  assert.deepEqual(recovered.items.map((i) => i.text), ["New text"]);
+
+  // 4. Uncertain outcome: send fails AND queue inspection fails -> NO rollback attempt, returns QUEUE_EDIT_UNCONFIRMED!
+  const sendsBeforeUncertain = state.sendCalls.length;
+  const rep4 = randomUUID();
+  state.failSendWhen = ({ opts }) => {
+    if (opts?.messageId === rep4) {
+      state.failQueueList = true;
+      return true;
+    }
+    return false;
+  };
+  const resUncertain = await service.handleBotQueue({ op: "edit", id: bot.id, messageId: rep3, text: "Uncertain", newMessageId: rep4 }, paseo);
+  state.failSendWhen = null;
+  state.failQueueList = false;
+  assert.equal(resUncertain.edited, false);
+  assert.equal(resUncertain.restored, false);
+  assert.equal(resUncertain.error, "QUEUE_EDIT_UNCONFIRMED");
+  assert.equal(state.sendCalls.length, sendsBeforeUncertain, "must NOT issue rollback when presence cannot be verified");
+
+  // Clean up remaining queue before next scenario
+  state.queues[open.agent.id].items = [];
+
+  // 5. Queue advancing right before withdraw -> fails closed with already_dispatching, zero sends!
+  const m5 = randomUUID();
+  await service.sendToBot({ id: bot.id, messageId: m5, text: "About to dispatch", activeTurnBehavior: "queue" }, paseo);
+  const sendsBeforeAdv = state.sendCalls.length;
+  state.onBeforeWithdraw = ({ messageId, queue }) => {
+    const item = queue.items.find((i) => i.id === messageId);
+    if (item) item.state = "dispatching";
+  };
+  const resAdv = await service.handleBotQueue({ op: "edit", id: bot.id, messageId: m5, text: "Too late" }, paseo);
+  state.onBeforeWithdraw = null;
+  assert.equal(resAdv.edited, false);
+  assert.equal(resAdv.reason, "already_dispatching");
+  assert.equal(state.sendCalls.length, sendsBeforeAdv);
+
+  // 6. Head-only steer semantics: unrelated agent_message ahead of human message blocks steering human message!
+  state.queues[open.agent.id].items = [
+    { id: "agent-msg-1", seq: 1, enqueuedAt: new Date().toISOString(), text: "Agent relay", attachments: [], sender: { kind: "agent_message", agentId: "other" }, held: false, state: "queued" },
+    { id: "human-behind-agent", seq: 2, enqueuedAt: new Date().toISOString(), text: "Human msg", attachments: [], sender: { kind: "user" }, held: false, state: "queued" },
+  ];
+  const behindAgentList = await service.handleBotQueue({ op: "list", id: bot.id }, paseo);
+  assert.equal(behindAgentList.items[1].steerable, false);
+  const steerBehindAgent = await service.handleBotQueue({ op: "steer", id: bot.id, messageId: "human-behind-agent" }, paseo);
+  assert.equal(steerBehindAgent.promoted, false);
+  assert.equal(steerBehindAgent.reason, "not_head");
+  assert.equal(state.promoteCalls.length, 0);
+
+  // When an earlier item is already dispatching (untouched by promoteInQueue), the next queued human item IS head and steerable!
+  state.queues[open.agent.id].items[0].state = "dispatching";
+  const headAfterDispatch = await service.handleBotQueue({ op: "list", id: bot.id }, paseo);
+  assert.equal(headAfterDispatch.items[1].steerable, true);
+  const steerHead = await service.handleBotQueue({ op: "steer", id: bot.id, messageId: "human-behind-agent" }, paseo);
+  assert.equal(steerHead.promoted, true);
+  assert.equal(state.promoteCalls.length, 1);
+
+  // Two human queued messages: only index 0 (head) is steerable; index 1 fails closed with not_head so index 0 is never swept!
+  state.queues[open.agent.id].items = [
+    { id: "h1", seq: 10, enqueuedAt: new Date().toISOString(), text: "First human", attachments: [], sender: { kind: "user" }, held: false, state: "queued" },
+    { id: "h2", seq: 11, enqueuedAt: new Date().toISOString(), text: "Second human", attachments: [], sender: { kind: "user" }, held: false, state: "queued" },
+  ];
+  const twoHuman = await service.handleBotQueue({ op: "list", id: bot.id }, paseo);
+  assert.equal(twoHuman.items[0].steerable, true);
+  assert.equal(twoHuman.items[1].steerable, false);
+  const steerSecond = await service.handleBotQueue({ op: "steer", id: bot.id, messageId: "h2" }, paseo);
+  assert.equal(steerSecond.promoted, false);
+  assert.equal(steerSecond.reason, "not_head");
+  assert.equal(state.promoteCalls.length, 1);
 });
