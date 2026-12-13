@@ -224,6 +224,46 @@ export async function createNativeBotAgent(
   };
 }
 
+export async function createSpaceRefreshAgent(
+  paseo: PaseoClient,
+  bot: StoredBot,
+  options: {
+    dataRoot: string;
+    spaceId: string;
+    ticket: string;
+    title: string;
+    prompt: string;
+    metadata: Record<string, string>;
+    workspaceMode?: NativeWorkspaceMode;
+  },
+): Promise<{ workspaceId: string; agentId: string }> {
+  const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
+  const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
+  const config = await resolveNativeAgentConfig(paseo, bot, cwd);
+  const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
+  const handle = await workspace.agents.create({
+    config,
+    title: options.title,
+    prompt: options.prompt,
+    idempotencyKey: options.ticket,
+    clientMessageId: options.ticket,
+    background: true,
+    autoArchive: true,
+    metadata: {
+      [BOT_ID_METADATA_KEY]: bot.id,
+      ...options.metadata,
+    },
+    labels: {
+      source: "paseo-bots",
+      bot: bot.slug,
+      [BOT_ID_LABEL_KEY]: bot.id,
+      "nexus-job": "space-refresh",
+      ...(options.spaceId ? { "nexus-space-id": options.spaceId } : {}),
+    },
+  });
+  return { workspaceId: workspace.id, agentId: handle.id };
+}
+
 export async function archiveNativeBotAgent(
   paseo: PaseoClient,
   bot: Pick<StoredBot, "id">,

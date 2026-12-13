@@ -1,4 +1,5 @@
-import { createSpaces } from "./server/spaces.ts";
+import { createSpaces, SPACE_REFRESH_METADATA_KEY, SPACE_REFRESH_TICKET_KEY } from "./server/spaces.ts";
+import { buildBotUsageSpace, buildBriefingsSpace, buildProviderUsageSpace, buildTodosSpace } from "./server/space-sources.ts";
 import { spacesRpc } from "./shared/spaces.ts";
 import { createCardTool } from "./server/cards.ts";
 import { decisionsRpc } from "./shared/decisions.ts";
@@ -22,6 +23,7 @@ import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import {
   archiveNativeBotResources,
+  createSpaceRefreshAgent,
   validateWorkingDirectory,
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
@@ -163,19 +165,11 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   const decisions = createDecisionStore(dataPath, now);
   const schedules = createScheduleStore(dataPath, now, { onChange: () => notifySchedules() });
   const spaces = createSpaces(dataPath, now, async (source, title) => {
-    if (source === "todos" || source === "briefings") {
-      const rows = source === "todos" ? (await todoStore.list()).todos : (await (await inboxReady).list()).items;
-      return { kind: "summary", title, spoken_summary: title,
-        highlights: rows.length ? rows.slice(0, 8).map(row => row.title.slice(0, 500)) : ["Nothing yet"] };
-    }
+    if (source === "todos") return buildTodosSpace(title, (await todoStore.list()).todos);
+    if (source === "briefings") return buildBriefingsSpace(title, (await (await inboxReady).list()).items);
     const usage = await readUsageHistory(resolveUsageFilePath());
-    const window = usage.providers.find(p => p.sourceId === source)?.windows[0];
-    const points = (window?.history ?? []).slice(-40).map(p => ({
-      label: new Date(p.ts).toISOString().slice(5, 16).replace("T", " ") + " UTC", value: p.remainingPct,
-    }));
-    if (points.length >= 2) return { kind: "chart", title, spoken_summary: title, series: "Remaining %", points };
-    return { kind: "summary", title, spoken_summary: title,
-      highlights: [window?.remainingPct == null ? "No usage data yet" : window.remainingPct + "% remaining"] };
+    if (source === "usage" || source === "bot_usage") return buildBotUsageSpace(title, usage.providers);
+    return buildProviderUsageSpace(title, usage.providers.find((p) => p.sourceId === source));
   });
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
@@ -580,14 +574,49 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     }
   }
 
+  async function sendSpaceRefresh(
+    paseo: Paseo,
+    id: string,
+    ticket: string,
+    prompt: string,
+    meta?: { spaceId: string; title: string },
+  ) {
+    const store = await storeReady;
+    const bot = await store.get(id);
+    const spaceId = meta?.spaceId ?? "";
+    await createSpaceRefreshAgent(paseo, bot, {
+      dataRoot: await dataPath,
+      spaceId,
+      ticket,
+      title: meta?.title ? `Refresh ${meta.title}` : "Refresh Today space",
+      prompt,
+      metadata: {
+        [SPACE_REFRESH_METADATA_KEY]: spaceId,
+        [SPACE_REFRESH_TICKET_KEY]: ticket,
+      },
+      workspaceMode: options?.workspaceMode,
+    });
+  }
+
   async function handleAgentOpenBefore(request: PluginSessionOpenRequest) {
+    const botId = request.metadata[BOT_ID_METADATA_KEY];
+    if (request.background && request.purpose === "interactive" && typeof botId === "string" &&
+        typeof request.metadata[SPACE_REFRESH_METADATA_KEY] === "string") {
+      return {
+        ...request,
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          "You are running a quiet background refresh for an approved Today space. Call bighelp_refresh_space once with validated card data (and optional detail) and do not send chat replies to the user.",
+        ],
+        tools: [...request.tools, spaces.refreshTool],
+      };
+    }
     const store = await storeReady;
     const opened = await applyNativeBotMemoryOnOpen(request, {
       botsFile: store.paths.file,
       memoryDir: store.paths.memoryDir,
       handoffsDir: store.paths.handoffsDir,
     });
-    const botId = request.metadata[BOT_ID_METADATA_KEY];
     if (!opened || request.purpose !== "interactive" || request.background || typeof botId !== "string") return opened;
     return { ...opened, tools: [...opened.tools, {
       ...decisionTool,
@@ -608,6 +637,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       }) | undefined;
       const labels = agent?.labels ?? {};
       const turnId = event?.turnId ?? "";
+      const refreshBotId = agent?.metadata?.[BOT_ID_METADATA_KEY];
+      const refreshSpaceId = agent?.metadata?.[SPACE_REFRESH_METADATA_KEY];
+      const refreshTicket = agent?.metadata?.[SPACE_REFRESH_TICKET_KEY];
+      if (agent?.background && typeof refreshBotId === "string" &&
+          typeof refreshSpaceId === "string" && typeof refreshTicket === "string") {
+        await spaces.markFailedIfPending(refreshBotId, refreshSpaceId, refreshTicket);
+        return;
+      }
       if (agent?.parentAgentId && event.outcome) {
         await recordWorkerOutcome(agent.id, event.outcome.kind);
       }
@@ -647,17 +684,18 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     async tickSchedules(paseo: Paseo) {
       const send = (id: string, messageId: string, text: string) => rollover.sendToBot(paseo, { id, messageId, text });
       await schedules.tick(send);
-      await spaces.tick(send);
+      await spaces.tick((id, ticket, text, meta) => sendSpaceRefresh(paseo, id, ticket, text, meta));
     },
     async handleSpaces(input: typeof spacesRpc.input._output, paseo: Paseo) {
       const ids = new Set((await (await storeReady).list()).map(bot => bot.id));
-      const send = (id: string, messageId: string, text: string) => rollover.sendToBot(paseo, { id, messageId, text });
+      const sendRefresh = (id: string, ticket: string, text: string, meta?: { spaceId: string; title: string }) =>
+        sendSpaceRefresh(paseo, id, ticket, text, meta);
       if (input.op === "list") {
-        const result = await spaces.rpc({ ...input, agentIds: input.agentIds.filter(id => ids.has(id)) }, send);
+        const result = await spaces.rpc({ ...input, agentIds: input.agentIds.filter(id => ids.has(id)) }, sendRefresh);
         return { ...result, agents: Object.fromEntries(input.agentIds.map(id => [id, ids.has(id) ? "ok" : "profile_not_found"])) };
       }
       if (!ids.has(input.agentId)) return { error: "profile_not_found" };
-      return spaces.rpc(input, send);
+      return spaces.rpc(input, sendRefresh);
     },
     async handleSchedules(input: typeof botSchedulesRpc.input._output, paseo: Paseo) {
       try {

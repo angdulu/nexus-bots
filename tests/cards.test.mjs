@@ -68,3 +68,72 @@ test("the Markdown uses Bighelp's canonical spelling for small chart values", as
   assert.match(markdown, /"literal":1e-05/);
   assert.match(markdown, /"literal":-1e-07/);
 });
+
+test("supports multi-series charts with axes, units, bounds, and native list/table/metrics/progress cards", async () => {
+  const records = [];
+  const context = {
+    agent: { id: "agent", metadata: { [BOT_ID_METADATA_KEY]: "bot" } },
+    paseo: { agents: { ref: (id) => ({
+      timeline: { append: async (item) => { records.push([id, item]); } },
+    }) } },
+  };
+
+  const chart = await tool.execute(tool.input.parse({
+    ...common,
+    kind: "chart",
+    chart_kind: "bar",
+    x_title: "Model",
+    y_title: "Remaining",
+    y_unit: "%",
+    y_format: "percent",
+    y_min: 0,
+    y_max: 100,
+    datasets: [
+      { label: "5-hour", semantic: "accent", points: [{ label: "Claude", value: 97 }, { label: "Codex", value: 98 }] },
+      { label: "Weekly", semantic: "positive", points: [{ label: "Claude", value: 5 }, { label: "Codex", value: 54 }] },
+    ],
+  }), context);
+  const chartEl = chart.structuredContent.card.elements.chart;
+  assert.equal(chartEl.props.kind, "bar");
+  assert.equal(chartEl.props.series.length, 2);
+  assert.deepEqual(chartEl.props.x_axis, { title: "Model" });
+  assert.deepEqual(chartEl.props.y_axis, { title: "Remaining", min: 0, max: 100, unit: "%", format: { style: "percent" } });
+
+  assert.throws(() => tool.input.parse({
+    ...common, kind: "chart", series: "Bad", points: [{ label: "A", value: 1 }], y_min: 100, y_max: 0,
+  }));
+
+  const list = await tool.execute(tool.input.parse({
+    ...common, kind: "list", shows_dividers: true, empty_text: "Empty",
+    items: [{ title: "Headline", subtitle: "Summary line", badge: "New" }],
+  }), context);
+  assert.equal(list.structuredContent.card.elements.list.type, "list");
+  assert.equal(list.structuredContent.card.elements.list.props.items.literal.length, 1);
+
+  const table = await tool.execute(tool.input.parse({
+    ...common, kind: "table",
+    columns: [{ label: "Model" }, { label: "Remaining", format: "percent" }],
+    rows: [["Claude", 97], ["Codex", 54]],
+  }), context);
+  assert.equal(table.structuredContent.card.elements.table.type, "table");
+  assert.equal(table.structuredContent.card.elements.table.props.rows.length, 2);
+  assert.throws(() => tool.input.parse({
+    ...common, kind: "table", columns: [{ label: "A" }, { label: "B" }], rows: [["only-one"]],
+  }));
+
+  const metrics = await tool.execute(tool.input.parse({
+    ...common, kind: "metrics", columns: 2,
+    items: [
+      { label: "5-hour", value: 97, format: "percent", trend: "+2%", semantic: "positive" },
+      { label: "Weekly", value: 54, format: "percent", semantic: "accent" },
+    ],
+  }), context);
+  assert.equal(metrics.structuredContent.card.elements["metrics-grid"].type, "grid");
+  assert.equal(metrics.structuredContent.card.elements["metric-0"].type, "metric");
+
+  const progress = await tool.execute(tool.input.parse({
+    ...common, kind: "progress",
+    items: [{ label: "Claude", value: 75, maximum: 100, format: "percent", semantic: "positive" }],
+  }), context);
+  assert.equal(progress.structuredContent.card.elements["progress-0"].type, "progress");
+});
