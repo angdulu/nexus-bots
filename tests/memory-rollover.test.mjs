@@ -31,7 +31,6 @@ import {
   BOT_ID_LABEL_KEY,
   BOT_HOST_METADATA_KEY,
   BOT_ID_METADATA_KEY,
-  RECENT_BOT_CLOSE_MS,
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
   botRpc,
@@ -1573,7 +1572,7 @@ test("rollover preserves the final answer from a scheduled turn with no visible 
   assert.doesNotMatch(handoff.content, /\*\*User:/);
 });
 
-for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", "wrong cwd", "missing"]) {
+for (const scenario of ["archived", "native restore", "active", "empty", "unanswered", "foreign", "wrong cwd", "missing"]) {
   test("bot reopen: previous session is " + scenario, async (t) => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-reopen-")));
     const dataDir = join(root, "data");
@@ -1598,6 +1597,9 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     ];
     state.timelines[previous.id] = scenario === "empty" ? [] : scenario === "unanswered" ? entries.slice(0, 1) : entries;
     if (scenario !== "active") await paseo.agents.ref(previous.id).archive();
+    if (scenario === "native restore") {
+      await paseo.agents.ref(previous.id).reload();
+    }
     if (scenario === "foreign") {
       previous.labels = {};
       previous.metadata = {};
@@ -1611,8 +1613,12 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     assert.equal(state.runCalls.length, 0);
     assert.equal(state.sendCalls.length, 0);
 
-    if (["active", "archived", "empty", "unanswered"].includes(scenario)) {
+    if (["active", "archived", "native restore", "empty", "unanswered"].includes(scenario)) {
       assert.deepEqual(reopened, first);
+      if (scenario === "native restore") {
+        assert.deepEqual(state.timelines[previous.id], entries);
+        assert.deepEqual(state.appendedTimeline, []);
+      }
       assert.equal(state.createdAgents.length, 1);
       assert.deepEqual(state.reloadCalls, scenario === "active" ? [] : [previous.id]);
       assert.equal(previous.archivedAt, null);
@@ -1626,63 +1632,6 @@ for (const scenario of ["archived", "active", "empty", "unanswered", "foreign", 
     await assert.rejects(readFile(join(dataDir, "handoffs", "atlas.md")), { code: "ENOENT" });
   });
 }
-
-test("reopening from a shortcut only applies to the latest recently archived bot session", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-reopen-shortcut-")));
-  let now = Date.parse("2026-12-09T12:00:00.000Z");
-  const service = createBotService(Promise.resolve(join(root, "data")), {
-    legacyPetsFile: null,
-    now: () => now,
-  });
-  t.after(async () => {
-    service.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-
-  const { paseo, state } = createRolloverMockPaseo();
-  async function open(name) {
-    const { bot: pet } = await service.handleRpc({ op: "create", profile: { name, cwd: root } }, paseo);
-    const { agent } = await service.handleRpc({ op: "open", id: pet.id }, paseo);
-    return state.agents.find(({ id }) => id === agent.id);
-  }
-  async function close(agent) {
-    await paseo.agents.ref(agent.id).archive();
-    await service.handleAgentArchiveAfter({ agent, archivedAt: new Date(now).toISOString() });
-  }
-  function reopen(agentId) {
-    return service.handleRpc({ op: "reopenRecent", agentId }, paseo);
-  }
-
-  const first = await open("Atlas");
-  const second = await open("Nova");
-  assert.deepEqual(await reopen(first.id), {});
-  await close(first);
-  await service.handleAgentArchiveAfter({
-    agent: { ...second, metadata: {} },
-    archivedAt: new Date(now).toISOString(),
-  });
-  assert.equal(service.recentClosedBot().agentId, first.id);
-
-  now += 1;
-  await close(second);
-  assert.deepEqual(await reopen(first.id), {});
-  now += RECENT_BOT_CLOSE_MS;
-  assert.deepEqual(await reopen(second.id), {});
-
-  now += 1;
-  const latest = await open("Orbit");
-  await close(latest);
-  state.timelines[latest.id] = [
-    { seqStart: 1, turnId: "first", item: { type: "user_message", text: "Continue the work." } },
-    { seqStart: 2, turnId: "first", item: { type: "assistant_message", text: "Start with the report." } },
-  ];
-  const { agent } = await reopen(latest.id);
-  assert.equal(agent.id, latest.id);
-  assert.deepEqual(state.reloadCalls, [latest.id]);
-  assert.deepEqual(state.appendedTimeline, []);
-  assert.equal(service.recentClosedBot(), undefined);
-  assert.deepEqual(await reopen(latest.id), {});
-});
 
 test("rollover turns keep only the answer after the last tool call", () => {
   const entries = [

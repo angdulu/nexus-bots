@@ -38,7 +38,6 @@ import { browserLiveViewRpc, browserSnapshotRpc } from "./shared/browser.ts";
 import {
   DEFAULT_BOT_CWD,
   BOT_ID_METADATA_KEY,
-  RECENT_BOT_CLOSE_MS,
   normalizeBotTarget,
   nativeTurnPushBody,
   notifyRpc,
@@ -52,7 +51,6 @@ import {
   photoPreviewsRpc,
   type SendToBotInput,
   pushBody,
-  type ClosedBot,
   type Bot,
 } from "./shared/bots.ts";
 import { todoChanges, todosRpc } from "./shared/todos.ts";
@@ -229,36 +227,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   }
   const cardTool = createCardTool();
   const decisionTool = createDecisionTool(decisions, async (id) => (await storeReady).get(id), errorCode);
-  let closedBot: ClosedBot | undefined;
-  const retiringAgents = new Set<string>();
-
-  function recentClosedBot(): ClosedBot | undefined {
-    return closedBot && closedBot.expiresAt > now() ? closedBot : undefined;
-  }
-
-  async function handleAgentArchiveAfter({ agent, archivedAt }: PluginHookEvents["agent.archive.after"]) {
-    const botId = agent.metadata[BOT_ID_METADATA_KEY];
-    if (typeof botId !== "string" || agent.background || agent.parentAgentId || retiringAgents.has(agent.id)) return;
-    const expiresAt = Date.parse(archivedAt) + RECENT_BOT_CLOSE_MS;
-    if (!(expiresAt > now())) return;
-    const bot = await (await storeReady).findByAgentId(agent.id);
-    if (bot?.id !== botId || bot.workspaceId !== agent.workspaceId || retiringAgents.has(agent.id)) return;
-    if (closedBot && closedBot.expiresAt > expiresAt) return;
-    closedBot = { botId, agentId: agent.id, expiresAt };
-    notify();
-  }
-
-  async function retireBotAgent<T>(bot: StoredBot, operation: () => Promise<T>): Promise<T> {
-    if (bot.agentId) retiringAgents.add(bot.agentId);
-    try {
-      const result = await operation();
-      if (closedBot?.botId === bot.id) closedBot = undefined;
-      return result;
-    } finally {
-      if (bot.agentId) retiringAgents.delete(bot.agentId);
-    }
-  }
-
   // Several clients (sidebar on each device, screens) ask for the list at once after a change
   // event; share one resolution per burst instead of walking Paseo's agents once per caller.
   let listInFlight: Promise<Bot[]> | null = null;
@@ -338,12 +306,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   }
 
   async function openBot(paseo: Paseo, id: string) {
-    const previousClose = closedBot;
     const result = await rollover.openBot(paseo, id, options?.workspaceMode);
-    if (closedBot === previousClose && closedBot?.botId === id) {
-      closedBot = undefined;
-      notify();
-    }
     const { hostId } = result;
     return {
       agent: { kind: "agent" as const, id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) },
@@ -418,10 +381,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
         case "delete": {
           const bot = await store.get(input.id);
-          await retireBotAgent(bot, async () => {
-            await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
-            await store.remove(input.id);
-          });
+          await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
+          await store.remove(input.id);
           notify();
           return {};
         }
@@ -432,13 +393,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
         case "open":
           return await openBot(paseo, input.id);
-        case "reopenRecent": {
-          const recent = recentClosedBot();
-          if (recent?.agentId !== input.agentId || retiringAgents.has(recent.agentId)) return {};
-          const bot = await store.findByAgentId(recent.agentId);
-          if (bot?.id !== recent.botId || recentClosedBot() !== recent) return {};
-          return await openBot(paseo, bot.id);
-        }
         case "newSession":
           return await rollOverBot(paseo, input);
         case "reloadIdleBots":
@@ -942,11 +896,12 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     handleTodos,
     migrateTodos: () => todoStore.migrateLegacyDone(),
     handleNotify,
+    async handleAgentArchiveAfter({ agent }: PluginHookEvents["agent.archive.after"]) {
+      if (agent.metadata[BOT_ID_METADATA_KEY] && !agent.background && !agent.parentAgentId) notify();
+    },
     handleAgentOpenBefore,
-    handleAgentArchiveAfter,
     handleStaleBotTurn,
     handleAgentTurnAfter,
-    recentClosedBot,
     rolloverState: rollover._state,
     recoverRollover: rollover.recover,
     hasRolloverWork: rollover.hasRecoveryWork,
@@ -1041,7 +996,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(usageRpc, ({ refresh }) => refresh ? refreshUsage(usageFile) : readUsageHistory(usageFile));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
   server.handle(botChanges, (_, { push, signal }) => {
-    const publish = () => push({ changed: true, closedBot: service.recentClosedBot() });
+    const publish = () => push({ changed: true });
     const unsubscribe = service.subscribe(publish);
     signal.addEventListener("abort", unsubscribe, { once: true });
     void publish().catch(() => undefined);
@@ -1060,8 +1015,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // Only native bot agents receive memory injection and rollover monitoring.
-  const removeOpenHook = server.addHook("agent.open.before", ({ request }) => service.handleAgentOpenBefore(request));
   const removeArchiveHook = server.addHook("agent.archive.after", service.handleAgentArchiveAfter);
+  const removeOpenHook = server.addHook("agent.open.before", ({ request }) => service.handleAgentOpenBefore(request));
   const removeTurnBeforeHook = server.addHook("agent.turn.before", (event, { paseo }) => service.handleStaleBotTurn(event, paseo));
   const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo, server.notifications));
 
@@ -1105,8 +1060,8 @@ export default function contribute(server: PluginServerContext) {
     stopped = true;
     clearTimeout(recoveryTimer);
     clearTimeout(scheduleTimer);
-    removeOpenHook();
     removeArchiveHook();
+    removeOpenHook();
     removeTurnBeforeHook();
     removeTurnAfterHook();
     service.dispose();

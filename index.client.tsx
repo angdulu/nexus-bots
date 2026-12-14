@@ -3,7 +3,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   PluginAgentCommandContext,
   PluginClientContext,
-  PluginGlobalCommandContext,
   PluginScreenProps,
   PluginSidebarItemProps,
   PluginTimelineItemProps,
@@ -18,9 +17,7 @@ import {
   BOT_ID_METADATA_KEY,
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
-  botChanges,
   botRpc,
-  type ClosedBot,
   rolloverTimelineDataSchema,
   type RolloverTimelineData,
 } from "./shared/bots";
@@ -111,35 +108,6 @@ export default function contribute(client: PluginClientContext) {
     }
   }
 
-  let closedBot: ClosedBot | undefined;
-  let reopening = false;
-  const removeClosedBotSubscription = client.subscribe(botChanges, {}, (event) => {
-    closedBot = event.closedBot;
-  });
-
-  const reopenClosedBot: (ctx: PluginGlobalCommandContext) => void = ({ rpc, openScreen }) => {
-    if (reopening) return;
-    if (!closedBot || closedBot.expiresAt <= Date.now()) return { handled: false } as const;
-    const agentId = closedBot.agentId;
-    reopening = true;
-    return rpc(botRpc, { op: "reopenRecent", agentId })
-      .then((res) => {
-        if (res.error) throw new Error(res.error);
-        if (closedBot?.agentId === agentId) closedBot = undefined;
-        if (res.agent) {
-          openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
-        }
-      })
-      .finally(() => { reopening = false; });
-  };
-
-  const removeReopenAction = client.addAction({
-    id: "reopen-closed-bot",
-    title: "Reopen closed bot",
-    context: "global",
-    run: reopenClosedBot,
-  });
-
   const removeSidebar = client.addSidebarHeaderItem({ id: "bots", title: "Bots", Component: Sidebar });
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
   const removeBriefingsScreen = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefings", Component: Briefings });
@@ -167,8 +135,6 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
-    removeClosedBotSubscription();
-    removeReopenAction();
     removeSidebar();
     removeOpenChatScreen();
     removeBriefingsScreen();
