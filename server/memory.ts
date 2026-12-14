@@ -148,6 +148,7 @@ export function formatHandoffDocument(input: {
     "# Recent Session Handoff",
     "",
     `Carried over from previous session (\`${input.previousAgentId}\`) at ${input.rolledOverAt}.`,
+    `For earlier context, use \`get_agent_activity\` on \`${input.previousAgentId}\` or grep \`~/archive/\`.`,
     "",
   ].join("\n");
   const headerBytes = Buffer.byteLength(header, "utf8");
