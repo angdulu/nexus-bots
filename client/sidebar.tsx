@@ -175,6 +175,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
   }, [dragActive]);
   const m = rowMetrics(compact);
   const showHover = hovered && !dragActive;
+  const showActions = hoverMenu && showHover && !busy;
   const bg = dragging ? theme.colors.surface2 : active || showHover ? theme.colors.surface1 : "transparent";
   const backdrop = bg === "transparent" ? theme.colors.surface0 : bg;
   return (
@@ -200,6 +201,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
           gap: 12,
           minHeight: m.minHeight,
           paddingLeft: 8,
+          paddingRight: hoverMenu ? SIDEBAR_ACTION_BOX + 4 : 0,
           paddingVertical: 6,
           borderRadius: 8,
           backgroundColor: pressed ? theme.colors.surface2 : "transparent",
@@ -212,23 +214,30 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
         >
           {bot.name}
         </Text>
-        {(busy || running) && (
-          <View style={{ width: SIDEBAR_ACTION_BOX, alignItems: "center" }}>
-            {busy ? (
-              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-            ) : (
-              <ActivityIndicator accessible={false} size={16} color={theme.colors.accent} />
-            )}
+        {(busy || (running && !showActions)) && (
+          <View
+            pointerEvents="none"
+            style={{
+              width: SIDEBAR_ACTION_BOX,
+              alignItems: "center",
+              ...(hoverMenu ? { position: "absolute" as const, right: 0, top: 0, bottom: 0, justifyContent: "center" as const } : {}),
+            }}
+          >
+            <ActivityIndicator accessible={false} size={busy ? "small" : 16} color={busy ? theme.colors.foregroundMuted : theme.colors.accent} />
           </View>
         )}
       </Pressable>
-      {hoverMenu && showHover && !busy && (
+      {showActions && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${bot.name} actions`}
           hitSlop={6}
           onPress={() => onMenu(bot)}
           style={({ pressed }) => ({
+            position: "absolute",
+            right: SIDEBAR_ACTION_INSET,
+            top: "50%",
+            marginTop: -SIDEBAR_ACTION_BOX / 2,
             width: SIDEBAR_ACTION_BOX,
             height: SIDEBAR_ACTION_BOX,
             borderRadius: 6,
