@@ -176,10 +176,17 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
       return previews;
     },
 
+    /** This upload went to this bot in this message, by the receipt `remember` kept when it was sent. */
+    async sentUpload(botId: string, messageId: string, upload: PhotoUpload): Promise<boolean> {
+      const stored = await readStored(botId, messageId).catch(() => []);
+      return stored.some((preview) => preview.id === upload.id && preview.sourceName === upload.fileName);
+    },
+
     /**
      * The original photo behind a preview, read in place from the daemon's own upload or
      * attachment store. Only an upload receipt (ID and file name) or a content-addressed
-     * attachment name is accepted, never a path, and nothing is copied.
+     * attachment name is accepted, never a path, and nothing is copied. Callers check first that
+     * it belongs to the bot asking (`photoBelongs`).
      */
     async original(upload?: PhotoUpload, file?: string): Promise<PhotoOriginal | null> {
       let bytes: Buffer | null = null;

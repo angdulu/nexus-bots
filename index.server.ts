@@ -28,6 +28,8 @@ import {
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
 import { createPhotoPreviewStore } from "./server/photo-previews.ts";
+import { photoBelongs, type ScopedTimelineEntry } from "./server/photo-scope.ts";
+import { createFeedPostTool } from "./server/feed-posts.ts";
 import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
@@ -227,6 +229,11 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     });
   }
   const cardTool = createCardTool();
+  const feedPostTool = createFeedPostTool({
+    bot: async (id) => (await storeReady).get(id).catch(() => undefined),
+    append: async (input) => (await inboxReady).append(input),
+    changed: () => notifyBriefings(),
+  });
   const decisionTool = createDecisionTool(decisions, async (id) => (await storeReady).get(id), errorCode);
   // Several clients (sidebar on each device, screens) ask for the list at once after a change
   // event; share one resolution per burst instead of walking Paseo's agents once per caller.
@@ -634,7 +641,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     return { ...opened, tools: [...tools, {
       ...decisionTool,
       description: `${decisionTool.description} Your botId is ${botId}.`,
-    }, cardTool, ...spaces.tools, ...scheduleTools] };
+    }, cardTool, feedPostTool, ...spaces.tools, ...scheduleTools] };
   }
 
   async function handleStaleBotTurn(event: PluginHookEvents["agent.turn.before"], paseo: Paseo) {
@@ -878,8 +885,27 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
-    async handlePhotoOriginal({ upload, file }: typeof photoOriginalRpc.input._output) {
+    async handlePhotoOriginal({ id, messageId, workerId, upload, file }: typeof photoOriginalRpc.input._output,
+                              paseo: Paseo) {
       try {
+        const store = await storeReady;
+        const belongs = await photoBelongs({
+          bot: (botId) => store.get(botId).catch(() => undefined),
+          workerOwner: async (worker) => (await workerOwnership.get(worker))?.botId,
+          parentAgent: async (agentId) => {
+            const ref = paseo.agents.ref?.(agentId);
+            if (!ref || typeof ref.refresh !== "function") return null;
+            return readParentAgentId((await ref.refresh().catch(() => null))?.agent ?? undefined);
+          },
+          timeline: async (agentId, limit) => {
+            const ref = paseo.agents.ref?.(agentId);
+            if (!ref?.timeline || typeof ref.timeline.refetch !== "function") return [];
+            const page = await ref.timeline.refetch({ direction: "tail", limit });
+            return (page?.entries ?? []) as readonly ScopedTimelineEntry[];
+          },
+          sentUpload: photoPreviews.sentUpload,
+        }, { botId: id, messageId, workerId, upload, file });
+        if (!belongs) return { error: "PHOTO_UNAVAILABLE" };
         const photo = await photoPreviews.original(upload, file);
         return photo ? { photo } : { error: "PHOTO_UNAVAILABLE" };
       } catch (error) {
@@ -999,7 +1025,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
   server.handle(botQueueRpc, (input, { paseo }) => service.handleBotQueue(input, paseo));
   server.handle(photoPreviewsRpc, (input) => service.handlePhotoPreviews(input));
-  server.handle(photoOriginalRpc, (input) => service.handlePhotoOriginal(input));
+  server.handle(photoOriginalRpc, (input, { paseo }) => service.handlePhotoOriginal(input, paseo));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));

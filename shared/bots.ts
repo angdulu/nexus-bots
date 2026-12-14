@@ -310,6 +310,10 @@ export const photoOriginalRpc = defineRpc({
   name: "photo-original",
   input: z.object({
     id: botId,
+    // The chat message the preview is in. Without it (older apps) no original is served.
+    messageId: shortId.optional(),
+    // A worker chat of this bot: the photo is looked up in that worker's own timeline.
+    workerId: shortId.optional(),
     upload: photoUploadSchema.optional(),
     file: z.string().regex(/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/).optional(),
   }).refine((input) => Boolean(input.upload) !== Boolean(input.file), "Pass exactly one of upload or file"),

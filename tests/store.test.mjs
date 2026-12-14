@@ -162,6 +162,8 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     ["server/rollover.ts", ["send_to_bot"]],
     ["server/decisions.ts", ["decision_inbox"]],
     ["server/cards.ts", ["bighelp_render_card"]],
+    // Signed Feed posts on explicit request, from a bot's own current chat only.
+    ["server/feed-posts.ts", ["nexus_post_to_feed"]],
     ["server/spaces.ts", ["bighelp_draft_space", "bighelp_refresh_space"]],
     ["server/schedules.ts", [
       "bot_schedules_list",

@@ -49,6 +49,11 @@ test("previews use the daemon upload receipt and read only by bot, message and a
   for (const file of files) {
     assert.equal((await stat(join(base, botDirectory, file))).mode & 0o777, 0o600);
   }
+  // The send receipt scopes originals to this bot and message.
+  assert.equal(await photos.sentUpload(id, messageId, upload), true);
+  assert.equal(await photos.sentUpload(randomUUID(), messageId, upload), false);
+  assert.equal(await photos.sentUpload(id, randomUUID(), upload), false);
+  assert.equal(await photos.sentUpload(id, messageId, { ...upload, fileName: "Other.jpg" }), false);
   assert.deepEqual(await photos.read(randomUUID(), messageId), []);
   assert.deepEqual(await photos.read(id, randomUUID()), []);
   assert.deepEqual(await photos.read(id, messageId, randomUUID()), []);
