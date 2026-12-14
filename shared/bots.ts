@@ -30,6 +30,7 @@ export const BOT_HOST_METADATA_KEY = "paseo-pets.host-id";
 // Label used to identify a bot's agents.
 export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
 // Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
+export const MANUAL_ROLLOVER_ENABLED = false;
 export const ROLLOVER_TIMELINE_KIND = "rollover";
 export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
@@ -334,7 +335,7 @@ export const botRpc = defineRpc({
       op: z.literal("newSession"),
       id: botId.optional(),
       agentId: shortId.optional(),
-      wrapUp: z.literal(true),
+      wrapUp: z.literal(true).refine(() => MANUAL_ROLLOVER_ENABLED, "Manual rollover is disabled."),
     }),
     z.object({
       op: z.literal("reloadIdleBots"),

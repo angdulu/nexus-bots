@@ -285,6 +285,14 @@ function createRolloverMockPaseo({
   return { paseo, state };
 }
 
+test("manual rollover is disabled at the public RPC boundary while ordinary chat still opens", () => {
+  const id = "12345678-1234-1234-1234-123456789012";
+  assert.equal(botRpc.input.safeParse({ op: "open", id }).success, true);
+  for (const target of [{ id }, { agentId: "agent-1" }]) {
+    assert.equal(botRpc.input.safeParse({ op: "newSession", ...target, wrapUp: true }).success, false);
+  }
+});
+
 test("threshold math: 78% for <=200K windows and min(80%, 200K) for larger windows", () => {
   assert.equal(computeRolloverThreshold(128_000), 99_840);
   assert.equal(computeRolloverThreshold(200_000), 156_000);

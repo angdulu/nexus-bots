@@ -13,7 +13,7 @@ import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui"
 import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { browserLiveViewRpc } from "../shared/browser";
-import { mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
+import { MANUAL_ROLLOVER_ENABLED, mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
 import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
 import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSchedules } from "./schedules";
@@ -568,7 +568,9 @@ function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) 
         )}
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
         <MenuItem theme={theme} compact={layout.compact} icon="CalendarClock" label="Schedules" onPress={() => run("schedules")} />
-        <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
+        {MANUAL_ROLLOVER_ENABLED && (
+          <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
+        )}
       </View>
     );
   };
@@ -735,7 +737,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
   actionRef.current = (bot, action) => {
     if (action === "settings") setModal({ kind: "settings", bot });
     else if (action === "schedules") setModal({ kind: "schedules", bot });
-    else void rollOver(bot);
+    else if (MANUAL_ROLLOVER_ENABLED) void rollOver(bot);
   };
 
   // Wide web layouts anchor the menu to the bot's row; compact layouts open a bottom sheet.

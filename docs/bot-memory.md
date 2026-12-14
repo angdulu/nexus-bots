@@ -119,6 +119,8 @@ Reads `agent.lastUsage.contextWindowUsedTokens` and `agent.lastUsage.contextWind
 
 ### Manual rollover
 
+Disabled by `MANUAL_ROLLOVER_ENABLED`. The following entry points are inactive. Automatic overflow recovery and historical timeline cards remain available.
+
 - Bots sidebar → bot menu → `"Wrap up & roll over"`
 - Command Center → `"Wrap up & roll over bot session"` (agent context)
 - Slash command → `/rollover` (agent context)

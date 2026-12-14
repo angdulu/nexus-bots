@@ -568,7 +568,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
         />
       </Section>
 
-      <Section theme={theme} title="Session" caption="Start a fresh chat at the token threshold. Manual rollover and overflow recovery stay available when off.">
+      <Section theme={theme} title="Session" caption="Start a fresh chat at the token threshold. Overflow recovery stays available when off.">
         <View style={{ ...settingRow, justifyContent: "space-between" }}>
           <Label theme={theme}>Auto-rollover</Label>
           <RolloverSwitch theme={theme} value={rolloverEnabled} disabled={busy} onValueChange={setRolloverEnabled} />

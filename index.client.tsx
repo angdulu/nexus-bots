@@ -13,6 +13,7 @@ import { BotsSidebar } from "./client/sidebar";
 import { TodosScreen } from "./client/todos";
 import { BRIEFINGS_SCREEN_ID } from "./shared/briefings";
 import {
+  MANUAL_ROLLOVER_ENABLED,
   BOT_ID_LABEL_KEY,
   BOT_ID_METADATA_KEY,
   ROLLOVER_TIMELINE_KIND,
@@ -118,21 +119,21 @@ export default function contribute(client: PluginClientContext) {
     schema: rolloverTimelineDataSchema,
     Component: RolloverItem,
   });
-  const removeRolloverCommand = client.addCommandCenterItem({
+  const removeRolloverCommand = MANUAL_ROLLOVER_ENABLED ? client.addCommandCenterItem({
     id: "wrap-up-rollover-bot-session",
     title: "Wrap up & roll over bot session",
     icon: "ArrowRight",
     keywords: ["wrap", "rollover", "memory", "bot", "session"],
     context: "agent",
     onSelect: triggerBotRollover,
-  });
-  const removeRolloverSlash = client.addSlashCommand({
+  }) : () => {};
+  const removeRolloverSlash = MANUAL_ROLLOVER_ENABLED ? client.addSlashCommand({
     name: "rollover",
     description: "Save memory and roll over this native bot to a fresh session",
     argumentHint: "",
     context: "agent",
     onSubmit: triggerBotRollover,
-  });
+  }) : () => {};
 
   return () => {
     removeSidebar();
