@@ -52,14 +52,12 @@ function formatBotError(code: string | undefined, bot: Bot): string {
   }
 }
 
-type BotState = { statusColor: string | null; running: boolean; unread: boolean };
+type BotState = { statusColor: string | null; running: boolean };
 
 function isRunning(status: string | undefined) {
   return status === "running" || status === "initializing";
 }
 
-// Paseo's own "finished, not yet viewed" attention flag doubles as the unread signal.
-// It is a boolean (no message count); Paseo clears it when the chat is opened.
 function useBotState(agentId: string, hostId: string, theme: Theme): BotState {
   const state = useAgent({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }, (agent) => ({
     status: agent.status,
@@ -81,8 +79,7 @@ function useBotState(agentId: string, hostId: string, theme: Theme): BotState {
     : state?.requiresAttention && state.attentionReason === "error"
       ? theme.colors.statusDanger
       : null;
-  const unread = Boolean(!running && state?.requiresAttention && state.attentionReason === "finished");
-  return { statusColor, running, unread };
+  return { statusColor, running };
 }
 
 const BotAvatar = memo(function BotAvatar({ bot, size, theme, statusColor, backdrop }: {
@@ -137,7 +134,6 @@ type BotRowViewProps = {
   active: boolean;
   dragging: boolean;
   dragActive: boolean;
-  unread: boolean;
   running: boolean;
   busy: boolean;
   statusColor: string | null;
@@ -172,7 +168,7 @@ const BotAnchorProxy = memo(function BotAnchorProxy({ botId, label, registerAnch
 });
 
 // Pure view: re-renders only when one of its primitive props changes.
-const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, unread, running, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
+const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, running, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
   const [hovered, setHovered] = useState(false);
   useEffect(() => {
     if (dragActive) setHovered(false);
@@ -191,7 +187,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
       {hoverMenu && <BotAnchorProxy botId={bot.id} label={bot.name} registerAnchor={registerAnchor} />}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={running ? `${bot.name}, working` : unread ? `${bot.name}, new reply` : bot.name}
+        accessibilityLabel={running ? `${bot.name}, working` : bot.name}
         accessibilityHint="Long-press for settings and session actions"
         accessibilityActions={[{ name: "longpress", label: "Bot actions" }]}
         onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") onMenu(bot); }}
@@ -212,18 +208,16 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
         <BotAvatar bot={bot} size={m.avatar} theme={theme} statusColor={statusColor} backdrop={backdrop} />
         <Text
           numberOfLines={1}
-          style={{ flex: 1, color: theme.colors.foreground, fontSize: m.nameSize, fontWeight: unread || active ? "700" : "600" }}
+          style={{ flex: 1, color: theme.colors.foreground, fontSize: m.nameSize, fontWeight: active ? "700" : "600" }}
         >
           {bot.name}
         </Text>
-        {(busy || running || unread) && (
+        {(busy || running) && (
           <View style={{ width: SIDEBAR_ACTION_BOX, alignItems: "center" }}>
             {busy ? (
               <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-            ) : running ? (
-              <ActivityIndicator accessible={false} size={16} color={theme.colors.accent} />
             ) : (
-              <View accessible={false} style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: theme.colors.accent }} />
+              <ActivityIndicator accessible={false} size={16} color={theme.colors.accent} />
             )}
           </View>
         )}
@@ -252,13 +246,13 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
 
 // Owns the fast-changing subscriptions (composer focus, agent status) so that keystrokes or
 // streaming tokens re-render only this thin wrapper; BotRowView bails out unless a value changed.
-function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "running" | "statusColor"> & { hostId: string }) {
+function BotRow(props: Omit<BotRowViewProps, "active" | "running" | "statusColor"> & { hostId: string }) {
   const { bot, hostId, theme } = props;
   const agentId = bot.resolvedAgentId ?? "";
   const [botComposer] = useComposers({ agentId });
   const [focusedComposer] = useComposers({ focused: true });
   const active = Boolean(agentId && focusedComposer && botComposer === focusedComposer);
-  const { statusColor, running, unread } = useBotState(agentId, hostId, theme);
+  const { statusColor, running } = useBotState(agentId, hostId, theme);
   return (
     <BotRowView
       bot={bot}
@@ -273,7 +267,6 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "unread" | "running" | "
       registerAnchor={props.registerAnchor}
       active={active}
       running={running}
-      unread={unread && !active}
       statusColor={statusColor}
     />
   );
