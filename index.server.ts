@@ -412,14 +412,15 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           notify();
           return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
         }
-        case "delete": {
-          const bot = await store.get(input.id);
-          await chats.archiveForBot(paseo, bot);
-          await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
-          await store.remove(input.id);
-          notify();
-          return {};
-        }
+        case "delete":
+          return await chats.serializeForBot(input.id, async () => {
+            const bot = await store.get(input.id);
+            await chats.archiveForBot(paseo, bot);
+            await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
+            await store.remove(input.id);
+            notify();
+            return {};
+          });
         case "reorder": {
           const { changed } = await store.reorder(input.ids);
           if (changed) notify();

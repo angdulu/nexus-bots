@@ -299,3 +299,17 @@ test("deleting a bot archives its chat agents and drops their bindings", async (
   const stored = JSON.parse(await readFile(join(dataDir, "chats.json"), "utf8"));
   assert.deepEqual(stored.chats.map((c) => c.chatId), [CHAT_B]);
 });
+
+test("concurrent bot deletion waits for a new chat and removes its binding", async (t) => {
+  const { mock, create, rpc, dataDir } = await setup(t);
+  const atlas = await create("Atlas");
+  const [created, deleted] = await Promise.all([
+    rpc({ op: "createChat", id: atlas.id, chatId: CHAT_A }),
+    rpc({ op: "delete", id: atlas.id }),
+  ]);
+  assert.deepEqual(deleted, {});
+  assert.ok(mock.state.archivedAgents.includes(created.agent.id));
+  const stored = JSON.parse(await readFile(join(dataDir, "chats.json"), "utf8"));
+  assert.deepEqual(stored.chats, []);
+  assert.ok((await rpc({ op: "createChat", id: atlas.id, chatId: CHAT_B })).error);
+});

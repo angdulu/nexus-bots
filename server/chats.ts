@@ -122,15 +122,15 @@ export function createChatController(deps: {
   now: () => number;
   workspaceMode?: NativeWorkspaceMode;
 }) {
-  const pendingByChat = new Map<string, Promise<unknown>>();
+  // Deletion must wait for chat creation or resumption to finish before archiving.
+  // Other bots remain independent.
+  const pendingByBot = new Map<string, Promise<unknown>>();
 
-  // One operation per chat at a time: concurrent create/open calls for the same chat
-  // observe each other's writes instead of racing to create two agents.
-  function serializeChat<T>(chatId: string, work: () => Promise<T>): Promise<T> {
-    const next = (pendingByChat.get(chatId) ?? Promise.resolve()).then(work, work);
-    pendingByChat.set(chatId, next);
+  function serializeForBot<T>(botId: string, work: () => Promise<T>): Promise<T> {
+    const next = (pendingByBot.get(botId) ?? Promise.resolve()).then(work, work);
+    pendingByBot.set(botId, next);
     return next.finally(() => {
-      if (pendingByChat.get(chatId) === next) pendingByChat.delete(chatId);
+      if (pendingByBot.get(botId) === next) pendingByBot.delete(botId);
     });
   }
 
@@ -194,7 +194,7 @@ export function createChatController(deps: {
   }
 
   function createChat(paseo: PaseoClient, botId: string, chatId: string, title?: string) {
-    return serializeChat(chatId, async () => {
+    return serializeForBot(botId, async () => {
       const [bot, hostId] = await Promise.all([deps.getBot(botId), deps.currentHostId(paseo)]);
       const at = deps.now();
       const record = await deps.chats.insert({
@@ -224,7 +224,7 @@ export function createChatController(deps: {
   }
 
   function openChat(paseo: PaseoClient, botId: string, chatId: string) {
-    return serializeChat(chatId, async () => {
+    return serializeForBot(botId, async () => {
       const [bot, hostId] = await Promise.all([deps.getBot(botId), deps.currentHostId(paseo)]);
       const record = await ownedRecord(bot.id, chatId);
       const ready = record.state === "ready" ? await resume(paseo, bot, record) : await materialize(paseo, bot, record, hostId);
@@ -247,5 +247,5 @@ export function createChatController(deps: {
     await deps.chats.removeForBot(bot.id);
   }
 
-  return { listChats, createChat, openChat, touch, archiveForBot };
+  return { listChats, createChat, openChat, touch, archiveForBot, serializeForBot };
 }
