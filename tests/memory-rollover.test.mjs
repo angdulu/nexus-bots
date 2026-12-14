@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBotStore } from "../server/store.ts";
+import { createWorkerOwnershipStore } from "../server/worker-ownership.ts";
 import { createRolloverStore, ROLLOVER_STATE_TTL_MS } from "../server/rollover-store.ts";
 import { createBotService } from "../index.server.ts";
 import {
@@ -1799,13 +1800,152 @@ test("stale bot turns forward once and archive the previous session without chan
   await restarted.handleStaleBotTurn(before, paseo);
   assert.equal(state.sendCalls.length, 2);
   assert.deepEqual(state.archivedAgents, ["previous", "previous"]);
+});
 
-  const withWorker = addAgent("previous-with-worker");
-  addAgent("attached-worker", { parentAgentId: withWorker.id });
-  await restarted.handleStaleBotTurn({ agent: withWorker, turnId }, paseo);
-  assert.equal(state.sendCalls.at(-1).agentId, "latest");
-  assert.deepEqual(state.archivedAgents, ["previous", "previous"]);
-  assert.deepEqual(state.detachedAgents, []);
+async function createStaleWorkerFixture(t, workerStatus) {
+  const dir = await mkdtemp(join(tmpdir(), "nexus-stale-worker-"));
+  const dataPath = Promise.resolve(dir);
+  const botsDir = join(dir, "bots");
+  const service = createBotService(dataPath, { botsDir, legacyPetsFile: null });
+  t.after(async () => {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const { paseo, state } = createRolloverMockPaseo();
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Opus", cwd: dir } }, paseo);
+  await createBotStore(botsDir).bind(bot.id, { agentId: "bound", workspaceId: "bots-workspace" });
+  const stale = {
+    id: "previous",
+    labels: { source: "paseo-bots", [BOT_ID_LABEL_KEY]: bot.id },
+    metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+    status: "running",
+  };
+  const worker = {
+    id: "worker",
+    parentAgentId: stale.id,
+    status: workerStatus,
+    archivedAt: null,
+    ...(workerStatus === "running" ? { activeTurn: { turnId: "worker-turn" } } : {}),
+  };
+  state.agents.push(stale, worker);
+  state.timelines[stale.id] = [
+    { seqStart: 1, turnId: "revived-turn", item: { type: "user_message", text: "Redirect this" } },
+  ];
+  state.timelines[worker.id] = [
+    { seqStart: 1, turnId: "worker-turn", item: { type: "assistant_message", text: "Worker result" } },
+  ];
+  const completed = { kind: "completed" };
+  return {
+    service, paseo, state, bot, stale, worker,
+    staleBefore: { agent: stale, turnId: "revived-turn" },
+    staleAfter: { agent: stale, turnId: "revived-turn", outcome: completed },
+    workerAfter: { agent: { ...worker }, turnId: "worker-turn", outcome: completed },
+    ownership: () => createWorkerOwnershipStore(dataPath),
+    recovery: () => createRolloverStore(dataPath),
+  };
+}
+
+test("a stale bot detaches and registers its running worker before archive, preserving nested ownership", async (t) => {
+  const { service, paseo, state, bot, stale, worker, staleBefore, workerAfter, ownership, recovery } =
+    await createStaleWorkerFixture(t, "running");
+  const nested = { id: "nested", labels: { "paseo.parent-agent-id": worker.id }, status: "running" };
+  state.agents.push(nested);
+  const ref = paseo.agents.ref;
+  paseo.agents.ref = (id) => {
+    const handle = ref(id);
+    if (id === worker.id) {
+      const detach = handle.detach;
+      handle.detach = async () => {
+        const record = await ownership().get(worker.id);
+        assert.equal(record.botId, bot.id);
+        assert.equal(record.originParentAgentId, stale.id);
+        assert.equal(typeof record.detachedAt, "number");
+        assert.deepEqual(await recovery().get(worker.id), {
+          kind: "child", botId: bot.id, parentAgentId: stale.id,
+          createdAt: record.detachedAt, turnId: "worker-turn",
+        });
+        await detach();
+      };
+    }
+    if (id === stale.id) {
+      const archive = handle.archive;
+      handle.archive = async () => {
+        assert.equal(worker.parentAgentId, null);
+        return archive();
+      };
+    }
+    return handle;
+  };
+
+  await service.handleStaleBotTurn(staleBefore, paseo);
+  assert.deepEqual(state.detachedAgents, [worker.id]);
+  assert.deepEqual(state.archivedAgents, [stale.id]);
+  assert.equal(worker.archivedAt, null);
+  assert.equal(nested.labels["paseo.parent-agent-id"], worker.id);
+  const nestedRecord = await ownership().get(nested.id);
+  assert.equal(nestedRecord.botId, bot.id);
+  assert.equal(nestedRecord.originParentAgentId, worker.id);
+  assert.equal(nestedRecord.detachedAt, null);
+  assert.equal(await recovery().get(nested.id), undefined);
+
+  await service.handleAgentTurnAfter(workerAfter, paseo);
+  assert.equal(state.sendCalls.length, 2);
+  assert.equal(state.sendCalls[1].agentId, "bound");
+  assert.match(state.sendCalls[1].prompt, /Worker result/);
+  assert.equal(await recovery().get(worker.id), undefined);
+});
+
+test("a stale bot detaches and records a finished worker without a completion relay", async (t) => {
+  const { service, paseo, state, bot, stale, worker, staleAfter, workerAfter, ownership, recovery } =
+    await createStaleWorkerFixture(t, "idle");
+
+  await service.handleAgentTurnAfter(staleAfter, paseo);
+  assert.deepEqual(state.detachedAgents, [worker.id]);
+  assert.deepEqual(state.archivedAgents, [stale.id]);
+  assert.equal(worker.archivedAt, null);
+  assert.equal((await ownership().get(worker.id)).botId, bot.id);
+  assert.equal(await recovery().get(worker.id), undefined);
+  await service.handleAgentTurnAfter(workerAfter, paseo);
+  assert.equal(state.sendCalls.length, 1);
+  assert.match(state.sendCalls[0].prompt, /Redirect this/);
+});
+
+test("turn-after retries archive a stale bot without repeating prompt or worker delivery", async (t) => {
+  const { service, paseo, state, stale, worker, staleBefore, staleAfter, workerAfter, ownership, recovery } =
+    await createStaleWorkerFixture(t, "running");
+  const ref = paseo.agents.ref;
+  let failArchive = true;
+  paseo.agents.ref = (id) => {
+    const handle = ref(id);
+    if (id === stale.id && failArchive) {
+      handle.archive = async () => {
+        failArchive = false;
+        throw new Error("simulated archive failure");
+      };
+    }
+    return handle;
+  };
+
+  await service.handleStaleBotTurn(staleBefore, paseo);
+  assert.deepEqual(state.archivedAgents, []);
+  assert.deepEqual(state.detachedAgents, [worker.id]);
+  const recorded = await ownership().get(worker.id);
+  await service.handleAgentTurnAfter(workerAfter, paseo);
+  assert.equal(await recovery().get(worker.id), undefined);
+
+  await Promise.all([
+    service.handleAgentTurnAfter(staleAfter, paseo),
+    service.handleAgentTurnAfter(staleAfter, paseo),
+    service.handleAgentTurnAfter(workerAfter, paseo),
+  ]);
+  assert.deepEqual(state.archivedAgents, [stale.id]);
+  assert.deepEqual(state.detachedAgents, [worker.id]);
+  assert.deepEqual(await ownership().get(worker.id), recorded);
+  assert.equal(await recovery().get(worker.id), undefined);
+  assert.equal(state.sendCalls.length, 2);
+  assert.match(state.sendCalls[0].prompt, /Redirect this/);
+  assert.match(state.sendCalls[1].prompt, /Worker result/);
 });
 
 test("send_to_bot resolves names and slugs after rollover, and the guard leaves restore and rollover alone", async (t) => {

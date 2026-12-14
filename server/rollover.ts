@@ -608,16 +608,7 @@ export function createRolloverController(deps: {
       }
       if (!found || await hasQueuedMessages(ref)) return;
 
-      // Paseo's archive operation interrupts the stale turn and can cascade to attached workers.
-      let cursor: string | undefined;
-      do {
-        const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
-        if (page.entries.some(({ agent: child }) => !child.archivedAt && agentParentId(child) === agent.id)) {
-          console.warn(`Bots stale session ${agent.id}: archive skipped because workers are still attached.`);
-          return;
-        }
-        cursor = page.pageInfo?.nextCursor ?? undefined;
-      } while (cursor);
+      await handOverChildren(paseo, binding, agent.id);
       await archiveNativeBotAgent(paseo, bot, agent.id);
     });
   }
@@ -1060,25 +1051,30 @@ export function createRolloverController(deps: {
       return false;
     };
 
+    const children: ListedAgent[] = [];
+    // Record nested ownership before detaching any direct child, while the tree is still attached.
     for (const agent of activeAgents) {
-      if (isOwnedNativeAgent(agent, bot) || agent.metadata?.["paseo-pets.pet-id"]) continue;
-      const parent = agentParentId(agent as ListedAgent & { parentAgentId?: string | null });
-      if (parent !== parentAgentId) {
-        // Record nested descendants under this bot without detaching them from their still-alive parent worker.
-        if (parent && isDescendant(agent)) {
-          await workerOwnership.record({
-            workerId: agent.id,
-            botId: bot.id,
-            originParentAgentId: parent,
-            detachedAt: null,
-            now: now(),
-          });
-        }
-        continue;
+      const parent = agentParentId(agent);
+      if (parent === parentAgentId) {
+        children.push(agent);
+      } else if (parent && !isOwnedNativeAgent(agent, bot) && !agent.metadata?.["paseo-pets.pet-id"] && isDescendant(agent)) {
+        await workerOwnership.record({
+          workerId: agent.id,
+          botId: bot.id,
+          originParentAgentId: parent,
+          detachedAt: null,
+          now: now(),
+        });
       }
+    }
 
-      const busy = isBusy(agent);
-      await serializeAgent(agent.id, async () => {
+    for (const { id } of children) {
+      await serializeAgent(id, async () => {
+        const ref = paseo.agents.ref(id);
+        // A worker can finish or be detached by recovery after the list snapshot.
+        const agent = (await ref.refresh())?.agent;
+        if (!agent || agent.archivedAt || agentParentId(agent) !== parentAgentId) return;
+
         const ts = now();
         // Record persistent stable bot ownership before detach so both active and finished workers
         // remain discoverable and accessible after rollover without relying on reserved Paseo labels.
@@ -1089,10 +1085,9 @@ export function createRolloverController(deps: {
           detachedAt: ts,
           now: ts,
         });
-        if (busy) {
-          // Persist completion relay before detach so recovery can finish handover if the plugin stops here.
-          // Finished children are NOT added to recovery so they never trigger a duplicate completion relay.
-          await recovery.set(agent.id, {
+        if (isBusy(agent) && !await recovery.get(id)) {
+          // Persist the relay before detach and preserve it if an earlier detach failed.
+          await recovery.set(id, {
             kind: "child", botId: bot.id, parentAgentId, createdAt: ts,
             turnId: agent.activeTurn?.turnId ?? null,
           });
@@ -1100,7 +1095,7 @@ export function createRolloverController(deps: {
         try {
           // Detach both busy and finished non-archived children so archiving the old session
           // does not cascade-archive them.
-          await paseo.agents.ref(agent.id).detach();
+          await ref.detach();
         } catch (error) {
           console.error(`Bots rollover detach (${bot.slug}, ${agent.id}):`, error instanceof Error ? error.message : error);
           throw error;
