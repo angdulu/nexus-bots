@@ -200,39 +200,6 @@ export function Button({ theme, label, onPress, icon, primary, danger, disabled,
   );
 }
 
-// ---- List-style primitives shared by the To-dos and Briefings screens ----
-
-/** Screen content metrics matching Paseo's own screens. */
-export function screenMetrics(compact: boolean) {
-  return {
-    padX: compact ? 16 : 24,
-    padTop: compact ? 8 : 16,
-    maxWidth: 720,
-    rowMinHeight: compact ? 48 : 44,
-    title: compact ? 16 : 14,
-    secondary: 14,
-  };
-}
-
-export function SectionHeader({ theme, label, count, color, first }: {
-  theme: Theme;
-  label: string;
-  count?: number;
-  color?: string;
-  first?: boolean;
-}) {
-  return (
-    <View style={{ ...row, gap: 6, paddingTop: first ? 8 : 20, paddingBottom: 6 }}>
-      <Text style={{ color: color ?? theme.colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>{label}</Text>
-      {count !== undefined && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>{count}</Text>}
-    </View>
-  );
-}
-
-export function Hairline({ theme, inset = 0 }: { theme: Theme; inset?: number }) {
-  return <View style={{ height: 1, marginLeft: inset, backgroundColor: theme.colors.border, opacity: 0.7 }} />;
-}
-
 export function EmptyState({ theme, icon, title, hint }: { theme: Theme; icon: string; title: string; hint?: string }) {
   return (
     <View style={{ alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 56, paddingHorizontal: 24 }}>
@@ -314,63 +281,6 @@ export function RowIconButton({ theme, icon, label, onPress, compact, disabled, 
     >
       <Icon name={icon} size={compact ? 16 : 14} color={color ?? theme.colors.foregroundMuted} />
     </Pressable>
-  );
-}
-
-/** Pointer hover for a row (web, wide layouts); touch layouts report false and show actions always. */
-export function useRowHover(enabled: boolean) {
-  const [hovered, setHovered] = useState(false);
-  const props = enabled
-    ? { onPointerEnter: () => setHovered(true), onPointerLeave: () => setHovered(false) }
-    : {};
-  return { hovered: enabled && hovered, hoverProps: props };
-}
-
-/** Round Reminders-style checkbox. */
-export function RoundCheckbox({ theme, checked, onPress, label, disabled, danger }: {
-  theme: Theme;
-  checked: boolean;
-  onPress(): void;
-  label: string;
-  disabled?: boolean;
-  danger?: boolean;
-}) {
-  const ring = checked ? theme.colors.accent : danger ? theme.colors.statusDanger : theme.colors.foregroundMuted;
-  return (
-    <Pressable
-      accessibilityRole="checkbox"
-      accessibilityState={{ checked, disabled }}
-      accessibilityLabel={label}
-      disabled={disabled}
-      hitSlop={10}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        width: 20,
-        height: 20,
-        borderRadius: 10,
-        borderWidth: 1.5,
-        borderColor: ring,
-        backgroundColor: checked ? theme.colors.accent : "transparent",
-        alignItems: "center",
-        justifyContent: "center",
-        opacity: pressed ? 0.6 : 1,
-      })}
-    >
-      {checked ? <Icon name="Check" size={12} color={theme.colors.accentForeground} /> : null}
-    </Pressable>
-  );
-}
-
-/** Borderless inline input used inside list rows. */
-export function InlineInput(props: TextInputProps & { theme: Theme; size?: number }) {
-  const { theme, size = 15, style, ...rest } = props;
-  return (
-    <TextInput
-      {...rest}
-      placeholderTextColor={theme.colors.foregroundMuted}
-      // outlineWidth 0: no browser focus rectangle on web, like Paseo's own inputs (form-field.tsx).
-      style={[{ color: theme.colors.foreground, fontSize: size, paddingVertical: 4, paddingHorizontal: 0, minHeight: 28, outlineWidth: 0, outlineColor: "transparent" }, style]}
-    />
   );
 }
 

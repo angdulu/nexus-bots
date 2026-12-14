@@ -7,10 +7,9 @@ import type {
   PluginSidebarItemProps,
   PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
-import { BriefingsScreen } from "./client/briefings";
+import { BriefingNotification } from "./client/briefings";
 import { RolloverTimelineCard } from "./client/rollover-timeline";
 import { BotsSidebar } from "./client/sidebar";
-import { TodosScreen } from "./client/todos";
 import { BRIEFINGS_SCREEN_ID } from "./shared/briefings";
 import {
   MANUAL_ROLLOVER_ENABLED,
@@ -22,7 +21,6 @@ import {
   rolloverTimelineDataSchema,
   type RolloverTimelineData,
 } from "./shared/bots";
-import { TODOS_SCREEN_ID } from "./shared/todos";
 
 function OpenChat({ navigation, params }: PluginScreenProps) {
   const { agentId, workspaceId, serverId } = params;
@@ -59,18 +57,10 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function Briefings(props: PluginScreenProps) {
+  function NotificationDetail(props: PluginScreenProps) {
     return (
       <QueryClientProvider client={queryClient}>
-        <BriefingsScreen key={props.host.id} {...props} />
-      </QueryClientProvider>
-    );
-  }
-
-  function Todos(props: PluginScreenProps) {
-    return (
-      <QueryClientProvider client={queryClient}>
-        <TodosScreen key={props.host.id} {...props} />
+        <BriefingNotification key={props.host.id} {...props} />
       </QueryClientProvider>
     );
   }
@@ -111,8 +101,7 @@ export default function contribute(client: PluginClientContext) {
 
   const removeSidebar = client.addSidebarHeaderItem({ id: "bots", title: "Bots", Component: Sidebar });
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
-  const removeBriefingsScreen = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefings", Component: Briefings });
-  const removeTodosScreen = client.addScreen({ id: TODOS_SCREEN_ID, title: "To-dos", Component: Todos });
+  const removeBriefingNotification = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefing", Component: NotificationDetail });
   const removeRolloverRenderer = client.addTimelineRenderer({
     kind: ROLLOVER_TIMELINE_KIND,
     version: ROLLOVER_TIMELINE_VERSION,
@@ -138,8 +127,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeSidebar();
     removeOpenChatScreen();
-    removeBriefingsScreen();
-    removeTodosScreen();
+    removeBriefingNotification();
     removeRolloverRenderer();
     removeRolloverCommand();
     removeRolloverSlash();

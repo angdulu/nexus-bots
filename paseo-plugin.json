@@ -5,7 +5,7 @@
     "app": ">=0.20.2"
   },
   "name": "Bots",
-  "description": "Bot chats, Briefings, and To-dos in the Paseo sidebar.",
+  "description": "Bot chats and settings in the Paseo sidebar.",
   "build": [
     [
       "npm",

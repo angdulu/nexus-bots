@@ -11,14 +11,10 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
-import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "../shared/briefings";
 import { browserLiveViewRpc } from "../shared/browser";
 import { MANUAL_ROLLOVER_ENABLED, mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
-import { TODOS_SCREEN_ID, classifyTodoDue, countUrgentTodos, todoChanges, todosRpc } from "../shared/todos";
-import { briefingsQueryKey, type BriefingsData } from "./briefings";
 import { BotSchedules } from "./schedules";
 import { BotSettings, errorMessages } from "./settings";
-import { todosDataFromList, todosQueryKey, type TodosData } from "./todos";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
 import { NO_CANCEL, useLiveInvalidate } from "./live";
 import { blockClicksWhile, claimPopoverAnchor, contextMenuProps, listenDragCancel, readElementHeight, setDocumentDragLock } from "./web";
@@ -581,19 +577,7 @@ function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) 
 function SidebarLiveSync({ hostId }: { hostId: string }) {
   // The bot list is the expensive call (walks Paseo agents); it relies on its staleTime for catch-up.
   useLiveInvalidate(botChanges, botsListQueryKey(hostId), null);
-  useLiveInvalidate(briefingChanges, briefingsQueryKey(hostId));
-  useLiveInvalidate(todoChanges, todosQueryKey(hostId));
   return null;
-}
-
-function CountBadge({ theme, count, tone }: { theme: Theme; count: number; tone: "accent" | "danger" | "muted" }) {
-  if (count <= 0) return null;
-  const color = tone === "accent" ? theme.colors.accent : tone === "danger" ? theme.colors.statusDanger : theme.colors.foregroundMuted;
-  return (
-    <Text accessible={false} style={{ color, fontSize: 12, fontWeight: tone === "muted" ? "400" : "600", width: SIDEBAR_ACTION_BOX, marginRight: -SIDEBAR_ACTION_OUTSET, textAlign: "center", fontVariant: ["tabular-nums"] }}>
-      {count > 99 ? "99+" : String(count)}
-    </Text>
-  );
 }
 
 function BotSchedulesBody(props: Parameters<typeof BotSchedules>[0]) {
@@ -632,10 +616,8 @@ function BotSettingsBody(props: Parameters<typeof BotSettings>[0]) {
   );
 }
 
-export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, openPopover }: PluginSidebarItemProps) {
+export function BotsSidebar({ theme, host, layout, openScreen, openPopover }: PluginSidebarItemProps) {
   const call = useRpc(botRpc);
-  const callBriefings = useRpc(briefingsRpc);
-  const callTodos = useRpc(todosRpc);
   const queryClient = useQueryClient();
   const [modal, setModal] = useState<{ kind: "settings"; bot?: Bot } | { kind: "schedules"; bot: Bot } | null>(null);
   const [error, setError] = useState("");
@@ -651,24 +633,6 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     },
   });
 
-  const briefingsQuery = useQuery<BriefingsData>({
-    queryKey: briefingsQueryKey(host.id),
-    queryFn: async () => {
-      const res = await callBriefings({ op: "list" });
-      if (res.error) throw new Error(res.error);
-      return { items: res.items ?? [], trash: res.trash ?? [], unread: res.unread ?? 0 };
-    },
-  });
-
-  const todosQuery = useQuery<TodosData>({
-    queryKey: todosQueryKey(host.id),
-    queryFn: async () => {
-      const res = await callTodos({ op: "list" });
-      if (res.error) throw new Error(res.error);
-      return todosDataFromList(res);
-    },
-  });
-
   // Order from the drop until the server confirms it, so the list never flashes back.
   const [localOrder, setLocalOrder] = useState<string[] | null>(null);
   const [drag, setDrag] = useState<{ id: string; from: number; to: number; ids: string[]; pitch: number } | null>(null);
@@ -679,12 +643,6 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     : localOrder
       ? orderBots(listedBots, localOrder)
       : listedBots;
-  const unreadBriefings = briefingsQuery.data?.unread ?? 0;
-  const openTodos = todosQuery.data?.todos ?? [];
-  const urgentTodos = countUrgentTodos(openTodos);
-  const hasOverdue = openTodos.some((todo) => classifyTodoDue(todo.due) === "overdue");
-  const briefingsActive = currentScreen?.screenId === BRIEFINGS_SCREEN_ID;
-  const todosActive = currentScreen?.screenId === TODOS_SCREEN_ID;
   const hoverMenu = !layout.compact && layout.platform === "web";
 
   // Stable callbacks keep memoized rows from re-rendering when the sidebar does.
@@ -915,27 +873,7 @@ export function BotsSidebar({ theme, host, layout, currentScreen, openScreen, op
     <>
       <SidebarLiveSync hostId={host.id} />
 
-      {/* Paseo's header group spaces its rows 2px apart; our two rows share one item, so repeat it. */}
-      <View style={{ gap: 2 }}>
-        <SidebarRow
-          id="briefings"
-          icon="Inbox"
-          label="Briefings"
-          active={briefingsActive}
-          onPress={() => openScreen({ screenId: BRIEFINGS_SCREEN_ID })}
-          trailing={<CountBadge theme={theme} count={unreadBriefings} tone="accent" />}
-        />
-        <SidebarRow
-          id="todos"
-          icon="ListChecks"
-          label="To-dos"
-          active={todosActive}
-          onPress={() => openScreen({ screenId: TODOS_SCREEN_ID })}
-          trailing={<CountBadge theme={theme} count={urgentTodos} tone={hasOverdue ? "danger" : "muted"} />}
-        />
-      </View>
-
-      <View style={{ marginTop: 4, paddingTop: 2, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+      <View>
         <View style={{ ...row, justifyContent: "space-between", marginHorizontal: SIDEBAR_ROW_INSET, minHeight: layout.compact ? 44 : 36, paddingLeft: 8, paddingRight: SIDEBAR_ACTION_INSET, marginBottom: 2 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>Bots</Text>
           <Pressable

@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { Platform, Pressable, Switch, TextInput, View, type TextInputProps } from "react-native";
+import { Pressable, TextInput, View, type TextInputProps } from "react-native";
 import {
   avatarPresetById,
   avatarSets,
@@ -63,10 +63,9 @@ export const errorMessages: Record<string, string> = {
 
 const settingRow = { ...row, minHeight: 44, paddingHorizontal: 14, gap: 12 };
 
-function Section({ theme, title, caption, children }: {
+function Section({ theme, title, children }: {
   theme: Theme;
   title?: string;
-  caption?: string;
   children: ReactNode;
 }) {
   return (
@@ -79,11 +78,6 @@ function Section({ theme, title, caption, children }: {
       <View style={{ borderRadius: 12, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
         {children}
       </View>
-      {caption && (
-        <View style={{ paddingHorizontal: 14 }}>
-          <Label theme={theme} size="caption" muted>{caption}</Label>
-        </View>
-      )}
     </View>
   );
 }
@@ -109,47 +103,6 @@ function SettingsField({ theme, label, ...props }: TextInputProps & {
         }}
       />
     </View>
-  );
-}
-
-function RolloverSwitch({ theme, value, disabled, onValueChange }: {
-  theme: Theme;
-  value: boolean;
-  disabled: boolean;
-  onValueChange(value: boolean): void;
-}) {
-  if (Platform.OS !== "ios") {
-    return (
-      <Switch
-        accessibilityLabel="Auto-rollover"
-        disabled={disabled}
-        value={value}
-        onValueChange={onValueChange}
-        trackColor={{ true: theme.colors.statusSuccess }}
-      />
-    );
-  }
-
-  return (
-    <Pressable
-      accessibilityLabel="Auto-rollover"
-      accessibilityRole="switch"
-      accessibilityState={{ checked: value, disabled }}
-      disabled={disabled}
-      onPress={() => onValueChange(!value)}
-      style={{ minHeight: 44, justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
-    >
-      <View style={{
-        width: 51,
-        height: 31,
-        borderRadius: 16,
-        padding: 2,
-        alignItems: value ? "flex-end" : "flex-start",
-        backgroundColor: value ? "#34C759" : theme.colors.surface2,
-      }}>
-        <View style={{ width: 27, height: 27, borderRadius: 14, backgroundColor: "#FFFFFF" }} />
-      </View>
-    </Pressable>
   );
 }
 
@@ -233,7 +186,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
   const [cwd, setCwd] = useState(bot?.cwd ?? DEFAULT_BOT_CWD);
   const [agentConfig, setAgentConfig] = useState<BotAgentConfig | null>(bot?.agentConfig ?? null);
   const [rolePrompt, setRolePrompt] = useState(bot?.rolePrompt ?? "");
-  const [rolloverEnabled, setRolloverEnabled] = useState(bot?.rollover?.enabled ?? false);
   const [openDropdown, setOpenDropdown] = useState<"provider" | "model" | "thinking" | "mode" | null>(null);
   // New bots start on the first character; a legacy bot without one keeps its old portrait until a character is picked.
   const [avatar, setAvatar] = useState<AvatarId | undefined>(bot ? bot.avatar : avatarSets[0].items[0].id);
@@ -293,9 +245,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
         cwd: trimmedCwd,
         agentConfig,
         rolePrompt: rolePrompt.trim() || null,
-        rollover: {
-          enabled: rolloverEnabled,
-        },
       };
       const res = bot
         ? await call({ op: "update", id: bot.id, profile })
@@ -566,13 +515,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
           maxLength={4000}
           style={{ paddingHorizontal: 14, paddingVertical: 12, minHeight: 64, fontSize: 14, color: theme.colors.foreground, textAlignVertical: "top" }}
         />
-      </Section>
-
-      <Section theme={theme} title="Session" caption="Start a fresh chat at the token threshold. Overflow recovery stays available when off.">
-        <View style={{ ...settingRow, justifyContent: "space-between" }}>
-          <Label theme={theme}>Auto-rollover</Label>
-          <RolloverSwitch theme={theme} value={rolloverEnabled} disabled={busy} onValueChange={setRolloverEnabled} />
-        </View>
       </Section>
 
       <StatusBanner theme={theme} text={error} />
