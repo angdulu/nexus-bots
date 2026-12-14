@@ -4,45 +4,14 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { Pressable, TextInput, View, type TextInputProps } from "react-native";
 import {
-  avatarPresetById,
-  avatarSets,
   buildDropdownChoices,
   DEFAULT_BOT_CWD,
-  defaultBotColor,
   botRpc,
-  type AvatarId,
-  type AvatarSetId,
   type Bot,
   type BotAgentConfig,
   type BotProfileInput,
 } from "../shared/bots";
-import { defaultAvatarColor } from "./avatar-svg";
-import { ActionBar, Button, Label, Portrait, StatusBanner, row, wrapRow, type Theme } from "./ui";
-
-const avatarSetLabels: Record<AvatarSetId, string> = {
-  bits: "Bits",
-  classics: "Classics",
-  helpers: "Helpers",
-  "bitty-bots": "Bitty Bots",
-  "pocket-curios": "Pocket Curios",
-  hermes: "Hermes",
-  shapes: "Shapes",
-  thanksgiving: "Thanksgiving",
-  christmas: "Christmas",
-};
-
-const swatchColors = [
-  defaultBotColor,
-  "#C8ADC4",
-  "#FBA414",
-  "#8ABCD1",
-  "#EC9BAD",
-  "#F0D695",
-  "#B2CF87",
-  "#2C9678",
-  "#144A74",
-  "#DAD4CB",
-] as const;
+import { ActionBar, Button, Label, StatusBanner, row, type Theme } from "./ui";
 
 export const errorMessages: Record<string, string> = {
   AGENT_UNAVAILABLE: "Active bot session is unavailable.",
@@ -187,13 +156,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
   const [agentConfig, setAgentConfig] = useState<BotAgentConfig | null>(bot?.agentConfig ?? null);
   const [rolePrompt, setRolePrompt] = useState(bot?.rolePrompt ?? "");
   const [openDropdown, setOpenDropdown] = useState<"provider" | "model" | "thinking" | "mode" | null>(null);
-  // New bots start on the first character; a legacy bot without one keeps its old portrait until a character is picked.
-  const [avatar, setAvatar] = useState<AvatarId | undefined>(bot ? bot.avatar : avatarSets[0].items[0].id);
-  const [avatarColor, setAvatarColor] = useState<string | undefined>(bot?.avatarColor);
-  const [activeSet, setActiveSet] = useState<AvatarSetId>(
-    (bot?.avatar && avatarPresetById.get(bot.avatar)?.set) || avatarSets[0].id,
-  );
-  const [editingAvatar, setEditingAvatar] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -230,7 +192,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
     ?? models.find((item) => item.isDefault)
     ?? models[0];
   const thinkingOptions = selectedModel?.thinkingOptions ?? [];
-  const selectedAvatar = avatar ? avatarPresetById.get(avatar) : undefined;
 
   async function save() {
     if (!name.trim()) return setError("Name is required.");
@@ -240,8 +201,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
     try {
       const profile: BotProfileInput = {
         name: name.trim(),
-        avatar: avatar ?? null,
-        avatarColor: avatarColor ?? null,
         cwd: trimmedCwd,
         agentConfig,
         rolePrompt: rolePrompt.trim() || null,
@@ -311,108 +270,6 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
     <View style={{ gap: compact ? 16 : 20 }}>
       <Section theme={theme}>
         <SettingsField theme={theme} label="Name" placeholder="Bot name" value={name} onChangeText={setName} editable={!busy} maxLength={80} />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Avatar"
-          accessibilityValue={{ text: selectedAvatar?.label ?? "Original" }}
-          accessibilityState={{ expanded: editingAvatar }}
-          disabled={busy}
-          onPress={() => setEditingAvatar((open) => !open)}
-          style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => ({
-            ...settingRow,
-            backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
-          })}
-        >
-          <View style={{ flex: 1 }}>
-            <Label theme={theme}>Avatar</Label>
-          </View>
-          <Label theme={theme} size="caption" muted>{selectedAvatar?.label ?? "Original"}</Label>
-          <Portrait
-            pet={{
-              portrait: bot?.portrait ?? "bean", color: bot?.color ?? defaultBotColor, avatar, avatarColor,
-              look: editingAvatar ? undefined : bot?.look,
-            }}
-            size={28}
-          />
-          <Icon name={editingAvatar ? "ChevronUp" : "ChevronDown"} size={14} color={theme.colors.foregroundMuted} />
-        </Pressable>
-        {editingAvatar && (
-          <View style={{ gap: 12, paddingHorizontal: 14, paddingBottom: 12 }}>
-            <View style={{ ...wrapRow, gap: 2 }}>
-              {[undefined, ...swatchColors].map((swatch) => {
-                const selected = swatch === undefined ? avatarColor === undefined : avatarColor?.toUpperCase() === swatch.toUpperCase();
-                const fill = swatch ?? (avatar ? defaultAvatarColor(avatar) : theme.colors.surface2);
-                return (
-                  <Pressable
-                    key={swatch ?? "original"}
-                    accessibilityRole="button"
-                    accessibilityLabel={swatch ? `Avatar color ${swatch}` : "Original avatar color"}
-                    accessibilityState={{ selected, disabled: busy || !avatar }}
-                    disabled={busy || !avatar}
-                    onPress={() => setAvatarColor(swatch)}
-                    style={{ width: 40, height: 40, alignItems: "center", justifyContent: "center", opacity: avatar ? 1 : 0.4 }}
-                  >
-                    <View style={{
-                      width: 26, height: 26, borderRadius: 13, borderWidth: 2,
-                      borderColor: selected ? theme.colors.foreground : "transparent",
-                      backgroundColor: fill, alignItems: "center", justifyContent: "center",
-                    }}>
-                      {swatch === undefined && <Icon name="RotateCcw" size={12} color={theme.colors.foreground} />}
-                    </View>
-                  </Pressable>
-                );
-              })}
-            </View>
-            <View style={{ ...wrapRow, gap: 4 }}>
-              {avatarSets.map((set) => {
-                const selected = activeSet === set.id;
-                return (
-                  <Pressable
-                    key={set.id}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
-                    disabled={busy}
-                    onPress={() => setActiveSet(set.id)}
-                    style={{
-                      minHeight: compact ? 44 : 32,
-                      paddingHorizontal: 10,
-                      borderRadius: 8,
-                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Label theme={theme} size="caption" strong={selected} muted={!selected}>{avatarSetLabels[set.id]}</Label>
-                  </Pressable>
-                );
-              })}
-            </View>
-            <View style={{ ...wrapRow, gap: 4 }}>
-              {(avatarSets.find((set) => set.id === activeSet) ?? avatarSets[0]).items.map((item) => {
-                const selected = avatar === item.id;
-                return (
-                  <Pressable
-                    key={item.id}
-                    accessibilityRole="button"
-                    accessibilityLabel={item.label}
-                    accessibilityState={{ selected }}
-                    disabled={busy}
-                    onPress={() => setAvatar(item.id)}
-                    style={{
-                      width: 52, height: 52, borderRadius: 8,
-                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                      alignItems: "center", justifyContent: "center",
-                    }}
-                  >
-                    <Portrait pet={{ portrait: "bean", color: defaultBotColor, avatar: item.id, avatarColor }} size={40} />
-                    {selected && <View style={{ position: "absolute", top: 3, right: 3 }}>
-                      <Icon name="Check" size={13} color={theme.colors.accent} />
-                    </View>}
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        )}
       </Section>
 
       <Section theme={theme} title="Agent">
