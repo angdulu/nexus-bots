@@ -30,6 +30,11 @@ test("inbox store appends atomically, caps at 200 newest items, and prunes items
     const oldItem = await store.append({ title: "old briefing", body: "aged out", channel: " #Claude " });
     assert.equal(oldItem.channel, "claude");
     assert.equal(oldItem.read, false);
+    assert.equal(oldItem.author, undefined);
+    const authored = await store.append({ title: "Flights", body: "Found three", author: " Opus " });
+    assert.equal(authored.author, "opus");
+    assert.equal((await createInboxStore(dir, { now: () => clock }).list()).items
+      .find((item) => item.id === authored.id).author, "opus");
 
     // Advance 61 days so oldItem is older than INBOX_MAX_AGE_DAYS (60 days).
     clock += (INBOX_MAX_AGE_DAYS + 1) * DAY_MS;

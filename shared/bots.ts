@@ -353,6 +353,8 @@ export const notifyRpc = defineRpc({
     key: z.string().min(1).max(200).optional(),
     // Optional bot slug or name. The channel key is retained for existing notification callers.
     channel: botTargetInput.optional(),
+    // Optional bot slug or name shown as the author. Set only for an explicit bot post.
+    author: botTargetInput.optional(),
   }),
   output: z.object({
     status: z.enum(["sent", "deduplicated", "rate_limited"]).optional(),

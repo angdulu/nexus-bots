@@ -15,6 +15,8 @@ export const briefingSchema = z.object({
   title: z.string().min(1).max(120),
   body: z.string().max(20000),
   channel: storedChannelName.optional(),
+  /** Bot slug or name, only when the caller states who wrote it. Routine alerts have none. */
+  author: storedChannelName.optional(),
   read: z.boolean(),
   deletedAt: z.string().min(1).max(64).nullable().optional(),
 });

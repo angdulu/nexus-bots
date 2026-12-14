@@ -17,6 +17,7 @@ export type BriefingAppendInput = {
   title: string;
   body: string;
   channel?: string;
+  author?: string;
 };
 
 function createSerialQueue() {
@@ -111,6 +112,7 @@ export function createInboxStore(root: string, options?: { now?: () => number })
         return [];
       }
       const channel = typeof entry.channel === "string" ? normalizeBotTarget(entry.channel) : "";
+      const author = typeof entry.author === "string" ? normalizeBotTarget(entry.author).slice(0, 100) : "";
       const deletedAt = typeof entry.deletedAt === "string" && !Number.isNaN(Date.parse(entry.deletedAt))
         ? entry.deletedAt
         : undefined;
@@ -120,6 +122,7 @@ export function createInboxStore(root: string, options?: { now?: () => number })
         title: entry.title.trim(),
         body: entry.body,
         ...(channel ? { channel } : {}),
+        ...(author ? { author } : {}),
         read: Boolean(entry.read),
         ...(deletedAt ? { deletedAt } : {}),
       }];
@@ -141,12 +144,14 @@ export function createInboxStore(root: string, options?: { now?: () => number })
     append: (input: BriefingAppendInput) => serialized(async () => {
       const nowMs = now();
       const channel = input.channel ? normalizeBotTarget(input.channel) : "";
+      const author = input.author ? normalizeBotTarget(input.author).slice(0, 100) : "";
       const item: Briefing = {
         id: randomUUID(),
         ts: new Date(nowMs).toISOString(),
         title: input.title.trim(),
         body: input.body,
         ...(channel ? { channel } : {}),
+        ...(author ? { author } : {}),
         read: false,
       };
       const all = prune([item, ...(await read())], nowMs);

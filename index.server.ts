@@ -534,6 +534,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         title: input.title,
         body: input.body,
         channel: input.channel,
+        author: input.author,
       });
       itemId = item.id;
       notifyBriefings();
