@@ -189,9 +189,11 @@ export async function resolveNativeAgentConfig(
   bot: Pick<StoredBot, "agentConfig">,
   cwd: string,
   inheritedConfig?: BotAgentConfig | null,
+  /** New personal chats: a profile that names a model is the default over the inherited config. */
+  preferSaved = false,
 ): Promise<ResolvedBotConfig> {
   const providers = paseo.providers as ProviderCatalog;
-  const useSaved = bot.agentConfig?.useForRollover === true;
+  const useSaved = bot.agentConfig?.useForRollover === true || (preferSaved && Boolean(bot.agentConfig?.model));
   const primary = useSaved ? bot.agentConfig : inheritedConfig;
   const fallback = useSaved ? inheritedConfig : bot.agentConfig;
   if (primary) {
@@ -225,7 +227,7 @@ export async function createNativeBotAgent(
 }> {
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
   const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
-  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.inheritedConfig);
+  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.inheritedConfig, Boolean(options.chat));
   const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
   const handle = await workspace.agents.create({
     ...(options.agentId ? { agentId: options.agentId } : {}),

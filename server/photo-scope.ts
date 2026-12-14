@@ -17,6 +17,8 @@ export type PhotoScopeRequest = {
   botId: string;
   messageId?: string;
   workerId?: string;
+  /** A personal chat of the bot; absent means the canonical chat. */
+  chatId?: string;
   upload?: PhotoUpload;
   file?: string;
 };
@@ -26,6 +28,11 @@ export type PhotoScopeDeps = {
   bot(botId: string): Promise<{ id: string; agentId?: string | null } | undefined>;
   /** The bot that owns a worker by the plugin's own record, if any. */
   workerOwner(workerId: string): Promise<string | undefined>;
+  /**
+   * The agent of the bot's own ready personal chat, or undefined when the chat is missing, belongs
+   * to another bot, is not ready, or is bound to the canonical agent.
+   */
+  chatAgent(botId: string, chatId: string): Promise<string | undefined>;
   /** The worker's parent agent as Paseo reports it, if any. */
   parentAgent(agentId: string): Promise<string | null>;
   /** The agent's latest timeline entries, at most `limit`. */
@@ -41,25 +48,30 @@ const same = (a: string | undefined, b: string) => typeof a === "string" && a.to
  * references only say what to look for: the upload must be in the plugin's own send receipt for
  * that message, or in that exact message of the agent's timeline, and a tool photo must be in
  * the agent's timeline. A request without a message (older apps) is never served: the preview
- * stands in.
+ * stands in. With a chat ID only that personal chat's timeline (or a worker it owns) counts.
  */
 export async function photoBelongs(deps: PhotoScopeDeps, request: PhotoScopeRequest): Promise<boolean> {
-  const { botId, messageId, workerId, upload, file } = request;
+  const { botId, messageId, workerId, chatId, upload, file } = request;
   if (!messageId || Boolean(upload) === Boolean(file)) return false;
   const bot = await deps.bot(botId).catch(() => undefined);
   if (!bot || bot.id !== botId) return false;
 
   let agentId: string | null | undefined = bot.agentId;
+  if (chatId) {
+    agentId = await deps.chatAgent(bot.id, chatId).catch(() => undefined);
+    if (!agentId || agentId === bot.agentId) return false;
+  }
   if (workerId) {
+    if (workerId === bot.agentId || workerId === agentId) return false;
     const owner = await deps.workerOwner(workerId).catch(() => undefined);
     if (owner !== undefined) {
       if (owner !== bot.id) return false;
     } else {
       const parent = await deps.parentAgent(workerId).catch(() => null);
-      if (!parent || !bot.agentId || parent !== bot.agentId) return false;
+      if (!parent || !agentId || parent !== agentId) return false;
     }
     agentId = workerId;
-  } else if (upload && await deps.sentUpload(bot.id, messageId, upload).catch(() => false)) {
+  } else if (!chatId && upload && await deps.sentUpload(bot.id, messageId, upload).catch(() => false)) {
     return true;
   }
   if (!agentId) return false;

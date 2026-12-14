@@ -196,6 +196,10 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /\.archive\s*\(/,
   ];
 
+  // Only live-config may change a live agent's model or thinking (never its provider).
+  const liveConfigModule = "server/live-config.ts";
+  const liveConfigOnlyCalls = [/\bapplyAgentConfig\s*\(/, /\bsetAgentModel\s*\(/, /\bsetAgentThinkingOption\s*\(/, /\bsetAgentMode\s*\(/];
+
   // Only rollover may send agent prompts. Push notifications remain allowed elsewhere.
   const rolloverOnlyCalls = [
     /(?<!notifications)\.send\s*\(/,
@@ -221,6 +225,13 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
       for (const pattern of nativeOnlyMutations) {
         assert.equal(pattern.test(content), false, `${rel} must not mutate Paseo (${pattern}); only ${nativeLifecycleModule} may`);
       }
+    }
+    if (rel !== liveConfigModule) {
+      for (const pattern of liveConfigOnlyCalls) {
+        assert.equal(pattern.test(content), false, `${rel} must not call ${pattern}; only ${liveConfigModule} may`);
+      }
+    } else {
+      assert.equal(/\bsetAgentMode\s*\(|modeId\s*:/.test(content), false, `${rel} must never change an agent's mode live`);
     }
     if (rel !== rolloverModule) {
       for (const pattern of rolloverOnlyCalls) {

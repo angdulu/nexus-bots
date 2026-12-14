@@ -13,9 +13,13 @@ const sonnet = { id: "22222222-2222-4222-8222-222222222222", agentId: "agt_sonne
 const upload = { id: "upload_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", fileName: "Cat.jpg", mimeType: "image/jpeg", size: 10 };
 const file = "a".repeat(64) + ".png";
 
-function deps({ timelines = {}, owners = {}, parents = {}, receipts = [], limits = [] } = {}) {
+const CHAT_O = "33333333-3333-4333-8333-333333333333";
+const CHAT_S = "44444444-4444-4444-8444-444444444444";
+
+function deps({ timelines = {}, owners = {}, parents = {}, receipts = [], limits = [], chats = {} } = {}) {
   return {
     bot: async (id) => [opus, sonnet].find((bot) => bot.id === id),
+    chatAgent: async (botId, chatId) => chats[`${botId}:${chatId}`],
     workerOwner: async (id) => owners[id],
     parentAgent: async (id) => parents[id] ?? null,
     timeline: async (id, limit) => { limits.push(limit); return timelines[id] ?? []; },
@@ -73,6 +77,40 @@ test("worker photos need a worker the bot owns and the photo in that worker's ti
   assert.equal(await photoBelongs(pasted, { botId: opus.id, messageId: "seq-1", file }), false);
 });
 
+test("a chat ID scopes the lookup to that personal chat of the bot and workers it started", async () => {
+  const chats = { [`${opus.id}:${CHAT_O}`]: "agt_opus_chat", [`${sonnet.id}:${CHAT_S}`]: "agt_sonnet_chat" };
+  const timelines = {
+    agt_opus_chat: [userMessage("c1", [{ id: upload.id, fileName: upload.fileName }]), toolPhoto(file)],
+    agt_opus: [userMessage("m1", [{ id: upload.id, fileName: upload.fileName }])],
+    agt_chat_worker: [toolPhoto(file)],
+  };
+  const receipts = [{ botId: opus.id, messageId: "c1", id: upload.id, fileName: upload.fileName }];
+  const scoped = deps({ timelines, chats, receipts, parents: { agt_chat_worker: "agt_opus_chat" } });
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, chatId: CHAT_O, messageId: "c1", upload }), true);
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, chatId: CHAT_O, messageId: "seq-2", file }), true);
+  // The canonical chat's photo is not in the personal chat, and a canonical receipt does not count.
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, chatId: CHAT_O, messageId: "m1", upload }), false);
+  const canonicalReceipt = deps({ chats, receipts: [{ botId: opus.id, messageId: "m1", id: upload.id, fileName: upload.fileName }] });
+  assert.equal(await photoBelongs(canonicalReceipt, { botId: opus.id, chatId: CHAT_O, messageId: "m1", upload }), false);
+  // Another bot's chat, an unknown chat, and the personal chat's photo asked for as canonical.
+  assert.equal(await photoBelongs(scoped, { botId: sonnet.id, chatId: CHAT_O, messageId: "c1", upload }), false);
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, chatId: CHAT_S, messageId: "c1", upload }), false);
+  assert.equal(await photoBelongs(deps({ timelines }), { botId: opus.id, messageId: "seq-2", file }), false);
+  // A worker the chat started (by Paseo's parent label) only with that chat ID.
+  assert.equal(await photoBelongs(scoped,
+    { botId: opus.id, chatId: CHAT_O, messageId: "seq-1", workerId: "agt_chat_worker", file }), true);
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, messageId: "seq-1", workerId: "agt_chat_worker", file }), false);
+  // A record for another bot still wins, and the chat or canonical agent is never a "worker".
+  const contested = deps({ timelines, chats, owners: { agt_chat_worker: sonnet.id }, parents: { agt_chat_worker: "agt_opus_chat" } });
+  assert.equal(await photoBelongs(contested,
+    { botId: opus.id, chatId: CHAT_O, messageId: "seq-1", workerId: "agt_chat_worker", file }), false);
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, chatId: CHAT_O, messageId: "seq-1", workerId: "agt_opus_chat", file }), false);
+  assert.equal(await photoBelongs(scoped, { botId: opus.id, chatId: CHAT_O, messageId: "seq-1", workerId: "agt_opus", file }), false);
+  // A chat bound to the canonical agent is refused.
+  const hijacked = deps({ timelines: { agt_opus: [toolPhoto(file)] }, chats: { [`${opus.id}:${CHAT_O}`]: "agt_opus" } });
+  assert.equal(await photoBelongs(hijacked, { botId: opus.id, chatId: CHAT_O, messageId: "seq-1", file }), false);
+});
+
 test("verification reads a bounded tail of one timeline", async () => {
   const limits = [];
   const old = toolPhoto(file);
@@ -98,10 +136,21 @@ test("photo-original serves only scoped originals and fails safe otherwise", asy
     { ...opus, slug: "opus", name: "Opus", workspaceId: "wks_1" },
     { ...sonnet, slug: "sonnet", name: "Sonnet", workspaceId: "wks_2" },
   ]));
+  const chatRecord = (chatId, botId, agentId, state = "ready") =>
+    ({ chatId, botId, agentId, workspaceId: "wks_1", title: "Chat", state, createdAt: 1, updatedAt: 1 });
+  const CHAT_PENDING = "55555555-5555-4555-8555-555555555555";
+  await writeFile(join(dir, "chats.json"), JSON.stringify({ version: 1, chats: [
+    chatRecord(CHAT_O, opus.id, "agt_opus_chat"),
+    chatRecord(CHAT_S, sonnet.id, "agt_sonnet_chat"),
+    chatRecord(CHAT_PENDING, opus.id, "agt_opus_pending", "pending"),
+  ] }));
   const service = createBotService(Promise.resolve(dir), { photoUploadsDir: uploads, photoAttachmentsDir: attachments });
   t.after(async () => { service.dispose(); await rm(dir, { recursive: true, force: true }); });
   const timelines = {
     agt_opus: [userMessage("mac-1", [{ id: sent.id, fileName: sent.fileName }]), toolPhoto(digest + ".jpg")],
+    agt_opus_chat: [userMessage("chat-1", [{ id: sent.id, fileName: sent.fileName }])],
+    agt_sonnet_chat: [userMessage("chat-1", [{ id: sent.id, fileName: sent.fileName }])],
+    agt_opus_pending: [userMessage("chat-1", [{ id: sent.id, fileName: sent.fileName }])],
   };
   const paseo = { agents: { ref(id) {
     return {
@@ -114,7 +163,15 @@ test("photo-original serves only scoped originals and fails safe otherwise", asy
   assert.ok(Buffer.from(mac.photo.data, "base64").equals(bytes));
   const tool = await service.handlePhotoOriginal({ id: opus.id, messageId: "seq-9", file: digest + ".jpg" }, paseo);
   assert.equal(tool.photo.id, digest);
+  const chat = await service.handlePhotoOriginal({ id: opus.id, chatId: CHAT_O, messageId: "chat-1", upload: sent }, paseo);
+  assert.ok(Buffer.from(chat.photo.data, "base64").equals(bytes));
   for (const input of [
+    { id: opus.id, messageId: "chat-1", upload: sent },
+    { id: opus.id, chatId: CHAT_O, messageId: "mac-1", upload: sent },
+    { id: opus.id, chatId: CHAT_S, messageId: "chat-1", upload: sent },
+    { id: sonnet.id, chatId: CHAT_O, messageId: "chat-1", upload: sent },
+    { id: opus.id, chatId: CHAT_PENDING, messageId: "chat-1", upload: sent },
+    { id: opus.id, chatId: "66666666-6666-4666-8666-666666666666", messageId: "chat-1", upload: sent },
     { id: sonnet.id, messageId: "mac-1", upload: sent },
     { id: opus.id, messageId: "other", upload: sent },
     { id: opus.id, upload: sent },
