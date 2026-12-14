@@ -277,7 +277,7 @@ test("persistent bot worker ownership survives rollover for both active and fini
   let service = makeService();
   t.after(() => service.dispose());
 
-  const botA = (await service.handleRpc({ op: "create", profile: { name: "Sol", cwd: cwdDir, agentConfig: { provider: "codex" } } }, paseo)).bot;
+  const botA = (await service.handleRpc({ op: "create", profile: { rollover: { enabled: true }, name: "Sol", cwd: cwdDir, agentConfig: { provider: "codex" } } }, paseo)).bot;
   const botB = (await service.handleRpc({ op: "create", profile: { name: "Opus", cwd: cwdDir, agentConfig: { provider: "claude" } } }, paseo)).bot;
   const openA = await service.handleRpc({ op: "open", id: botA.id }, paseo);
   const openB = await service.handleRpc({ op: "open", id: botB.id }, paseo);

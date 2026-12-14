@@ -1620,7 +1620,8 @@ export function createRolloverController(deps: {
     const store = await deps.storeReady;
     const bot = await store.findByAgentId(event.agent.id);
     if (!bot) return;
-    if (bot.rollover?.enabled === false) return;
+    // Only threshold-based rotation is optional. Failed turns still need overflow recovery.
+    if (event.outcome.kind === "completed" && !bot.rollover?.enabled) return;
     if (rollingOver.has(bot.id)) return;
     if (isInCooldown(bot.id)) return;
 

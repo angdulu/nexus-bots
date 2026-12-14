@@ -46,7 +46,7 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     assert.equal(initial[0].agentId, null);
     assert.equal(initial[0].workspaceId, null);
     assert.equal(initial[0].memoryFile, "opus.md");
-    assert.deepEqual(initial[0].rollover, { enabled: true, lastRolledOverAt: null });
+    assert.deepEqual(initial[0].rollover, { enabled: false, lastRolledOverAt: null });
 
     assert.equal(initial[1].id, "aba45d25-6cbe-4b61-8f30-57656f065b5d");
     assert.equal(initial[1].slug, "neon");

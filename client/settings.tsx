@@ -233,7 +233,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
   const [cwd, setCwd] = useState(bot?.cwd ?? DEFAULT_BOT_CWD);
   const [agentConfig, setAgentConfig] = useState<BotAgentConfig | null>(bot?.agentConfig ?? null);
   const [rolePrompt, setRolePrompt] = useState(bot?.rolePrompt ?? "");
-  const [rolloverEnabled, setRolloverEnabled] = useState(bot?.rollover?.enabled ?? true);
+  const [rolloverEnabled, setRolloverEnabled] = useState(bot?.rollover?.enabled ?? false);
   const [openDropdown, setOpenDropdown] = useState<"provider" | "model" | "thinking" | "mode" | null>(null);
   // New bots start on the first character; a legacy bot without one keeps its old portrait until a character is picked.
   const [avatar, setAvatar] = useState<AvatarId | undefined>(bot ? bot.avatar : avatarSets[0].items[0].id);
@@ -568,7 +568,7 @@ export function BotSettings({ theme, compact, hostId, bot, onSaved, onClose }: {
         />
       </Section>
 
-      <Section theme={theme} title="Session" caption="Saves memory and starts a fresh chat near the context limit.">
+      <Section theme={theme} title="Session" caption="Start a fresh chat at the token threshold. Manual rollover and overflow recovery stay available when off.">
         <View style={{ ...settingRow, justifyContent: "space-between" }}>
           <Label theme={theme}>Auto-rollover</Label>
           <RolloverSwitch theme={theme} value={rolloverEnabled} disabled={busy} onValueChange={setRolloverEnabled} />

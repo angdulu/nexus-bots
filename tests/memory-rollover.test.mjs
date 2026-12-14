@@ -630,7 +630,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
+      profile: { rollover: { enabled: true }, name: "Atlas", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
     }, paseo)).bot;
     const opened = await service.handleRpc({ op: "open", id: bot.id }, paseo);
     const oldAgentId = opened.agent.id;
@@ -736,7 +736,7 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", cwd: cwdDir },
+      profile: { rollover: { enabled: true }, name: "Atlas", cwd: cwdDir },
     }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
@@ -841,7 +841,7 @@ test("rollover error handling: quota error aborts without archiving & sets coold
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "Atlas", cwd: cwdDir },
+      profile: { rollover: { enabled: true }, name: "Atlas", cwd: cwdDir },
     }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
@@ -988,7 +988,7 @@ test("manual rollover requires wrap-up; legacy linked chats remain excluded from
   try {
     const opus = (await service.handleRpc({
       op: "create",
-      profile: { name: "Opus", cwd: cwdDir },
+      profile: { rollover: { enabled: true }, name: "Opus", cwd: cwdDir },
     }, paseo)).bot;
 
     const legacyAgent = state.agents.find((agent) => agent.id === "agt_opus_discord");
@@ -1150,7 +1150,7 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
     }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
-    oldAgent.lastUsage = { contextWindowUsedTokens: 170_000, contextWindowMaxTokens: 200_000 };
+    oldAgent.lastUsage = { contextWindowUsedTokens: 235_000, contextWindowMaxTokens: 1_000_000 };
 
     const turnEvent = {
       agent: { id: oldAgentId, workspaceId: oldAgent.workspaceId, parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
@@ -1164,6 +1164,7 @@ test("rollover edge cases: rollover.enabled=false skips auto-rollover; permissio
     assert.equal(state.runCalls.length, 0);
 
     // 2. Enable auto-rollover -> permission status during wrap-up aborts without archiving & sets cooldown
+    oldAgent.lastUsage = { contextWindowUsedTokens: 170_000, contextWindowMaxTokens: 200_000 };
     await service.handleRpc({ op: "update", id: bot.id, profile: { rollover: { enabled: true } } }, paseo);
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(80);
@@ -1382,6 +1383,7 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
       op: "create",
       profile: { name: "RollTest", cwd: cwdDir },
     }, paseo)).bot;
+    assert.equal(bot.rollover.enabled, false);
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);
     const overflow = { kind: "failed", error: { message: "context window exceeded" } };
@@ -1451,7 +1453,7 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { name: "CeilingTest", cwd: cwdDir },
+      profile: { rollover: { enabled: true }, name: "CeilingTest", cwd: cwdDir },
     }, paseo)).bot;
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);

@@ -71,11 +71,11 @@ function sanitizeRollover(raw: unknown): BotRollover {
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     return {
-      enabled: typeof obj.enabled === "boolean" ? obj.enabled : true,
+      enabled: typeof obj.enabled === "boolean" ? obj.enabled : false,
       lastRolledOverAt: typeof obj.lastRolledOverAt === "string" ? obj.lastRolledOverAt : null,
     };
   }
-  return { enabled: true, lastRolledOverAt: null };
+  return { enabled: false, lastRolledOverAt: null };
 }
 
 function allocateUniqueSlug(baseRaw: string, id: string, used: Set<string>): string {
@@ -452,7 +452,7 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
       if (binding.agentId !== undefined) bot.agentId = binding.agentId;
       if (binding.lastRolledOverAt !== undefined) {
         bot.rollover = sanitizeRollover({
-          enabled: bot.rollover?.enabled ?? true,
+          enabled: bot.rollover?.enabled ?? false,
           lastRolledOverAt: binding.lastRolledOverAt,
         });
       }
