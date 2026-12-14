@@ -77,6 +77,12 @@ All writes use atomic `<file>.tmp` + `rename()`. Neither `nexus-bots` nor nightl
 
 > **Operational note:** Because `nexus-bots` registers `agent.open.before`, running `paseo plugin reload nexus-bots` causes Paseo to reopen idle agents before their next prompt (running turns are not interrupted).
 
+### Messaging after rollover
+
+Native bots use `send_to_bot` with a bot name or slug. The tool resolves the current binding under the same per-bot lock as rollover and queues a prompt with sender attribution. Paseo's plugin SDK exposes neither the MCP finish subscription nor a blocking prompt hook.
+
+For legacy sends to a previous session, `agent.turn.before` is the first turn notification. Paseo has already started the turn. The guard reads the prompt text for that turn from the timeline, forwards it with a durable delivery receipt, and archives the previous session to interrupt its turn. `agent.turn.after` retries when the timeline or delivery was unavailable at turn start. The original session can run or even finish before the guard archives it. Archive waits if there are pending prompts and skips sessions with attached workers because Paseo can archive them along with their parent. A prompt must be visible on the timeline with a matching turn ID to be redirected.
+
 ## 5. Rollover Watcher (`agent.turn.after`)
 
 ### Context thresholds

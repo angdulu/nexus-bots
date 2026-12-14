@@ -57,6 +57,7 @@ function createRolloverMockPaseo({
   queues = {},
   runBehavior,
   onAgentCreate,
+  onReload,
   onSend,
   modelsByProvider,
   withdrawLegacyQueue = false,
@@ -186,6 +187,7 @@ function createRolloverMockPaseo({
         state.reloadCalls.push(id);
         const cur = state.agents.find((a) => a.id === id);
         if (cur) cur.archivedAt = null;
+        await onReload?.(cur);
         return cur ? { agent: structuredClone(cur), project: null } : null;
       },
       async send(prompt, opts) {
@@ -547,7 +549,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
       mcpServers: {},
     });
     assert.ok(openTarget);
-    const [tool] = openTarget.tools;
+    const tool = openTarget.tools.find((tool) => tool.name === "decision_inbox");
     assert.equal(tool.name, "decision_inbox");
     assert.ok(tool.description.includes(nativeBot.id));
     const input = { op: "post", botId: nativeBot.id, title: "Decision fixture", body: "What should happen next?", status: "blocked" };
@@ -1776,4 +1778,139 @@ test("startup recovers a missed worker finish and retries a lost acknowledgement
   await service.recoverRollover(paseo);
   await service.handleAgentTurnAfter(finish, paseo);
   assert.equal(calls.length, 2);
+});
+
+
+test("stale bot turns forward once and archive the previous session without changing the binding", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "nexus-stale-turn-"));
+  const botsDir = join(dir, "bots");
+  const service = createBotService(Promise.resolve(dir), { botsDir, legacyPetsFile: null });
+  t.after(async () => {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const { paseo, state } = createRolloverMockPaseo();
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Opus", cwd: dir } }, paseo);
+  const store = createBotStore(botsDir);
+  await store.bind(bot.id, { agentId: "bound", workspaceId: "bots-workspace" });
+  const turnId = "revived-turn";
+  const native = {
+    workspaceId: "bots-workspace",
+    labels: { source: "paseo-bots", [BOT_ID_LABEL_KEY]: bot.id },
+    metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+    background: false,
+    status: "running",
+  };
+  const addAgent = (id, extra = {}) => {
+    const agent = { ...native, id, ...extra };
+    state.agents.push(agent);
+    state.timelines[id] = [
+      { seqStart: 1, turnId: "previous-turn", item: { type: "user_message", text: "Old message" } },
+      { seqStart: 2, turnId, item: { type: "tool_call", callId: "paseo-agent-message:message-1",
+        agentMessage: { event: "message", text: "Peer prompt", sender: { id: "neon", title: "Neon", serverId: "remote" } } } },
+      { seqStart: 3, turnId, item: { type: "user_message", text: "User prompt", clientMessageId: "message-2" } },
+    ];
+    return agent;
+  };
+  const recovery = createRolloverStore(Promise.resolve(dir));
+  await recovery.set("deferred", { kind: "archive", botId: bot.id, createdAt: Date.now(), waitForQueue: true });
+  await recovery.set("detached", { kind: "child", botId: bot.id, createdAt: Date.now(), parentAgentId: "previous", turnId });
+  const excluded = [
+    addAgent("bound"),
+    addAgent("child", { parentAgentId: "a-parent" }),
+    addAgent("child-label", { labels: { ...native.labels, "paseo.parent-agent-id": "a-parent" } }),
+    addAgent("job", { labels: { ...native.labels, "nexus-job": "nightly" } }),
+    addAgent("scheduled", { labels: { ...native.labels, "paseo.schedule-id": "schedule" } }),
+    addAgent("background", { background: true }),
+    addAgent("deferred"),
+    addAgent("detached"),
+  ];
+  for (const agent of excluded) await service.handleStaleBotTurn({ agent, turnId }, paseo);
+  assert.deepEqual(state.sendCalls, []);
+  assert.deepEqual(state.archivedAgents, []);
+
+  const stale = addAgent("previous");
+  const before = { agent: stale, turnId };
+  await Promise.all([service.handleStaleBotTurn(before, paseo), service.handleStaleBotTurn(before, paseo)]);
+  await service.handleAgentTurnAfter({ ...before, outcome: { kind: "canceled", reason: "archived" } }, paseo);
+  assert.deepEqual(state.archivedAgents, ["previous"]);
+  assert.deepEqual(state.sendCalls.map(({ agentId, prompt, opts }) => [agentId, prompt, opts.sourceAgentId, opts.sourceAgentServerId]), [
+    ["bound", "[Redirected from the previous session · sent by Neon]\nPeer prompt", "neon", "remote"],
+    ["bound", "[Redirected from the previous session]\nUser prompt", undefined, undefined],
+  ]);
+  assert.ok(state.sendCalls.every(({ opts }) => opts.activeTurnBehavior === "queue"));
+  assert.equal((await store.get(bot.id)).agentId, "bound");
+
+  // A repeat notification after a process restart and a new binding must not resend either prompt.
+  stale.archivedAt = null;
+  await store.bind(bot.id, { agentId: "latest" });
+  const restarted = createBotService(Promise.resolve(dir), { botsDir, legacyPetsFile: null });
+  t.after(() => restarted.dispose());
+  await restarted.handleStaleBotTurn(before, paseo);
+  assert.equal(state.sendCalls.length, 2);
+  assert.deepEqual(state.archivedAgents, ["previous", "previous"]);
+
+  const withWorker = addAgent("previous-with-worker");
+  addAgent("attached-worker", { parentAgentId: withWorker.id });
+  await restarted.handleStaleBotTurn({ agent: withWorker, turnId }, paseo);
+  assert.equal(state.sendCalls.at(-1).agentId, "latest");
+  assert.deepEqual(state.archivedAgents, ["previous", "previous"]);
+  assert.deepEqual(state.detachedAgents, []);
+});
+
+test("send_to_bot resolves names and slugs after rollover, and the guard leaves restore and rollover alone", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "nexus-bot-messaging-"));
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "nexus-bot-cwd-")));
+  const botsDir = join(dir, "bots");
+  const service = createBotService(Promise.resolve(dir), { botsDir, legacyPetsFile: null });
+  t.after(async () => {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  const { paseo, state } = createRolloverMockPaseo({
+    async onReload(agent) {
+      await service.handleStaleBotTurn({ agent, turnId: "restore" }, paseo);
+    },
+    async onAgentCreate(agent) {
+      if (state.createdAgents.length !== 2) return;
+      state.timelines[agent.id] = [
+        { seqStart: 1, turnId: "rollover", item: { type: "user_message", text: "Not a stale turn" } },
+      ];
+      await service.handleStaleBotTurn({ agent, turnId: "rollover" }, paseo);
+    },
+  });
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Ops Lead", cwd } }, paseo);
+  const { agent: opened } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  const original = state.agents.find(({ id }) => id === opened.id);
+  original.archivedAt = new Date().toISOString();
+  state.timelines[opened.id] = [
+    { seqStart: 1, turnId: "restore", item: { type: "user_message", text: "Reopened" } },
+  ];
+  const restored = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  assert.equal(restored.agent.id, opened.id);
+  assert.deepEqual(state.reloadCalls, [opened.id]);
+  assert.deepEqual(state.archivedAgents, []);
+  assert.deepEqual(state.sendCalls, []);
+
+  const launch = await service.handleAgentOpenBefore({
+    agentId: original.id, purpose: "interactive", background: false,
+    metadata: original.metadata, labels: original.labels, tools: [],
+  });
+  const tool = launch.tools.find(({ name }) => name === "send_to_bot");
+  assert.match(launch.appendSystemPrompt[0], /To message another bot, use `send_to_bot` with its name/);
+  const context = { paseo, agent: { id: "sender" } };
+  assert.equal((await tool.execute({ bot: "missing", message: "Nothing" }, context)).isError, true);
+  assert.deepEqual(state.sendCalls, []);
+  await tool.execute({ bot: "  OPS LEAD  ", message: "Before rollover" }, context);
+  const rolled = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: false }, paseo);
+  assert.ok(rolled.agent?.id && rolled.agent.id !== opened.id);
+  await tool.execute({ bot: "#ops-lead", message: "After rollover" }, context);
+  assert.deepEqual(state.archivedAgents, [opened.id]);
+  assert.deepEqual(state.sendCalls.map(({ agentId, prompt, opts }) => [agentId, prompt, opts.sourceAgentId]), [
+    [opened.id, "Before rollover", "sender"],
+    [rolled.agent.id, "After rollover", "sender"],
+  ]);
 });

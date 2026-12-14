@@ -274,6 +274,7 @@ export function buildMemorySystemPrompt(input: {
     "## Bot Memory Contract",
     `- Keep \`${memoryPath}\` focused on this bot's conversation continuity, active/unfinished threads, and per-bot role/tone.`,
     "- Save shared facts, decisions, project updates, and standing rules in `nexus/` (per `AGENTS.md`), not only in bot memory.",
+    "- To message another bot, use `send_to_bot` with its name; never reuse a remembered agent ID.",
     "- If bot memory conflicts with `nexus/`, `nexus/` always wins.",
     `- Keep \`${memoryPath}\` concise and under **8 KiB** (${MEMORY_SOFT_CAP_BYTES} bytes soft cap; truncated at 12 KiB hard cap).`,
     "",

@@ -672,11 +672,21 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       memoryDir: store.paths.memoryDir,
       handoffsDir: store.paths.handoffsDir,
     });
-    if (!opened || request.purpose !== "interactive" || request.background || typeof botId !== "string") return opened;
-    return { ...opened, tools: [...opened.tools, {
+    if (!opened) return;
+    const tools = [...opened.tools, rollover.sendToBotTool];
+    if (typeof botId !== "string") return { ...opened, tools };
+    return { ...opened, tools: [...tools, {
       ...decisionTool,
       description: `${decisionTool.description} Your botId is ${botId}.`,
     }, cardTool, ...spaces.tools, ...scheduleTools] };
+  }
+
+  async function handleStaleBotTurn(event: PluginHookEvents["agent.turn.before"], paseo: Paseo) {
+    try {
+      await rollover.handleStaleBotTurn(event, paseo);
+    } catch (error) {
+      console.error("Bots stale session:", error instanceof Error ? error.message : error);
+    }
   }
 
   async function handleAgentTurnAfter(
@@ -684,6 +694,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     paseo: Paseo,
     notifications?: PluginNotifications,
   ) {
+    await handleStaleBotTurn(event, paseo);
     try {
       const agent = event?.agent as (PluginHookEvents["agent.turn.after"]["agent"] & {
         internal?: boolean;
@@ -933,6 +944,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     handleNotify,
     handleAgentOpenBefore,
     handleAgentArchiveAfter,
+    handleStaleBotTurn,
     handleAgentTurnAfter,
     recentClosedBot,
     rolloverState: rollover._state,
@@ -1050,6 +1062,7 @@ export default function contribute(server: PluginServerContext) {
   // Only native bot agents receive memory injection and rollover monitoring.
   const removeOpenHook = server.addHook("agent.open.before", ({ request }) => service.handleAgentOpenBefore(request));
   const removeArchiveHook = server.addHook("agent.archive.after", service.handleAgentArchiveAfter);
+  const removeTurnBeforeHook = server.addHook("agent.turn.before", (event, { paseo }) => service.handleStaleBotTurn(event, paseo));
   const removeTurnAfterHook = server.addHook("agent.turn.after", (event, { paseo }) => service.handleAgentTurnAfter(event, paseo, server.notifications));
 
   let stopped = false;
@@ -1094,6 +1107,7 @@ export default function contribute(server: PluginServerContext) {
     clearTimeout(scheduleTimer);
     removeOpenHook();
     removeArchiveHook();
+    removeTurnBeforeHook();
     removeTurnAfterHook();
     service.dispose();
     await Promise.all([recoveryRun, scheduleRun]);

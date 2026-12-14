@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { BotActiveTurnBehavior, BotQueuedItem, SendToBotInput } from "../shared/bots.ts";
-import type { PluginHookEvents } from "@getpaseo/plugin/server";
+import { defineAgentTool, type PluginHookEvents } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { normalizeBotTarget, type BotActiveTurnBehavior, type BotQueuedItem, type SendToBotInput } from "../shared/bots.ts";
 import { appendRolloverItem, buildRolloverCardData, readHandoffTimeline, saveSessionHandoff } from "./handoff.ts";
 import {
   HANDOFF_MAX_TURNS,
   MEMORY_SOFT_CAP_BYTES,
   clearHandoffFile,
+  matchNativeBotForOpen,
   resolveBotMemoryPath,
 } from "./memory.ts";
 import {
@@ -453,80 +455,171 @@ export function createRolloverController(deps: {
     deliveryStatus: "sent" | "steered" | "queued";
   };
 
-  async function sendToBotDetailed(paseo: PaseoClient, input: SendToBotInput): Promise<SendToBotOutcome> {
-    return serializeBot(input.id, async () => {
-      const store = await deps.storeReady;
-      const bot = await store.get(input.id);
-      const directory = join(await deps.dataPath, "send-receipts");
-      const key = createHash("sha256").update(JSON.stringify([bot.id, input.messageId])).digest("hex");
-      const file = join(directory, key + ".json");
-      let receipt: {
-        agentId: string;
-        accepted: boolean;
-        effectiveBehavior?: BotActiveTurnBehavior;
-        deliveryStatus?: "sent" | "steered" | "queued";
-      };
-      try {
-        receipt = JSON.parse(await readFile(file, "utf8"));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
-        receipt = { agentId: bot.agentId, accepted: false };
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        // Pin the target before sending. A lost reply can only retry against the
-        // same agent's Paseo messageId deduplication, even after a rollover.
+  type PromptSource = { sourceAgentId?: string; sourceAgentServerId?: string };
+
+  async function sendToBotDetailed(paseo: PaseoClient, input: SendToBotInput, source?: PromptSource): Promise<SendToBotOutcome> {
+    return serializeBot(input.id, () => sendToBoundBot(paseo, input, source));
+  }
+
+  async function sendToBoundBot(paseo: PaseoClient, input: SendToBotInput, source?: PromptSource): Promise<SendToBotOutcome> {
+    const store = await deps.storeReady;
+    const bot = await store.get(input.id);
+    const directory = join(await deps.dataPath, "send-receipts");
+    const key = createHash("sha256").update(JSON.stringify([bot.id, input.messageId])).digest("hex");
+    const file = join(directory, key + ".json");
+    let receipt: {
+      agentId: string;
+      accepted: boolean;
+      effectiveBehavior?: BotActiveTurnBehavior;
+      deliveryStatus?: "sent" | "steered" | "queued";
+    };
+    try {
+      receipt = JSON.parse(await readFile(file, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!bot.agentId) throw new Error("AGENT_UNAVAILABLE");
+      receipt = { agentId: bot.agentId, accepted: false };
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      // Pin the target before sending. A lost reply can only retry against the
+      // same agent's Paseo messageId deduplication, even after a rollover.
+      await writeJsonAtomic(file, receipt);
+    }
+    if (!receipt.accepted) {
+      if (receipt.agentId !== bot.agentId) throw new Error("BOT_DELIVERY_UNCONFIRMED");
+      const ref = paseo.agents.ref(receipt.agentId);
+      let effectiveBehavior: BotActiveTurnBehavior = receipt.effectiveBehavior ?? "queue";
+      let snap: (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null = null;
+      if (!receipt.effectiveBehavior && input.activeTurnBehavior === "steer") {
+        snap = ((await ref.refresh().catch(() => null))?.agent ?? null) as
+          (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
+        if (canSafelySteerSnapshot(snap, input.text, { isRollingOver: rollingOver.has(bot.id) })) {
+          const inspected = await inspectQueue(ref);
+          const queueSafe = inspected.status === "unsupported"
+            || (inspected.status === "ok" && inspected.items.length === 0);
+          effectiveBehavior = queueSafe ? "steer" : "queue";
+        } else {
+          effectiveBehavior = "queue";
+        }
+        // Pin chosen effectiveBehavior before send so any retry after lost ack matches Paseo's request fingerprint.
+        receipt = { ...receipt, effectiveBehavior };
         await writeJsonAtomic(file, receipt);
       }
-      if (!receipt.accepted) {
-        if (receipt.agentId !== bot.agentId) throw new Error("BOT_DELIVERY_UNCONFIRMED");
-        const ref = paseo.agents.ref(receipt.agentId);
-        let effectiveBehavior: BotActiveTurnBehavior = receipt.effectiveBehavior ?? "queue";
-        let snap: (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null = null;
-        if (!receipt.effectiveBehavior && input.activeTurnBehavior === "steer") {
+      await ref.send(input.text, {
+        messageId: input.messageId,
+        activeTurnBehavior: effectiveBehavior,
+        images: input.images,
+        attachments: input.attachments,
+        ...source,
+      });
+      await deps.rememberPhotos?.(input).catch(() => {
+        console.error("Bots could not store photo previews for an accepted message.");
+      });
+      let deliveryStatus: "sent" | "steered" | "queued" = effectiveBehavior === "steer" ? "steered" : "sent";
+      if (effectiveBehavior === "queue") {
+        if (!snap && input.activeTurnBehavior !== undefined) {
           snap = ((await ref.refresh().catch(() => null))?.agent ?? null) as
             (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
-          if (canSafelySteerSnapshot(snap, input.text, { isRollingOver: rollingOver.has(bot.id) })) {
-            const inspected = await inspectQueue(ref);
-            const queueSafe = inspected.status === "unsupported"
-              || (inspected.status === "ok" && inspected.items.length === 0);
-            effectiveBehavior = queueSafe ? "steer" : "queue";
-          } else {
-            effectiveBehavior = "queue";
-          }
-          // Pin chosen effectiveBehavior before send so any retry after lost ack matches Paseo's request fingerprint.
-          receipt = { ...receipt, effectiveBehavior };
-          await writeJsonAtomic(file, receipt);
         }
-        await ref.send(input.text, {
-          messageId: input.messageId,
-          activeTurnBehavior: effectiveBehavior,
-          images: input.images,
-          attachments: input.attachments,
-        });
-        await deps.rememberPhotos?.(input).catch(() => {
-          console.error("Bots could not store photo previews for an accepted message.");
-        });
-        let deliveryStatus: "sent" | "steered" | "queued" = effectiveBehavior === "steer" ? "steered" : "sent";
-        if (effectiveBehavior === "queue") {
-          if (!snap && input.activeTurnBehavior !== undefined) {
-            snap = ((await ref.refresh().catch(() => null))?.agent ?? null) as
-              (AgentSnapshot & { capabilities?: { supportsActiveTurnSteering?: boolean } | null }) | null;
-          }
-          if (snap && isBusy(snap)) deliveryStatus = "queued";
-        }
-        receipt = { ...receipt, accepted: true, effectiveBehavior, deliveryStatus };
-        await writeJsonAtomic(file, receipt);
+        if (snap && isBusy(snap)) deliveryStatus = "queued";
       }
-      return {
-        agentId: receipt.agentId,
-        effectiveBehavior: receipt.effectiveBehavior ?? "queue",
-        deliveryStatus: receipt.deliveryStatus ?? (receipt.effectiveBehavior === "steer" ? "steered" : "sent"),
-      };
-    });
+      receipt = { ...receipt, accepted: true, effectiveBehavior, deliveryStatus };
+      await writeJsonAtomic(file, receipt);
+    }
+    return {
+      agentId: receipt.agentId,
+      effectiveBehavior: receipt.effectiveBehavior ?? "queue",
+      deliveryStatus: receipt.deliveryStatus ?? (receipt.effectiveBehavior === "steer" ? "steered" : "sent"),
+    };
   }
 
   async function sendToBot(paseo: PaseoClient, input: SendToBotInput): Promise<string> {
     return (await sendToBotDetailed(paseo, input)).agentId;
+  }
+
+  const sendToBotTool = defineAgentTool({
+    name: "send_to_bot",
+    description: "Send a message to the current session of another bot by name or slug.",
+    input: z.object({ bot: z.string().trim().min(1), message: z.string().min(1) }),
+    async execute({ bot: target, message }, { agent, paseo }) {
+      const name = normalizeBotTarget(target);
+      const store = await deps.storeReady;
+      const bots = await store.list();
+      const bot = bots.find((bot) => bot.slug === name) ??
+        bots.find((bot) => normalizeBotTarget(bot.name) === name);
+      if (!bot) return { isError: true, text: `Unknown bot: ${target}` };
+      if (!message.trim()) return { isError: true, text: "Message cannot be empty." };
+      const result = await sendToBotDetailed(paseo, {
+        id: bot.id,
+        text: message,
+        messageId: randomUUID(),
+        activeTurnBehavior: "queue",
+      }, { sourceAgentId: agent.id });
+      return { text: `Message accepted for ${bot.name}.`, structuredContent: result };
+    },
+  });
+
+  async function handleStaleBotTurn(
+    { agent, turnId }: PluginHookEvents["agent.turn.before"],
+    paseo: PaseoClient,
+  ): Promise<void> {
+    if (!agent?.id || agent.background || agent.parentAgentId || turnId?.startsWith("system:rollover:")) return;
+    const store = await deps.storeReady;
+    const bots = await store.list();
+    if (bots.some((bot) => bot.agentId === agent.id)) return;
+
+    const ref = paseo.agents.ref(agent.id);
+    const snapshot = (await ref.refresh())?.agent;
+    if (!snapshot || snapshot.archivedAt) return;
+    const bot = matchNativeBotForOpen({
+      background: snapshot.background === true,
+      purpose: "interactive",
+      labels: snapshot.labels ?? {},
+      metadata: snapshot.metadata ?? {},
+    }, bots);
+    if (!bot || isDisallowedAgent(snapshot, bot) || !bot.agentId ||
+        rollingOver.has(bot.id) || openingBots.has(bot.id)) return;
+
+    await serializeBot(bot.id, async () => {
+      const current = (await ref.refresh())?.agent;
+      const binding = await store.get(bot.id);
+      if (!current || isDisallowedAgent(current, bot) || !binding.agentId || binding.agentId === agent.id ||
+          await recovery.get(agent.id) || await workerOwnership.get(agent.id)) return;
+
+      // The start notification is asynchronous. Only replay prompts tied to this turn.
+      const page = turnId ? await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true }) : null;
+      const prompts = (page?.entries ?? []).filter((entry) => entry.turnId === turnId);
+      let found = false;
+      for (const { item, seqStart } of prompts) {
+        const peer = item.type === "tool_call" && item.agentMessage?.event === "message" ? item.agentMessage : null;
+        if (isSyntheticRolloverMessage(item)) continue;
+        const text = peer?.text ?? (item.type === "user_message" ? item.text : "");
+        if (!text?.trim()) continue;
+        const id = peer && item.type === "tool_call"
+          ? item.callId
+          : item.type === "user_message" ? item.clientMessageId ?? item.messageId : undefined;
+        const key = createHash("sha256").update(JSON.stringify([agent.id, id ?? [turnId, seqStart]])).digest("hex");
+        const attribution = peer?.sender.title ?? peer?.sender.id;
+        await sendToBoundBot(paseo, {
+          id: bot.id,
+          text: `[Redirected from the previous session${attribution ? ` · sent by ${attribution}` : ""}]\n${text}`,
+          messageId: `nexus-bots:redirect:${key}`,
+        }, { sourceAgentId: peer?.sender.id, sourceAgentServerId: peer?.sender.serverId });
+        found = true;
+      }
+      if (!found || await hasQueuedMessages(ref)) return;
+
+      // Paseo's archive operation interrupts the stale turn and can cascade to attached workers.
+      let cursor: string | undefined;
+      do {
+        const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
+        if (page.entries.some(({ agent: child }) => !child.archivedAt && agentParentId(child) === agent.id)) {
+          console.warn(`Bots stale session ${agent.id}: archive skipped because workers are still attached.`);
+          return;
+        }
+        cursor = page.pageInfo?.nextCursor ?? undefined;
+      } while (cursor);
+      await archiveNativeBotAgent(paseo, bot, agent.id);
+    });
   }
 
   async function listBotQueue(paseo: PaseoClient, botId: string) {
@@ -1677,6 +1770,8 @@ export function createRolloverController(deps: {
     openBot,
     sendToBot,
     sendToBotDetailed,
+    sendToBotTool,
+    handleStaleBotTurn,
     listBotQueue,
     deleteBotQueuedMessage,
     editBotQueuedMessage,

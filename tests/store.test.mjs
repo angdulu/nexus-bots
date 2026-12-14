@@ -159,6 +159,7 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
   const rolloverModule = "server/rollover.ts";
   const timelineModules = new Set(["server/handoff.ts", "server/cards.ts", "server/spaces.ts"]);
   const agentTools = new Map([
+    ["server/rollover.ts", ["send_to_bot"]],
     ["server/decisions.ts", ["decision_inbox"]],
     ["server/cards.ts", ["bighelp_render_card"]],
     ["server/spaces.ts", ["bighelp_draft_space", "bighelp_refresh_space"]],
@@ -202,7 +203,7 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
 
   // Allowed ONLY in index.server.ts for native-bot lifecycle hooks.
   const hookRegistrationPattern = /\baddHook\s*\(/;
-  const allowedHooks = new Set(["agent.open.before", "agent.archive.after", "agent.turn.after"]);
+  const allowedHooks = new Set(["agent.open.before", "agent.archive.after", "agent.turn.before", "agent.turn.after"]);
 
   for (const rel of allServerFiles) {
     const content = await readFile(join(root, rel), "utf8");
