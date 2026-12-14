@@ -16,6 +16,7 @@ import {
   archiveNativeBotAgent,
   createNativeBotAgent,
   extractAgentConfigFromSnapshot,
+  isChatAgent,
   isOwnedNativeAgent,
   openOrCreateNativeAgent,
   type NativeWorkspaceMode,
@@ -167,6 +168,8 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   const extra = snap as AgentSnapshot & { internal?: boolean; parentAgentId?: string | null };
   if (snap.archivedAt || snap.background || extra.internal || extra.parentAgentId) return true;
   if (!isOwnedNativeAgent(snap, bot)) return true;
+  // Personal chats share the bot identity but are never part of the canonical lifecycle.
+  if (isChatAgent(snap)) return true;
   const labels = snap.labels ?? {};
   if (labels["paseo.parent-agent-id"]) return true;
   // Keep historical linked chats out of the bot lifecycle even if their bot ID matches.
@@ -416,6 +419,15 @@ async function resolveContextUsage(
   };
 }
 
+/**
+ * Restores an archived agent with its own provider session. Kept here because this module
+ * owns every agent reload; personal chats use it to resume without touching other sessions.
+ */
+export async function restoreArchivedAgent(ref: Pick<ReturnType<PaseoClient["agents"]["ref"]>, "reload">): Promise<boolean> {
+  const restored = (await ref.reload().catch(() => null))?.agent;
+  return Boolean(restored && !restored.archivedAt);
+}
+
 export function createRolloverController(deps: {
   storeReady: Promise<BotStoreHandle>;
   dataPath: Promise<string>;
@@ -424,6 +436,8 @@ export function createRolloverController(deps: {
   currentHostId: (paseo: PaseoClient) => Promise<string>;
   notify: () => void;
   options?: RolloverControllerOptions;
+  /** Durable personal chat binding lookup; such agents are never redirected or archived as stale. */
+  isChatAgent?: (agentId: string) => Promise<boolean>;
 }) {
   const debounceMs = deps.options?.debounceMs ?? DEFAULT_ROLLOVER_DEBOUNCE_MS;
   const cooldownMs = deps.options?.cooldownMs ?? DEFAULT_ROLLOVER_COOLDOWN_MS;
@@ -566,6 +580,7 @@ export function createRolloverController(deps: {
     const store = await deps.storeReady;
     const bots = await store.list();
     if (bots.some((bot) => bot.agentId === agent.id)) return;
+    if (await deps.isChatAgent?.(agent.id)) return;
 
     const ref = paseo.agents.ref(agent.id);
     const snapshot = (await ref.refresh())?.agent;

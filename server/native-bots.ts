@@ -8,6 +8,8 @@ import {
   DEFAULT_BOT_CWD,
   BOT_HOST_METADATA_KEY,
   BOT_ID_METADATA_KEY,
+  CHAT_ID_LABEL_KEY,
+  CHAT_ID_METADATA_KEY,
   type BotAgentConfig,
 } from "../shared/bots.ts";
 import { resolveBotConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedBotConfig } from "./agent-config.ts";
@@ -109,6 +111,18 @@ type AgentIdentity = {
   labels?: Record<string, string> | null;
 };
 
+/** The personal chat ID an agent was created for, or null for canonical and other agents. */
+export function readChatId(snap: AgentIdentity | null | undefined): string | null {
+  const meta = snap?.metadata?.[CHAT_ID_METADATA_KEY];
+  if (typeof meta === "string" && meta.trim()) return meta.trim();
+  const label = snap?.labels?.[CHAT_ID_LABEL_KEY];
+  return typeof label === "string" && label.trim() ? label.trim() : null;
+}
+
+export function isChatAgent(snap: AgentIdentity | null | undefined): boolean {
+  return readChatId(snap) !== null;
+}
+
 export function isOwnedNativeAgent(snap: AgentIdentity | null | undefined, bot: Pick<StoredBot, "id">): boolean {
   if (!snap) return false;
   return snap.metadata?.[BOT_ID_METADATA_KEY] === bot.id || snap.labels?.[BOT_ID_LABEL_KEY] === bot.id;
@@ -202,6 +216,8 @@ export async function createNativeBotAgent(
     agentId?: string;
     inheritedConfig?: BotAgentConfig | null;
     workspaceMode?: NativeWorkspaceMode;
+    /** Creates an additional personal chat agent instead of the canonical bot agent. */
+    chat?: { chatId: string; title: string };
   },
 ): Promise<{
   workspaceId: string;
@@ -214,9 +230,15 @@ export async function createNativeBotAgent(
   const handle = await workspace.agents.create({
     ...(options.agentId ? { agentId: options.agentId } : {}),
     config,
-    title: bot.name,
-    metadata: buildNativeAgentMetadata(bot.id, options.hostId),
-    labels: buildNativeAgentLabels(bot),
+    title: options.chat ? `${bot.name} · ${options.chat.title}` : bot.name,
+    metadata: {
+      ...buildNativeAgentMetadata(bot.id, options.hostId),
+      ...(options.chat ? { [CHAT_ID_METADATA_KEY]: options.chat.chatId } : {}),
+    },
+    labels: {
+      ...buildNativeAgentLabels(bot),
+      ...(options.chat ? { [CHAT_ID_LABEL_KEY]: options.chat.chatId } : {}),
+    },
   });
   return {
     workspaceId: workspace.id,
@@ -307,6 +329,7 @@ export async function openOrCreateNativeAgent(
       snap.workspaceId === bot.workspaceId &&
       snap.cwd === cwd &&
       isOwnedNativeAgent(snap, bot) &&
+      !isChatAgent(snap) &&
       ws &&
       workspaceMatchesMode(ws, bot.id, cwd, workspaceMode)
     ) {

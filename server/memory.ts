@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { BOT_ID_LABEL_KEY, BOT_ID_METADATA_KEY } from "../shared/bots.ts";
+import { BOT_ID_LABEL_KEY, BOT_ID_METADATA_KEY, CHAT_ID_LABEL_KEY, CHAT_ID_METADATA_KEY } from "../shared/bots.ts";
 import { readBotsSnapshot, type StoredBot } from "./store.ts";
 
 export const MEMORY_SOFT_CAP_BYTES = 8 * 1024;
@@ -257,8 +257,10 @@ export function buildMemorySystemPrompt(input: {
   memoryRaw: string;
   handoffRaw: string;
   agentId: string;
+  /** Set for an additional personal chat; such chats never receive another session's handoff. */
+  personalChat?: boolean;
 }): string {
-  const { bot, memoryPath, memoryRaw, handoffRaw, agentId } = input;
+  const { bot, memoryPath, memoryRaw, handoffRaw, agentId, personalChat } = input;
   const memory = truncateMemoryContent(memoryRaw, MEMORY_HARD_CAP_BYTES);
   const sections: string[] = [
     `# Paseo Bot Context — ${bot.name} (${bot.slug})`,
@@ -281,6 +283,16 @@ export function buildMemorySystemPrompt(input: {
     "## Current Bot Memory",
     memory.text || "(empty — no memory saved yet)",
   );
+
+  if (personalChat) {
+    sections.push(
+      "",
+      "## Personal Chat",
+      "- This is one of Andrew's additional personal chats with you. Its conversation is separate from your main chat and from other chats; do not assume they share recent context.",
+      "- Your identity, role and the bot memory above are shared across all of your chats.",
+    );
+    return sections.join("\n");
+  }
 
   const parsedHandoff = parseHandoffDocument(handoffRaw);
   if (parsedHandoff.targetAgentId === agentId && parsedHandoff.body) {
@@ -318,9 +330,11 @@ export async function handleAgentOpenBefore(
 
     const memoryPath = resolveBotMemoryPath(paths.memoryDir, bot);
     const handoffPath = resolveBotHandoffPath(paths.handoffsDir, bot.slug);
+    const chatId = request.metadata?.[CHAT_ID_METADATA_KEY] ?? request.labels?.[CHAT_ID_LABEL_KEY];
+    const personalChat = typeof chatId === "string" && chatId.trim().length > 0;
     const [memoryRaw, handoffRaw] = await Promise.all([
       readOptionalUtf8(memoryPath),
-      readOptionalUtf8(handoffPath),
+      personalChat ? Promise.resolve("") : readOptionalUtf8(handoffPath),
     ]);
 
     const injected = buildMemorySystemPrompt({
@@ -329,6 +343,7 @@ export async function handleAgentOpenBefore(
       memoryRaw,
       handoffRaw,
       agentId: request.agentId,
+      personalChat,
     });
 
     return {

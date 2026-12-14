@@ -33,6 +33,7 @@ import { createFeedPostTool } from "./server/feed-posts.ts";
 import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
+import { createChatController, createChatStore } from "./server/chats.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
@@ -68,6 +69,10 @@ type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][numbe
 const readableErrors = new Set([
   "AGENT_UNAVAILABLE",
   "BOT_NOT_FOUND",
+  "CHAT_NOT_FOUND",
+  "CHAT_ID_IN_USE",
+  "CHAT_AGENT_UNAVAILABLE",
+  "CHAT_AGENT_CONFLICT",
   "DECISION_NOT_FOUND",
   "DECISION_CLOSED",
   "DECISION_PENDING",
@@ -209,6 +214,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     return buildProviderUsageSpace(title, usage.providers.find((p) => p.sourceId === source));
   }, async () => new Set((await (await storeReady).list()).map(bot => bot.id)));
   const workerOwnership = createWorkerOwnershipStore(dataPath);
+  const chatStore = createChatStore(dataPath);
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
   type WorkerOutcome = PluginHookEvents["agent.turn.after"]["outcome"]["kind"];
@@ -268,12 +274,31 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     workerOwnership,
     currentHostId,
     notify,
+    isChatAgent: async (agentId) => Boolean(await chatStore.findByAgentId(agentId)),
     options: {
       now: options?.now,
       workspaceMode: options?.workspaceMode,
       ...options?.rollover,
     },
   });
+
+  const chats = createChatController({
+    chats: chatStore,
+    getBot: async (id) => (await storeReady).get(id),
+    dataPath,
+    currentHostId,
+    notify,
+    now,
+    workspaceMode: options?.workspaceMode,
+  });
+
+  /** The bot that owns a canonical or personal chat agent, or a worker recorded under one. */
+  async function ownerBotIdForAgent(agentId: string): Promise<string | undefined> {
+    const store = await storeReady;
+    return (await store.findByAgentId(agentId))?.id
+      ?? (await chatStore.findByAgentId(agentId))?.botId
+      ?? (await workerOwnership.get(agentId))?.botId;
+  }
 
   function errorCode(error: unknown): string {
     const code = error instanceof Error ? error.message : "";
@@ -389,6 +414,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
         case "delete": {
           const bot = await store.get(input.id);
+          await chats.archiveForBot(paseo, bot);
           await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
           await store.remove(input.id);
           notify();
@@ -401,6 +427,12 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
         case "open":
           return await openBot(paseo, input.id);
+        case "listChats":
+          return { chats: await chats.listChats(input.id) };
+        case "createChat":
+          return await chats.createChat(paseo, input.id, input.chatId, input.title);
+        case "openChat":
+          return await chats.openChat(paseo, input.id, input.chatId);
         case "newSession":
           return await rollOverBot(paseo, input);
         case "reloadIdleBots":
@@ -618,8 +650,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       : "";
     if (request.agentId && parentId && typeof botId !== "string" &&
         typeof request.metadata?.[SPACE_REFRESH_METADATA_KEY] !== "string") {
-      const parentBot = await store.findByAgentId(parentId);
-      const ownerBotId = parentBot?.id ?? (await workerOwnership.get(parentId))?.botId;
+      const ownerBotId = await ownerBotIdForAgent(parentId);
       if (ownerBotId) {
         await workerOwnership.record({
           workerId: request.agentId,
@@ -676,9 +707,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       }
       const turnParentId = readParentAgentId(agent);
       if (agent?.id && turnParentId && typeof refreshBotId !== "string" && typeof refreshSpaceId !== "string") {
-        const store = await storeReady;
-        const parentBot = await store.findByAgentId(turnParentId);
-        const ownerBotId = parentBot?.id ?? (await workerOwnership.get(turnParentId))?.botId;
+        const ownerBotId = await ownerBotIdForAgent(turnParentId);
         if (ownerBotId) {
           await workerOwnership.record({
             workerId: agent.id,
@@ -700,7 +729,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           !labels["nexus-job"] && !labels["paseo.schedule-id"] &&
           !String(turnId).startsWith("system:rollover:")) {
         const store = await storeReady;
-        const bot = await store.findByAgentId(agent.id);
+        let bot = await store.findByAgentId(agent.id);
+        if (!bot) {
+          const chat = await chatStore.findByAgentId(agent.id);
+          if (chat?.state === "ready") {
+            await chats.touch(agent.id).catch(() => undefined);
+            bot = await store.get(chat.botId).catch(() => undefined);
+          }
+        }
         if (bot) {
           const ref = paseo.agents.ref(agent.id);
           const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
@@ -737,6 +773,9 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         const botByCurrentAgent = new Map<string, string>();
         for (const bot of bots) {
           if (bot.agentId) botByCurrentAgent.set(bot.agentId, bot.id);
+        }
+        for (const chat of await chatStore.list()) {
+          if (chat.state === "ready" && bots.some((bot) => bot.id === chat.botId)) botByCurrentAgent.set(chat.agentId, chat.botId);
         }
         const includeArchived = Boolean(input.includeArchived);
         const listed = await listKnownAgents(paseo, true);

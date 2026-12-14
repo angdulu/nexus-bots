@@ -29,6 +29,10 @@ export const BOT_ID_METADATA_KEY = "paseo-pets.pet-id";
 export const BOT_HOST_METADATA_KEY = "paseo-pets.host-id";
 // Label used to identify a bot's agents.
 export const BOT_ID_LABEL_KEY = "paseo-pets.bot-id";
+// Marks an additional personal chat agent. Never present on a bot's canonical agent.
+export const CHAT_ID_METADATA_KEY = "nexus-bots.chat-id";
+export const CHAT_ID_LABEL_KEY = "nexus-bots.chat-id";
+export const DEFAULT_CHAT_TITLE = "New Chat";
 // Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
 export const MANUAL_ROLLOVER_ENABLED = false;
 export const ROLLOVER_TIMELINE_KIND = "rollover";
@@ -174,6 +178,17 @@ const agentRef = z.object({
   hostId: shortId,
   key: z.string(),
 });
+
+export const chatIdSchema = z.string()
+  .regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/)
+  .transform((value) => value.toLowerCase());
+export const botChatSchema = z.object({
+  chatId: z.string(),
+  agentId: z.string(),
+  title: z.string(),
+  updatedAt: z.number(),
+});
+export type BotChat = z.infer<typeof botChatSchema>;
 
 const labeledOption = z.object({
   id: z.string(),
@@ -330,6 +345,9 @@ export const botRpc = defineRpc({
     z.object({ op: z.literal("set-look"), id: botId, look: botLookSchema }),
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
+    z.object({ op: z.literal("listChats"), id: botId }),
+    z.object({ op: z.literal("createChat"), id: botId, chatId: chatIdSchema, title: z.string().max(200).optional() }),
+    z.object({ op: z.literal("openChat"), id: botId, chatId: chatIdSchema }),
     z.object({ op: z.literal("reorder"), ids: z.array(botId).max(500) }),
     z.object({
       op: z.literal("newSession"),
@@ -351,6 +369,8 @@ export const botRpc = defineRpc({
     bots: z.array(botSchema).optional(),
     bot: botSchema.optional(),
     agent: agentRef.optional(),
+    chats: z.array(botChatSchema).optional(),
+    chat: botChatSchema.optional(),
     agentOptions: agentOptions.optional(),
     reloaded: z.array(z.string()).optional(),
     skipped: z.array(z.string()).optional(),
