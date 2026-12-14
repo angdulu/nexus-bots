@@ -1,6 +1,6 @@
 import type { BotAgentConfig, BotLiveConfigResult } from "../shared/bots.ts";
 import { resolveBotConfig, type ProviderCatalog } from "./agent-config.ts";
-import { extractAgentConfigFromSnapshot, isChatAgent, isOwnedNativeAgent, type PaseoClient } from "./native-bots.ts";
+import { extractAgentConfigFromSnapshot, isOwnedNativeAgent, isSecondaryAgent, type PaseoClient } from "./native-bots.ts";
 import { withLocalDaemon, type LocalDaemonClient } from "./rollover-startup.ts";
 import type { StoredBot } from "./store.ts";
 
@@ -67,7 +67,7 @@ export async function applyProfileToCanonical(
   const ref = paseo.agents.ref(agentId);
   const read = async () => (await ref.refresh().catch(() => null))?.agent as LiveSnapshot | undefined;
   const snap = await read();
-  if (!snap || !isOwnedNativeAgent(snap, bot) || isChatAgent(snap)) return { status: "no_agent" };
+  if (!snap || !isOwnedNativeAgent(snap, bot) || isSecondaryAgent(snap)) return { status: "no_agent" };
   if (snap.archivedAt) return { status: "archived", agentId };
   const live = extractAgentConfigFromSnapshot(snap);
   if (!live) return { status: "failed", agentId, error: "AGENT_UNAVAILABLE" };

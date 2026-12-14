@@ -16,7 +16,7 @@ import {
   archiveNativeBotAgent,
   createNativeBotAgent,
   extractAgentConfigFromSnapshot,
-  isChatAgent,
+  isSecondaryAgent,
   isOwnedNativeAgent,
   openOrCreateNativeAgent,
   type NativeWorkspaceMode,
@@ -168,8 +168,8 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   const extra = snap as AgentSnapshot & { internal?: boolean; parentAgentId?: string | null };
   if (snap.archivedAt || snap.background || extra.internal || extra.parentAgentId) return true;
   if (!isOwnedNativeAgent(snap, bot)) return true;
-  // Personal chats share the bot identity but are never part of the canonical lifecycle.
-  if (isChatAgent(snap)) return true;
+  // Personal chats and group members share the bot identity but never the canonical lifecycle.
+  if (isSecondaryAgent(snap)) return true;
   const labels = snap.labels ?? {};
   if (labels["paseo.parent-agent-id"]) return true;
   // Keep historical linked chats out of the bot lifecycle even if their bot ID matches.
@@ -436,7 +436,7 @@ export function createRolloverController(deps: {
   currentHostId: (paseo: PaseoClient) => Promise<string>;
   notify: () => void;
   options?: RolloverControllerOptions;
-  /** Durable personal chat binding lookup; such agents are never redirected or archived as stale. */
+  /** Durable personal chat or group member lookup; such agents are never redirected or archived as stale. */
   isChatAgent?: (agentId: string) => Promise<boolean>;
 }) {
   const debounceMs = deps.options?.debounceMs ?? DEFAULT_ROLLOVER_DEBOUNCE_MS;
