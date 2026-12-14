@@ -48,6 +48,7 @@ import {
   type BotWorkerOwnership,
   sendToBotRpc,
   botQueueRpc,
+  photoOriginalRpc,
   photoPreviewsRpc,
   type SendToBotInput,
   pushBody,
@@ -877,6 +878,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
+    async handlePhotoOriginal({ upload, file }: typeof photoOriginalRpc.input._output) {
+      try {
+        const photo = await photoPreviews.original(upload, file);
+        return photo ? { photo } : { error: "PHOTO_UNAVAILABLE" };
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     async handleCoreFiles({ id, kind }: { id: string; kind?: CoreFileKind }) {
       try {
         const store = await storeReady;
@@ -990,6 +999,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
   server.handle(botQueueRpc, (input, { paseo }) => service.handleBotQueue(input, paseo));
   server.handle(photoPreviewsRpc, (input) => service.handlePhotoPreviews(input));
+  server.handle(photoOriginalRpc, (input) => service.handlePhotoOriginal(input));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));

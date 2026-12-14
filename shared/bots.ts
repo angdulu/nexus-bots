@@ -297,6 +297,25 @@ export const photoPreviewsRpc = defineRpc({
   output: z.object({ photos: z.array(photoPreviewSchema).max(6).optional(), error: z.string().optional() }),
 });
 
+/** An original photo (at most 8 MB) behind a chat preview, read from where the daemon keeps it. */
+export const photoOriginalSchema = z.object({
+  id: shortId,
+  fileName: z.string().min(1).max(255),
+  mimeType: z.enum(["image/jpeg", "image/png", "image/gif", "image/webp"]),
+  data: z.string().min(1).max(Math.ceil((8 * 1024 * 1024) / 3) * 4),
+});
+export type PhotoOriginal = z.infer<typeof photoOriginalSchema>;
+
+export const photoOriginalRpc = defineRpc({
+  name: "photo-original",
+  input: z.object({
+    id: botId,
+    upload: photoUploadSchema.optional(),
+    file: z.string().regex(/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/).optional(),
+  }).refine((input) => Boolean(input.upload) !== Boolean(input.file), "Pass exactly one of upload or file"),
+  output: z.object({ photo: photoOriginalSchema.optional(), error: z.string().optional() }),
+});
+
 export const botRpc = defineRpc({
   name: "bots",
   input: z.discriminatedUnion("op", [

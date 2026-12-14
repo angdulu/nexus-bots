@@ -130,3 +130,35 @@ test("tool photos require matching content in the attachment store and never acc
   assert.deepEqual(await read("../" + name, "0".repeat(64) + ".jpg", digest + ".png", name + ".txt"), []);
   assert.deepEqual((await read(name, name)).map(p => p.id), [digest]);
 });
+
+test("originals come only from an upload receipt or verified attachment name, read in place", async (t) => {
+  const { directory, uploads } = await fixture(t);
+  const bytes = await jpeg;
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const photos = createPhotoPreviewStore(Promise.resolve(directory), Promise.resolve(uploads), directory);
+  const upload = { id: `upload_${randomUUID()}`, fileName: "Big photo.jpg", mimeType: "image/jpeg", size: bytes.length };
+  await mkdir(join(uploads, upload.id));
+  await writeFile(join(uploads, upload.id, upload.fileName), bytes);
+  const before = (await readdir(directory)).sort();
+
+  const original = await photos.original(upload);
+  assert.equal(original.id, upload.id);
+  assert.equal(original.mimeType, "image/jpeg");
+  assert.ok(Buffer.from(original.data, "base64").equals(bytes));
+  const { width } = await sharp(Buffer.from(original.data, "base64")).metadata();
+  assert.equal(width, 960);
+
+  assert.equal(await photos.original({ ...upload, fileName: "../Big photo.jpg" }), null);
+  assert.equal(await photos.original({ ...upload, size: bytes.length + 1 }), null);
+  assert.equal(await photos.original({ ...upload, mimeType: "text/plain" }), null);
+  assert.equal(await photos.original({ ...upload, id: `upload_${randomUUID()}` }), null);
+  assert.equal(await photos.original(), null);
+
+  await writeFile(join(directory, digest + ".jpg"), bytes);
+  await writeFile(join(directory, "0".repeat(64) + ".jpg"), bytes);
+  assert.equal((await photos.original(undefined, digest + ".jpg")).id, digest);
+  assert.equal(await photos.original(undefined, "0".repeat(64) + ".jpg"), null);
+  assert.equal(await photos.original(undefined, "../" + digest + ".jpg"), null);
+  // Nothing new is written next to the originals.
+  assert.deepEqual((await readdir(directory)).sort(), [...before, digest + ".jpg", "0".repeat(64) + ".jpg"].sort());
+});

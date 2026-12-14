@@ -4,7 +4,9 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { mkdir, open, readFile, realpath } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
-import { photoPreviewSchema, type PhotoPreview, type PhotoUpload, type SendToBotInput } from "../shared/bots.ts";
+import {
+  photoPreviewSchema, type PhotoOriginal, type PhotoPreview, type PhotoUpload, type SendToBotInput,
+} from "../shared/bots.ts";
 import { writeJsonAtomic } from "./store.ts";
 
 export const MAX_PREVIEW_MESSAGES = 24;
@@ -58,13 +60,18 @@ async function imageProcessor() {
   return nativeSharp;
 }
 
+/** The image type from the bytes themselves; null for anything that is not a supported raster. */
+function rasterType(bytes: Buffer): PhotoOriginal["mimeType"] | null {
+  if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
+  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (/^GIF8[79]a/.test(bytes.toString("ascii", 0, 6))) return "image/gif";
+  if (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
 async function thumbnail(id: string, name: string, bytes: Buffer | null): Promise<PhotoPreview | null> {
   if (!bytes?.length || bytes.length > MAX_SOURCE_BYTES) return null;
-  const raster = bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) ||
-    bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ||
-    /^GIF8[79]a/.test(bytes.toString("ascii", 0, 6)) ||
-    (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP");
-  if (!raster) return null;
+  if (!rasterType(bytes)) return null;
   const sharp = await imageProcessor();
   const image = sharp(bytes, { limitInputPixels: 16_000_000 });
   const resized = image.rotate()
@@ -167,6 +174,37 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
         if (preview) previews.push(preview);
       }
       return previews;
+    },
+
+    /**
+     * The original photo behind a preview, read in place from the daemon's own upload or
+     * attachment store. Only an upload receipt (ID and file name) or a content-addressed
+     * attachment name is accepted, never a path, and nothing is copied.
+     */
+    async original(upload?: PhotoUpload, file?: string): Promise<PhotoOriginal | null> {
+      let bytes: Buffer | null = null;
+      let id: string;
+      let name: string;
+      if (upload) {
+        if (!upload.mimeType.startsWith("image/")) return null;
+        bytes = await uploadedBytes(await uploadsPath, upload).catch(() => null);
+        id = upload.id;
+        name = upload.fileName;
+      } else if (file) {
+        if (!attachmentsDir || !/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/.test(file)) return null;
+        const root = await realpath(attachmentsDir).catch(() => null);
+        if (!root) return null;
+        bytes = await boundedFile(join(root, file)).catch(() => null);
+        id = file.slice(0, 64);
+        name = file;
+        if (bytes && createHash("sha256").update(bytes).digest("hex") !== id) return null;
+      } else {
+        return null;
+      }
+      if (!bytes?.length) return null;
+      const mimeType = rasterType(bytes);
+      if (!mimeType) return null;
+      return { id, fileName: name, mimeType, data: bytes.toString("base64") };
     },
   };
 }
