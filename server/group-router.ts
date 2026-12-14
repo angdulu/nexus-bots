@@ -114,7 +114,7 @@ export function createClaudeCliRouter(options: {
       "--disable-slash-commands",
       "--no-session-persistence",
     ];
-    const env = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
     // Never let an API key from the daemon environment switch billing away from the subscription.
     delete env.ANTHROPIC_API_KEY;
     const command = await binary();

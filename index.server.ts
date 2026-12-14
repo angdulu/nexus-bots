@@ -34,6 +34,8 @@ import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createChatController, createChatStore } from "./server/chats.ts";
+import { createClaudeCliRouter, type GroupRouter } from "./server/group-router.ts";
+import { createGroupController, createGroupStore } from "./server/groups.ts";
 import { applyProfileToCanonical, createLocalLiveConfigApplier, type LiveConfigApplier } from "./server/live-config.ts";
 import { createProjectStore } from "./server/projects.ts";
 import { projectsRpc } from "./shared/projects.ts";
@@ -68,6 +70,8 @@ import { refreshUsage, readUsageHistory, resolveUsageFilePath } from "./server/u
 import { usageRpc } from "./shared/usage.ts";
 import { coreFilesRpc } from "./shared/core-files.ts";
 import { coreFileKinds, coreFilePaths, readCoreFile, type CoreFileKind } from "./server/core-files.ts";
+import { groupChanges, groupsRpc, type GroupChange } from "./shared/groups.ts";
+import { withLocalDaemon } from "./server/rollover-startup.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
@@ -123,6 +127,18 @@ const readableErrors = new Set([
   "INVALID_TODO_STORE",
   "INVALID_TODO_INPUT",
   "TODO_LOCK_TIMEOUT",
+  "GROUP_NOT_FOUND",
+  "GROUP_ARCHIVED",
+  "GROUP_NAME_INVALID",
+  "GROUP_INVALID_MEMBERS",
+  "GROUP_MIN_MEMBERS",
+  "GROUP_MAX_MEMBERS",
+  "GROUP_MEMBER_EXISTS",
+  "GROUP_MEMBER_NOT_FOUND",
+  "GROUP_NO_ACTIVE_MEMBERS",
+  "GROUP_AGENT_UNAVAILABLE",
+  "GROUP_AGENT_CONFLICT",
+  "GROUP_EVENT_ID_IN_USE",
 ]);
 
 // Note: includeBackground: true is required so non-background native bot agents inside
@@ -196,6 +212,10 @@ export type BotServiceOptions = {
   photoAttachmentsDir?: string;
   /** Applies profile model/thinking to a live canonical agent; absent reports "unsupported". */
   liveConfig?: LiveConfigApplier;
+  /** Routes unaddressed group messages; defaults to isolated local Claude Haiku CLI. */
+  groupRouter?: GroupRouter;
+  /** Best-effort cancel for active group member turns on stop/archive/remove. */
+  cancelAgent?: (agentId: string) => Promise<void>;
 };
 
 export function createBotService(dataPath: Promise<string>, options?: BotServiceOptions) {
@@ -216,6 +236,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   const todoListeners = new Set<() => Promise<void>>();
   const scheduleListeners = new Set<() => Promise<void>>();
   const chatListeners = new Set<(change: ChatChange) => Promise<void>>();
+  const groupListeners = new Set<(change: GroupChange) => Promise<void>>();
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
   const now = options?.now ?? Date.now;
@@ -231,6 +252,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   }, async () => new Set((await (await storeReady).list()).map(bot => bot.id)));
   const workerOwnership = createWorkerOwnershipStore(dataPath);
   const chatStore = createChatStore(dataPath);
+  const groupStore = createGroupStore(dataPath);
   const projectStore = createProjectStore(dataPath, now);
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
@@ -283,6 +305,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     for (const listener of chatListeners) void listener(change).catch(() => undefined);
   }
 
+  function notifyGroupChange(change: GroupChange) {
+    for (const listener of groupListeners) void listener(change).catch(() => undefined);
+  }
+
   function currentHostId(paseo: Paseo): Promise<string> {
     return selfServerId ??= paseo.hosts.list().then((dir) => dir.self.serverId)
       .catch((error) => { selfServerId = undefined; throw error; });
@@ -295,7 +321,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     workerOwnership,
     currentHostId,
     notify,
-    isChatAgent: async (agentId) => Boolean(await chatStore.findByAgentId(agentId)),
+    isChatAgent: async (agentId) =>
+      Boolean(await chatStore.findByAgentId(agentId)) || Boolean(await groupStore.findMemberByAgentId(agentId)),
     options: {
       now: options?.now,
       workspaceMode: options?.workspaceMode,
@@ -314,12 +341,36 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     workspaceMode: options?.workspaceMode,
   });
 
-  /** The bot that owns a canonical or personal chat agent, or a worker recorded under one. */
+  const groupRouter = options?.groupRouter ?? createClaudeCliRouter({
+    cwd: dataPath.then((dir) => join(dir, "group-router")),
+  });
+
+  const groups = createGroupController({
+    groups: groupStore,
+    getBot: async (id) => (await storeReady).get(id),
+    dataPath,
+    currentHostId,
+    now,
+    workspaceMode: options?.workspaceMode,
+    router: groupRouter,
+    cancelAgent: options?.cancelAgent,
+    serializeForBot: chats.serializeForBot,
+    groupChanged: notifyGroupChange,
+  });
+
+  /** The bot that owns a canonical, personal chat, or group member agent, or a worker recorded under one. */
   async function ownerBotIdForAgent(agentId: string): Promise<string | undefined> {
     const store = await storeReady;
-    return (await store.findByAgentId(agentId))?.id
-      ?? (await chatStore.findByAgentId(agentId))?.botId
-      ?? (await workerOwnership.get(agentId))?.botId;
+    const canonical = await store.findByAgentId(agentId);
+    if (canonical) return canonical.id;
+    const chat = await chatStore.findByAgentId(agentId);
+    if (chat) return chat.botId;
+    const member = await groupStore.findMemberByAgentId(agentId);
+    if (member && member.removedAt === null) {
+      const botExists = await store.get(member.botId).then(() => true).catch(() => false);
+      if (botExists) return member.botId;
+    }
+    return (await workerOwnership.get(agentId))?.botId;
   }
 
   function errorCode(error: unknown): string {
@@ -447,6 +498,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           return await chats.serializeForBot(input.id, async () => {
             const bot = await store.get(input.id);
             await chats.archiveForBot(paseo, bot);
+            await groups.handleBotDeleted(paseo, bot);
             await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
             await store.remove(input.id);
             notify();
@@ -846,6 +898,9 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           await recordWorkerOutcome(agent.id, event.outcome.kind);
         }
       }
+      if (await groups.handleAgentTurnAfter(event, paseo, notifications)) {
+        return;
+      }
       if (event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
           !agent.internal && !agent.parentAgentId && !labels["paseo.parent-agent-id"] &&
           !labels["nexus-job"] && !labels["paseo.schedule-id"] &&
@@ -902,6 +957,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
         for (const chat of await chatStore.list()) {
           if (chat.state === "ready" && bots.some((bot) => bot.id === chat.botId)) botByCurrentAgent.set(chat.agentId, chat.botId);
+        }
+        for (const groupFile of await groupStore.listRaw()) {
+          for (const member of groupFile.group.members) {
+            if (bots.some((bot) => bot.id === member.botId)) {
+              botByCurrentAgent.set(member.agentId, member.botId);
+            }
+          }
         }
         const includeArchived = Boolean(input.includeArchived);
         const listed = await listKnownAgents(paseo, true);
@@ -1095,6 +1157,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     handleReloadIdleBots,
     handleBriefings,
+    async handleGroups(input: typeof groupsRpc.input._output, paseo: Paseo, notifications?: PluginNotifications) {
+      try {
+        return await groups.handleRpc(paseo, input, notifications);
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     handleProjects,
     handleTodos,
     migrateTodos: () => todoStore.migrateLegacyDone(),
@@ -1108,6 +1177,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     rolloverState: rollover._state,
     recoverRollover: rollover.recover,
     hasRolloverWork: rollover.hasRecoveryWork,
+    hasGroupWork: groups.hasRecoveryWork,
+    recoverGroups: groups.recover,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
       if (listeners.size === 1) {
@@ -1138,6 +1209,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       chatListeners.add(listener);
       return () => { chatListeners.delete(listener); };
     },
+    subscribeGroups(listener: (change: GroupChange) => Promise<void>) {
+      groupListeners.add(listener);
+      return () => { groupListeners.delete(listener); };
+    },
     subscribeTodos(listener: () => Promise<void>) {
       todoListeners.add(listener);
       if (!stopTodoWatch) {
@@ -1153,6 +1228,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     dispose() {
       rollover.dispose();
+      groups.dispose();
       listeners.clear();
       stopBotWatch?.();
       stopBotWatch = undefined;
@@ -1160,6 +1236,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       todoListeners.clear();
       scheduleListeners.clear();
       chatListeners.clear();
+      groupListeners.clear();
       if (stopTodoWatch) {
         stopTodoWatch();
         stopTodoWatch = null;
@@ -1178,6 +1255,7 @@ export default function contribute(server: PluginServerContext) {
     photoUploadsDir: join(home, "uploads"),
     photoAttachmentsDir: join(home, "paseo-attachments"),
     liveConfig: createLocalLiveConfigApplier(home),
+    cancelAgent: (agentId) => withLocalDaemon(home, "nexus-bots-group-stop", (client) => client.cancelAgent(agentId)),
   });
 
   // Completed to-dos used to stay in a Completed list; they now live in Trash.
@@ -1203,6 +1281,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
   server.handle(projectsRpc, (input) => service.handleProjects(input));
+  server.handle(groupsRpc, (input, { paseo }) => service.handleGroups(input, paseo, server.notifications));
   const usageFile = resolveUsageFilePath();
   server.handle(usageRpc, ({ refresh }) => refresh ? refreshUsage(usageFile) : readUsageHistory(usageFile));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
@@ -1224,6 +1303,10 @@ export default function contribute(server: PluginServerContext) {
     const unsubscribe = service.subscribeChats((change) => push({ changed: true, ...change }));
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
+  server.handle(groupChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeGroups((change) => push({ changed: true, ...change }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
   server.handle(scheduleChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeSchedules(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
@@ -1239,10 +1322,16 @@ export default function contribute(server: PluginServerContext) {
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
   async function recoverRollover() {
     try {
-      const pending = await service.hasRolloverWork();
+      const [pendingRollover, pendingGroups] = await Promise.all([
+        service.hasRolloverWork(),
+        service.hasGroupWork(),
+      ]);
       if (recoveryTimer === undefined) console.log("Bots rollover state loaded");
-      if (pending && !stopped) {
-        await withLocalPaseo(home, (paseo) => service.recoverRollover(paseo));
+      if ((pendingRollover || pendingGroups) && !stopped) {
+        await withLocalPaseo(home, async (paseo) => {
+          if (pendingRollover) await service.recoverRollover(paseo);
+          if (pendingGroups) await service.recoverGroups(paseo, server.notifications);
+        });
       }
     } catch (error) {
       console.error("Bots rollover recovery:", error instanceof Error ? error.message : error);

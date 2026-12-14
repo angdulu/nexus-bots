@@ -428,6 +428,16 @@ export async function restoreArchivedAgent(ref: Pick<ReturnType<PaseoClient["age
   return Boolean(restored && !restored.archivedAt);
 }
 
+/** Sends a group turn prompt to a member's own Paseo agent using idempotent messageId delivery. */
+export async function sendGroupMemberPrompt(
+  paseo: PaseoClient,
+  agentId: string,
+  text: string,
+  messageId: string,
+): Promise<void> {
+  await paseo.agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "queue" });
+}
+
 export function createRolloverController(deps: {
   storeReady: Promise<BotStoreHandle>;
   dataPath: Promise<string>;
