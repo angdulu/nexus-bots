@@ -125,7 +125,7 @@ export function buildWrapUpPrompt(bot: Pick<StoredBot, "name" | "slug">, memoryP
     `[Session Rollover Wrap-up for ${bot.name}]`,
     "Your context window is ready to roll over to a fresh session.",
     "Save ONLY the minimum needed before the new session starts:",
-    `1. Update your private bot memory file \`${memoryPath}\` with active/unfinished threads and continuity context for this conversation (preserve any \`## Role & Tone\` section; keep total size <= ${MEMORY_SOFT_CAP_BYTES} bytes / 8 KiB).`,
+    `1. Using the \`bot_memory\` tool, update your private bot memory (\`${memoryPath}\`) with active/unfinished threads and continuity context for this conversation (preserve any \`## Role & Tone\` section; stay under ${MEMORY_SOFT_CAP_BYTES} bytes).`,
     "2. If this conversation produced a confirmed durable decision, fact, or status change that belongs in shared long-term memory, save it to the right `nexus/` page per `AGENTS.md` and `nexus/schema.md` §4.6 step 8 (do not delete/rename pages or edit admissions prose without approval).",
     "3. For each delegated worker, record its Paseo agent ID, task, status, and any verification, reporting, or follow-up still owed in private bot memory.",
     "4. Reply in one short line stating what was saved (or 'Nothing new to save.').",

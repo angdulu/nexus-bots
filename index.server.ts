@@ -21,6 +21,7 @@ import { listBotAgentOptions, resolveBotConfig, type ProviderCatalog } from "./s
 import { captureBrowserSnapshot, startBrowserLiveView } from "./server/browser.ts";
 import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
+import { createBotMemoryTool, createBotMemoryWatch } from "./server/bot-memory.ts";
 import {
   archiveNativeBotResources,
   createSpaceRefreshAgent,
@@ -240,6 +241,21 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     append: async (input) => (await inboxReady).append(input),
     changed: () => notifyBriefings(),
   });
+  const memoryDir = async () => (await storeReady).paths.memoryDir;
+  async function findBotForAgent(agent: { id: string; metadata?: Record<string, unknown> }) {
+    const store = await storeReady;
+    const metaId = agent.metadata?.[BOT_ID_METADATA_KEY];
+    if (typeof metaId === "string") {
+      const bot = await store.get(metaId).catch(() => undefined);
+      if (bot) return bot;
+    }
+    const bound = await store.findByAgentId(agent.id);
+    if (bound) return bound;
+    const chat = await chatStore.findByAgentId(agent.id);
+    return chat ? await store.get(chat.botId).catch(() => undefined) : undefined;
+  }
+  const botMemoryTool = createBotMemoryTool({ memoryDir, findBot: findBotForAgent });
+  const checkBotMemory = createBotMemoryWatch({ memoryDir });
   const decisionTool = createDecisionTool(decisions, async (id) => (await storeReady).get(id), errorCode);
   // Several clients (sidebar on each device, screens) ask for the list at once after a change
   // event; share one resolution per burst instead of walking Paseo's agents once per caller.
@@ -668,7 +684,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       handoffsDir: store.paths.handoffsDir,
     });
     if (!opened) return;
-    const tools = [...opened.tools, rollover.sendToBotTool];
+    const tools = [...opened.tools, rollover.sendToBotTool, botMemoryTool];
     if (typeof botId !== "string") return { ...opened, tools };
     return { ...opened, tools: [...tools, {
       ...decisionTool,
@@ -754,6 +770,18 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       }
     } catch (error) {
       console.error("Bots turn notification:", error instanceof Error ? error.message : error);
+    }
+    try {
+      const agent = event?.agent as { id?: string; background?: boolean; parentAgentId?: string | null; metadata?: Record<string, unknown> } | undefined;
+      if (event?.outcome?.kind === "completed" && agent?.id && !agent.background && !agent.parentAgentId) {
+        const bot = await findBotForAgent({ id: agent.id, metadata: agent.metadata });
+        if (bot) {
+          await checkBotMemory(bot, (target, messageId, text) =>
+            rollover.sendToBotDetailed(paseo, { id: target.id, messageId, text, activeTurnBehavior: "queue" }));
+        }
+      }
+    } catch (error) {
+      console.error("Bots memory check:", error instanceof Error ? error.message : error);
     }
     return rollover.handleAgentTurnAfter(event, paseo);
   }

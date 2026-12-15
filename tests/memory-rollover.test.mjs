@@ -324,7 +324,7 @@ test("threshold math: 78% for <=200K windows and min(80%, 200K) for larger windo
   assert.equal(isQuotaOrAuthError("prompt is too long"), false);
 });
 
-test("memory cap truncation: strictly <=12 KiB, line-boundary safe, UTF-8 multi-byte safe with warning", () => {
+test("memory cap truncation: strictly <=8 KiB, line-boundary safe, UTF-8 multi-byte safe with warning", () => {
   const shortMem = "# Memory\n- Working on Phase P3\n";
   const shortRes = truncateMemoryContent(shortMem);
   assert.equal(shortRes.truncated, false);
@@ -339,7 +339,7 @@ test("memory cap truncation: strictly <=12 KiB, line-boundary safe, UTF-8 multi-
   assert.equal(cut.truncated, true);
   assert.ok(Buffer.byteLength(cut.text, "utf8") <= MEMORY_HARD_CAP_BYTES);
   assert.equal(cut.includedBytes, Buffer.byteLength(cut.text, "utf8"));
-  assert.match(cut.text, /Truncated at 12 KiB hard cap/);
+  assert.match(cut.text, /Truncated at 8 KiB hard cap/);
   // Valid UTF-8 roundtrip with zero replacement characters
   assert.equal(cut.text.includes("\uFFFD"), false);
   assert.equal(Buffer.from(cut.text, "utf8").toString("utf8"), cut.text);

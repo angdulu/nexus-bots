@@ -4,13 +4,13 @@ import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { BOT_ID_LABEL_KEY, BOT_ID_METADATA_KEY, CHAT_ID_LABEL_KEY, CHAT_ID_METADATA_KEY } from "../shared/bots.ts";
 import { readBotsSnapshot, type StoredBot } from "./store.ts";
 
-export const MEMORY_SOFT_CAP_BYTES = 8 * 1024;
-export const MEMORY_HARD_CAP_BYTES = 12 * 1024;
+export const MEMORY_SOFT_CAP_BYTES = 4 * 1024;
+export const MEMORY_HARD_CAP_BYTES = 8 * 1024;
 export const HANDOFF_MAX_BYTES = 6 * 1024;
 export const HANDOFF_MAX_TURNS = 4;
 
 const TARGET_AGENT_HEADER_RE = /^<!--\s*targetAgentId:\s*([A-Za-z0-9_-]+)\s*-->\s*(?:\r?\n)?/;
-const TRUNCATION_NOTICE = "\n\n[Truncated at 12 KiB hard cap. Keep this memory file concise (<= 8 KiB) by pruning stale threads and moving durable facts to nexus/.]";
+const TRUNCATION_NOTICE = "\n\n[Truncated at 8 KiB hard cap. Use bot_memory to merge or remove stale lines (limit 4 KiB) and move durable facts to nexus/.]";
 
 export type HandoffTurn = {
   user: string;
@@ -274,11 +274,11 @@ export function buildMemorySystemPrompt(input: {
   sections.push(
     "",
     "## Bot Memory Contract",
-    `- Keep \`${memoryPath}\` focused on this bot's conversation continuity, active/unfinished threads, and per-bot role/tone.`,
+    "- Bot memory holds only this bot's continuity: active/unfinished threads and per-bot role/tone. The shared wiki (`nexus/`) holds everything else.",
+    `- Edit it only with the \`bot_memory\` tool (view/add/replace/remove). The tool rejects edits over ${MEMORY_SOFT_CAP_BYTES} bytes; merge or remove stale lines when it does.`,
     "- Save shared facts, decisions, project updates, and standing rules in `nexus/` (per `AGENTS.md`), not only in bot memory.",
     "- To message another bot, use `send_to_bot` with its name; never reuse a remembered agent ID.",
     "- If bot memory conflicts with `nexus/`, `nexus/` always wins.",
-    `- Keep \`${memoryPath}\` concise and under **8 KiB** (${MEMORY_SOFT_CAP_BYTES} bytes soft cap; truncated at 12 KiB hard cap).`,
     "",
     "## Current Bot Memory",
     memory.text || "(empty — no memory saved yet)",

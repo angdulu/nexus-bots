@@ -161,6 +161,8 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
   const agentTools = new Map([
     ["server/rollover.ts", ["send_to_bot"]],
     ["server/decisions.ts", ["decision_inbox"]],
+    // Private bot memory, capped at write time.
+    ["server/bot-memory.ts", ["bot_memory"]],
     ["server/cards.ts", ["bighelp_render_card"]],
     // Signed Feed posts on explicit request, from a bot's own current chat only.
     ["server/feed-posts.ts", ["nexus_post_to_feed"]],
