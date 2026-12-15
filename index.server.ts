@@ -32,7 +32,7 @@ import { createPhotoPreviewStore } from "./server/photo-previews.ts";
 import { photoBelongs, type ScopedTimelineEntry } from "./server/photo-scope.ts";
 import { createFeedPostTool } from "./server/feed-posts.ts";
 import { withLocalPaseo } from "./server/rollover-startup.ts";
-import { createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
+import { COMPACT_MESSAGE_PREFIX, createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createChatController, createChatStore } from "./server/chats.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
@@ -290,6 +290,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     workerOwnership,
     currentHostId,
     notify,
+    readyChatOwner: async (agentId) => {
+      const chat = await chatStore.findByAgentId(agentId);
+      return chat?.state === "ready" ? chat.botId : undefined;
+    },
     isChatAgent: async (agentId) => Boolean(await chatStore.findByAgentId(agentId)),
     options: {
       now: options?.now,
@@ -705,6 +709,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     paseo: Paseo,
     notifications?: PluginNotifications,
   ) {
+    if (event?.turnId?.startsWith("acp:" + COMPACT_MESSAGE_PREFIX)) return;
     await handleStaleBotTurn(event, paseo);
     try {
       const agent = event?.agent as (PluginHookEvents["agent.turn.after"]["agent"] & {
@@ -758,6 +763,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           const ref = paseo.agents.ref(agent.id);
           const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
           const entries = (page?.entries ?? []) as Array<{ turnId?: string; item?: { type?: string; text?: string; messageId?: string; clientMessageId?: string } }>;
+          if (entries.some(({ turnId: id, item }) => id === turnId && item?.type === "user_message" &&
+              (item.clientMessageId?.startsWith(COMPACT_MESSAGE_PREFIX) || item.messageId?.startsWith(COMPACT_MESSAGE_PREFIX)))) return;
           const last = entries.filter((entry) => entry.turnId === turnId && entry.item?.type === "assistant_message")
             .filter((entry) => !String(entry.item?.messageId ?? entry.item?.clientMessageId ?? "").startsWith("system:rollover:"))
             .at(-1);
@@ -783,7 +790,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     } catch (error) {
       console.error("Bots memory check:", error instanceof Error ? error.message : error);
     }
-    return rollover.handleAgentTurnAfter(event, paseo);
+    await rollover.handleAgentTurnAfter(event, paseo);
+    await rollover.compactGeminiAfterTurn(event, paseo).catch(error => {
+      console.error("Gemini auto-compact:", error instanceof Error ? error.message : error);
+    });
   }
 
   return {

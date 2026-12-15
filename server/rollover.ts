@@ -33,6 +33,7 @@ import {
   type RawTimelineEntry,
 } from "../shared/rollover-turns.ts";
 
+export const COMPACT_MESSAGE_PREFIX = "system:gemini-compact:";
 export const STANDARD_WINDOW_MAX_TOKENS = 200_000;
 export const STANDARD_WINDOW_RATIO = 0.78;
 export const LARGE_WINDOW_RATIO = 0.80;
@@ -437,6 +438,7 @@ export function createRolloverController(deps: {
   notify: () => void;
   options?: RolloverControllerOptions;
   /** Durable personal chat binding lookup; such agents are never redirected or archived as stale. */
+  readyChatOwner?: (agentId: string) => Promise<string | undefined>;
   isChatAgent?: (agentId: string) => Promise<boolean>;
 }) {
   const debounceMs = deps.options?.debounceMs ?? DEFAULT_ROLLOVER_DEBOUNCE_MS;
@@ -1617,6 +1619,67 @@ export function createRolloverController(deps: {
     }
   }
 
+  // Temporary workaround for google-antigravity/antigravity-cli#1812. ACP ignores
+  // AGY_CLI_AUTO_COMPACT_OVERRIDE. Never rotate or replace a session here.
+  async function compactGeminiAfterTurn(event: FinishedTurn, paseo: PaseoClient) {
+    const { agent, turnId, outcome } = event;
+    if (process.env.NEXUS_GEMINI_AUTO_COMPACT === "0" || !agent?.id || agent.provider !== "antigravity" || !turnId ||
+        outcome?.kind !== "completed" || agent.background || agent.parentAgentId ||
+        turnId.includes(COMPACT_MESSAGE_PREFIX)) return;
+    const store = await deps.storeReady;
+    const primary = await store.findByAgentId(agent.id);
+    const botId = primary?.id ?? await deps.readyChatOwner?.(agent.id);
+    if (!botId) return;
+    await serializeBot(botId, async () => {
+      if (rollingOver.has(botId) || await recovery.get(agent.id)) return;
+      const bot = await store.get(botId);
+      if (primary ? bot.agentId !== agent.id || bot.rollover?.enabled :
+          await deps.readyChatOwner?.(agent.id) !== botId) return;
+      const ref = paseo.agents.ref(agent.id);
+      const snap = (await ref.refresh())?.agent;
+      if (!snap || snap.id !== agent.id || snap.provider !== "antigravity" ||
+          !/^gemini-/i.test(snap.model ?? "") || !isOwnedNativeAgent(snap, bot) ||
+          isChatAgent(snap) !== (primary == null) || snap.archivedAt || snap.background ||
+          agentParentId(snap) || snap.labels?.["nexus-job"] || snap.labels?.["paseo.schedule-id"] ||
+          snap.status !== "idle" || snap.activeTurn || isBusy(snap)) return;
+      const used = snap.lastUsage?.contextWindowUsedTokens;
+      if (typeof used !== "number" || !Number.isFinite(used) || used <= 0) return;
+
+      // A compaction itself can report the old, high usage. Re-arm only after
+      // a subsequent regular turn reports a smaller context, even across reloads.
+      const dir = join(await deps.dataPath, "gemini-compaction");
+      const file = join(dir, createHash("sha256").update(agent.id).digest("hex") + ".json");
+      const state = await readFile(file, "utf8").then(raw => JSON.parse(raw)).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (used < 200_000) {
+        if (state?.latched) await writeJsonAtomic(file, { ...state, latched: false });
+        return;
+      }
+      if (state?.latched || state?.turnId === turnId) return;
+      const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
+      const prompt = page?.entries.findLast(({ item }) => item.type === "user_message" ||
+        (item.type === "tool_call" && item.agentMessage?.event === "message"));
+      if (!prompt || prompt.turnId !== turnId) return;
+      if (prompt.item.type === "user_message" &&
+          (/^\/compact(?:\s|$)/i.test(prompt.item.text.trim()) ||
+           hasMessageIdPrefix(prompt.item, COMPACT_MESSAGE_PREFIX))) return;
+      const queue = await inspectQueue(ref);
+      if (queue.status !== "ok" || queue.held || queue.items.length) return;
+      const messageId = COMPACT_MESSAGE_PREFIX + createHash("sha256").update(JSON.stringify([agent.id, turnId])).digest("hex");
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeJsonAtomic(file, { latched: true, turnId });
+      try {
+        await ref.send("/compact", { messageId, activeTurnBehavior: "queue" });
+      } catch (error) {
+        // Permit retry on a different turn, never on duplicate delivery.
+        await writeJsonAtomic(file, { latched: false, turnId });
+        throw error;
+      }
+    });
+  }
+
   async function handleAgentTurnAfter(
     event: PluginHookEvents["agent.turn.after"],
     paseo: PaseoClient,
@@ -1790,6 +1853,7 @@ export function createRolloverController(deps: {
     listPendingChildHandovers,
     hasRecoveryWork: async () => (await recovery.list()).length > 0,
     recover,
+    compactGeminiAfterTurn,
     handleAgentTurnAfter,
     manualRollover,
     reloadIdleBots,
