@@ -17,6 +17,8 @@ import {
   createNativeBotAgent,
   extractAgentConfigFromSnapshot,
   isChatAgent,
+  isGroupAgent,
+  isSecondaryAgent,
   isOwnedNativeAgent,
   openOrCreateNativeAgent,
   type NativeWorkspaceMode,
@@ -169,8 +171,8 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   const extra = snap as AgentSnapshot & { internal?: boolean; parentAgentId?: string | null };
   if (snap.archivedAt || snap.background || extra.internal || extra.parentAgentId) return true;
   if (!isOwnedNativeAgent(snap, bot)) return true;
-  // Personal chats share the bot identity but are never part of the canonical lifecycle.
-  if (isChatAgent(snap)) return true;
+  // Personal chats and group members must stay outside the canonical lifecycle on rollback.
+  if (isSecondaryAgent(snap)) return true;
   const labels = snap.labels ?? {};
   if (labels["paseo.parent-agent-id"]) return true;
   // Keep historical linked chats out of the bot lifecycle even if their bot ID matches.
@@ -578,7 +580,8 @@ export function createRolloverController(deps: {
     { agent, turnId }: PluginHookEvents["agent.turn.before"],
     paseo: PaseoClient,
   ): Promise<void> {
-    if (!agent?.id || agent.background || agent.parentAgentId || turnId?.startsWith("system:rollover:")) return;
+    if (!agent?.id || agent.background || agent.parentAgentId || isGroupAgent(agent) ||
+        turnId?.startsWith("system:rollover:")) return;
     const store = await deps.storeReady;
     const bots = await store.list();
     if (bots.some((bot) => bot.agentId === agent.id)) return;
@@ -1150,7 +1153,7 @@ export function createRolloverController(deps: {
 
       if (entry.kind === "archive") {
         if (!bot.agentId || bot.agentId === agentId) return null;
-        if (!isOwnedNativeAgent(snap, bot)) {
+        if (isSecondaryAgent(snap) || !isOwnedNativeAgent(snap, bot)) {
           await recovery.set(agentId);
           return null;
         }

@@ -123,6 +123,19 @@ export function isChatAgent(snap: AgentIdentity | null | undefined): boolean {
   return readChatId(snap) !== null;
 }
 
+/** Reads future group markers without loading or mutating the future group store on rollback. */
+export function isGroupAgent(snap: AgentIdentity | null | undefined): boolean {
+  return [
+    snap?.metadata?.["nexus-bots.group-id"],
+    snap?.labels?.["nexus-bots.group-id"],
+    snap?.metadata?.["nexus-bots.group-member-id"],
+  ].some((value) => typeof value === "string" && Boolean(value.trim()));
+}
+
+export function isSecondaryAgent(snap: AgentIdentity | null | undefined): boolean {
+  return isChatAgent(snap) || isGroupAgent(snap);
+}
+
 export function isOwnedNativeAgent(snap: AgentIdentity | null | undefined, bot: Pick<StoredBot, "id">): boolean {
   if (!snap) return false;
   return snap.metadata?.[BOT_ID_METADATA_KEY] === bot.id || snap.labels?.[BOT_ID_LABEL_KEY] === bot.id;
@@ -295,7 +308,7 @@ export async function archiveNativeBotAgent(
   if (!agentId) return null;
   const ref = paseo.agents.ref(agentId);
   const snap = (snapshot ?? await ref.refresh().catch(() => null))?.agent;
-  if (!snap || snap.archivedAt || !isOwnedNativeAgent(snap, bot)) return null;
+  if (!snap || snap.archivedAt || isGroupAgent(snap) || !isOwnedNativeAgent(snap, bot)) return null;
   await ref.archive();
   return ref.id;
 }
@@ -329,7 +342,7 @@ export async function openOrCreateNativeAgent(
       snap.workspaceId === bot.workspaceId &&
       snap.cwd === cwd &&
       isOwnedNativeAgent(snap, bot) &&
-      !isChatAgent(snap) &&
+      !isSecondaryAgent(snap) &&
       ws &&
       workspaceMatchesMode(ws, bot.id, cwd, workspaceMode)
     ) {

@@ -74,6 +74,7 @@ const readableErrors = new Set([
   "CHAT_ID_IN_USE",
   "CHAT_AGENT_UNAVAILABLE",
   "CHAT_AGENT_CONFLICT",
+  "CHAT_ARCHIVED",
   "DECISION_NOT_FOUND",
   "DECISION_CLOSED",
   "DECISION_PENDING",
@@ -292,7 +293,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     notify,
     readyChatOwner: async (agentId) => {
       const chat = await chatStore.findByAgentId(agentId);
-      return chat?.state === "ready" ? chat.botId : undefined;
+      return chat?.state === "ready" && chat.archivedAt === null ? chat.botId : undefined;
     },
     isChatAgent: async (agentId) => Boolean(await chatStore.findByAgentId(agentId)),
     options: {
@@ -773,7 +774,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         let bot = await store.findByAgentId(agent.id);
         if (!bot) {
           const chat = await chatStore.findByAgentId(agent.id);
-          if (chat?.state === "ready") {
+          if (chat?.state === "ready" && chat.archivedAt === null) {
             await chats.touch(agent.id).catch(() => undefined);
             bot = await store.get(chat.botId).catch(() => undefined);
           }

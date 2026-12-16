@@ -28,6 +28,8 @@ const chatRecordSchema = z.object({
   state: z.enum(["pending", "ready"]),
   createdAt: z.number(),
   updatedAt: z.number(),
+  // Later versions may have archived this chat. Preserve the marker on every save.
+  archivedAt: z.number().nullable().default(null),
 });
 export type ChatRecord = z.infer<typeof chatRecordSchema>;
 
@@ -188,7 +190,7 @@ export function createChatController(deps: {
   async function listChats(botId: string): Promise<BotChat[]> {
     const bot = await deps.getBot(botId);
     return (await deps.chats.list(bot.id))
-      .filter((chat) => chat.state === "ready" && chat.agentId !== bot.agentId)
+      .filter((chat) => chat.state === "ready" && chat.archivedAt === null && chat.agentId !== bot.agentId)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(toBotChat);
   }
@@ -206,8 +208,10 @@ export function createChatController(deps: {
         state: "pending",
         createdAt: at,
         updatedAt: at,
+        archivedAt: null,
       });
       if (record.botId !== bot.id) throw new Error("CHAT_ID_IN_USE");
+      if (record.archivedAt !== null) throw new Error("CHAT_ARCHIVED");
       // A repeated create with the same client chat ID is idempotent: it resumes or reopens.
       const ready = record.state === "ready" ? await resume(paseo, bot, record) : await materialize(paseo, bot, record, hostId);
       return { agent: agentRef(hostId, ready.agentId), chat: toBotChat(ready) };
@@ -227,6 +231,7 @@ export function createChatController(deps: {
     return serializeForBot(botId, async () => {
       const [bot, hostId] = await Promise.all([deps.getBot(botId), deps.currentHostId(paseo)]);
       const record = await ownedRecord(bot.id, chatId);
+      if (record.archivedAt !== null) throw new Error("CHAT_ARCHIVED");
       const ready = record.state === "ready" ? await resume(paseo, bot, record) : await materialize(paseo, bot, record, hostId);
       return { agent: agentRef(hostId, ready.agentId), chat: toBotChat(ready) };
     });
@@ -234,7 +239,9 @@ export function createChatController(deps: {
 
   async function touch(agentId: string): Promise<void> {
     const record = await deps.chats.findByAgentId(agentId);
-    if (record?.state === "ready") await deps.chats.update(record.chatId, { updatedAt: deps.now() });
+    if (record?.state === "ready" && record.archivedAt === null) {
+      await deps.chats.update(record.chatId, { updatedAt: deps.now() });
+    }
   }
 
   async function archiveForBot(paseo: PaseoClient, bot: StoredBot): Promise<void> {
