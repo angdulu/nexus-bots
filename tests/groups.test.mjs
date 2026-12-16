@@ -31,6 +31,7 @@ function createGroupMockPaseo() {
     failCreateCount: 0,
     failSendAgents: new Set(),
     loseNextSendAck: new Set(),
+    beforeSendAck: null,
     failTimelines: new Set(),
     queues: new Map(),
     resumePrompt: undefined,
@@ -142,6 +143,7 @@ function createGroupMockPaseo() {
           async send(text, opts) {
             if (state.failSendAgents.has(id)) throw new Error("AGENT_UNAVAILABLE");
             state.sent.push({ agentId: id, text, opts: structuredClone(opts ?? {}) });
+            await state.beforeSendAck?.(id, opts);
             if (state.loseNextSendAck.delete(id)) {
               throw Object.assign(new Error("Timed out waiting for send acknowledgement"), { code: "DAEMON_REQUEST_TIMEOUT" });
             }
@@ -150,7 +152,11 @@ function createGroupMockPaseo() {
             async list() { return { items: structuredClone(state.queues.get(id) ?? []) }; },
             async withdraw(messageId) {
               state.withdrawn.push({ agentId: id, messageId });
-              return { ok: true };
+              const items = state.queues.get(id) ?? [];
+              const item = items.find((entry) => entry.id === messageId && entry.state === "queued");
+              if (!item) return { withdrawn: false, reason: "not_found" };
+              state.queues.set(id, items.filter((entry) => entry.id !== messageId));
+              return { withdrawn: true, item };
             },
           },
           timeline: {
@@ -618,6 +624,10 @@ test("stop aborts routing, cancels pending turns, and drops stale late replies",
   await groupRpc({ op: "send", groupId: "grp-stop", eventId: "u-turn-stop", text: "@atlas run task" });
   const sentTurn = mock.state.sent.at(-1);
   assert.equal(sentTurn.agentId, mAtlas.agentId);
+  const active = mock.state.agents.find((agent) => agent.id === mAtlas.agentId);
+  active.status = "running";
+  active.activeTurn = { turnId: "active-group-turn" };
+  mock.pushTurnTimeline(mAtlas.agentId, active.activeTurn.turnId, sentTurn.opts.messageId, null);
 
   const stoppedTurn = await groupRpc({ op: "stop", groupId: "grp-stop" });
   assert.equal(stoppedTurn.group.run.status, "idle");
@@ -907,6 +917,51 @@ test("a lost initial send acknowledgement keeps the original group turn pending"
   assert.equal(finished.group.run.status, "idle");
   assert.deepEqual(finished.events.filter((event) => event.kind === "message.member").map((event) => event.text),
     ["The report is ready."]);
+});
+
+test("stop withdraws its queued message without cancelling the member's other work", async (t) => {
+  const { mock, mAtlas, agent, groupRpc, rows, prompt, promptId } = await inFlightGroup(t);
+  agent.activeTurn = { turnId: "active-personal-turn" };
+  rows(agent.activeTurn.turnId, prompt("personal-message"));
+  mock.state.queues.set(mAtlas.agentId, [{ id: promptId, state: "queued" }]);
+  await groupRpc({ op: "stop", groupId: "g" });
+  assert.deepEqual(mock.state.queues.get(mAtlas.agentId), []);
+  assert.deepEqual(mock.state.cancelled, []);
+});
+
+test("stop removes a group resend that reaches the queue while stop is in progress", async (t) => {
+  const { mock, mAtlas, agent, groupRpc, restart, recover, read, promptId } = await inFlightGroup(t);
+  const svc = restart();
+  agent.status = "idle";
+  await recover(svc);
+  let startSend;
+  const started = new Promise((resolve) => { startSend = resolve; });
+  let finishSend;
+  const sendMayFinish = new Promise((resolve) => { finishSend = resolve; });
+  mock.state.beforeSendAck = async (id, options) => {
+    startSend();
+    await sendMayFinish;
+    mock.state.queues.set(id, [{ id: options.messageId, state: "queued" }]);
+  };
+  const resending = recover(svc, 60_000);
+  await started;
+  const stopping = groupRpc({ op: "stop", groupId: "g" }, svc);
+  let stoppedLocally = false;
+  const deadline = Date.now() + 1_000;
+  while (Date.now() < deadline) {
+    if ((await read(svc)).run.status === "idle") {
+      stoppedLocally = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  finishSend();
+  await Promise.all([resending, stopping]);
+  assert.equal(stoppedLocally, true);
+  assert.equal((await read(svc)).run.status, "idle");
+  assert.deepEqual(mock.state.queues.get(mAtlas.agentId) ?? [], []);
+  assert.deepEqual(mock.state.cancelled, []);
+  assert.deepEqual(mock.state.sent.map((send) => send.opts.messageId), [promptId, promptId]);
 });
 
 test("a lost resend acknowledgement keeps the same ID until its reply arrives", async (t) => {

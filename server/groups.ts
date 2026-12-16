@@ -153,7 +153,20 @@ export function createGroupController(deps: {
   const quietTurns = new Map<string, { since: number; resent: boolean }>();
   /** Turns whose text recovery already recorded (agent and turn ID), so a late event adds nothing. */
   const reconciledTurns = new Set<string>();
+  /** Order dispatch, retry and stop I/O for each member without holding the group record lock. */
+  const memberWork = new Map<string, Promise<unknown>>();
   let disposed = false;
+
+  async function serializeMemberWork<T>(agentId: string, work: () => Promise<T>): Promise<T> {
+    const previous = memberWork.get(agentId);
+    const next = (previous ?? Promise.resolve()).catch(() => undefined).then(work);
+    memberWork.set(agentId, next);
+    try {
+      return await next;
+    } finally {
+      if (memberWork.get(agentId) === next) memberWork.delete(agentId);
+    }
+  }
 
   function serializeForBots<T>(botIds: readonly string[], work: () => Promise<T>): Promise<T> {
     if (!deps.serializeForBot) return work();
@@ -335,15 +348,24 @@ export function createGroupController(deps: {
 
   async function cancelAgentWork(paseo: PaseoClient, turns: readonly Pick<InFlightTurn, "agentId" | "messageId">[]) {
     for (const turn of turns) {
-      try {
+      await serializeMemberWork(turn.agentId, async () => {
         const ref = paseo.agents.ref(turn.agentId);
         if (ref.queue && typeof ref.queue.withdraw === "function") {
-          await ref.queue.withdraw(turn.messageId).catch(() => undefined);
+          const removed = await ref.queue.withdraw(turn.messageId).catch(() => null);
+          if (removed?.withdrawn) return;
         }
-      } catch { /* ignore queue errors */ }
-      if (deps.cancelAgent) {
-        await deps.cancelAgent(turn.agentId).catch(() => undefined);
-      }
+        if (!deps.cancelAgent) return;
+        const snapshot = await ref.refresh().catch(() => null);
+        const activeTurnId = snapshot?.agent?.status === "running" ? snapshot.agent.activeTurn?.turnId : null;
+        if (!activeTurnId) return;
+        const timeline = await readTurns(paseo, turn.agentId, RECONCILE_TIMELINE_LIMIT);
+        if (!timeline?.some((entry) => entry.turnId === activeTurnId && entry.promptIds.includes(turn.messageId))) return;
+        // The SDK cancels the agent, not a turn. Revalidate immediately before issuing it.
+        const current = await ref.refresh().catch(() => null);
+        if (current?.agent?.status === "running" && current.agent.activeTurn?.turnId === activeTurnId) {
+          await deps.cancelAgent(turn.agentId).catch(() => undefined);
+        }
+      });
     }
   }
 
@@ -579,6 +601,22 @@ export function createGroupController(deps: {
     record.unseenByMember[memberId] = list.filter((item) => item.seq > maxSeq);
   }
 
+  async function currentDispatchTurn(groupId: string, turn: InFlightTurn, state: "mark" | "retry"): Promise<boolean> {
+    return deps.groups.serialize(groupId, async () => {
+      if (disposed) return false;
+      const record = await deps.groups.get(groupId);
+      if (!record || record.group.archivedAt !== null || record.generation !== turn.generation) return false;
+      const current = record.inFlight[turn.memberId];
+      if (!current || current.messageId !== turn.messageId || current.sent !== (state === "retry")) return false;
+      if (!record.group.members.some((member) => member.memberId === turn.memberId && member.removedAt === null)) return false;
+      if (state === "mark") {
+        current.sent = true;
+        await deps.groups.save(record);
+      }
+      return true;
+    });
+  }
+
   async function dispatchPreparedTurns(
     paseo: PaseoClient,
     groupId: string,
@@ -610,23 +648,14 @@ export function createGroupController(deps: {
       let sending = false;
       try {
         await ensureMemberAgent(paseo, preCheck.bot, groupId, preCheck.groupName, preCheck.member, hostId);
-        // Re-check generation after async agent creation/restore so stop/remove never leaks a prompt.
-        const stillValid = await deps.groups.serialize(groupId, async () => {
-          const record = await deps.groups.get(groupId);
-          if (!record || record.group.archivedAt !== null || record.generation !== turn.generation) return false;
-          const current = record.inFlight[turn.memberId];
-          if (!current || current.messageId !== turn.messageId) return false;
-          const member = record.group.members.find((m) => m.memberId === turn.memberId && m.removedAt === null);
-          if (!member) return false;
-          // Persist before I/O so a lost acknowledgement or restart goes through reconciliation.
-          current.sent = true;
-          await deps.groups.save(record);
+        const attempted = await serializeMemberWork(turn.agentId, async () => {
+          // Re-check generation after async creation/restore and persist before transport I/O.
+          if (!await currentDispatchTurn(groupId, turn, "mark")) return false;
+          sending = true;
+          await sendGroupMemberPrompt(paseo, turn.agentId, turn.prompt, turn.messageId);
           return true;
         });
-        if (!stillValid) continue;
-
-        sending = true;
-        await sendGroupMemberPrompt(paseo, turn.agentId, turn.prompt, turn.messageId);
+        if (!attempted) continue;
         sendConfirmed = true;
       } catch (error) {
         sendError = sending ? definiteGroupSendRejection(error) : sendErrorReason(error);
@@ -1517,7 +1546,7 @@ export function createGroupController(deps: {
    * Decides how a sent turn ended when no completion event settled it. Null means it is still
    * queued or running, or its state is unknown, so the next pass looks again.
    */
-  async function reconcileOutcome(paseo: PaseoClient, inFlight: InFlightTurn): Promise<TurnOutcome | null> {
+  async function reconcileOutcome(paseo: PaseoClient, groupId: string, inFlight: InFlightTurn): Promise<TurnOutcome | null> {
     const { agentId, messageId } = inFlight;
     const ref = paseo.agents.ref(agentId);
     const wait = () => {
@@ -1553,15 +1582,18 @@ export function createGroupController(deps: {
     }
     if (!agent || agent.archivedAt) return { kind: "failed", reason: "GROUP_AGENT_UNAVAILABLE" };
     if (quiet.resent) return { kind: "failed", reason: "GROUP_DELIVERY_UNCONFIRMED" };
-    try {
-      // Paseo ignores a message ID it already delivered, so this can only deliver a lost prompt.
-      await sendGroupMemberPrompt(paseo, agentId, inFlight.prompt, messageId);
-    } catch (error) {
-      const reason = definiteGroupSendRejection(error);
-      if (reason) return { kind: "failed", reason };
-    }
-    quietTurns.set(messageId, { since: deps.now(), resent: true });
-    return null;
+    return serializeMemberWork(agentId, async () => {
+      if (!await currentDispatchTurn(groupId, inFlight, "retry") || quietTurns.get(messageId)?.resent) return null;
+      try {
+        // Paseo ignores a message ID it already delivered, so this can only deliver a lost prompt.
+        await sendGroupMemberPrompt(paseo, agentId, inFlight.prompt, messageId);
+      } catch (error) {
+        const reason = definiteGroupSendRejection(error);
+        if (reason) return { kind: "failed", reason };
+      }
+      quietTurns.set(messageId, { since: deps.now(), resent: true });
+      return null;
+    });
   }
 
   async function reconcileSentTurn(
@@ -1570,7 +1602,7 @@ export function createGroupController(deps: {
     inFlight: InFlightTurn,
     notifications?: PluginNotifications,
   ): Promise<void> {
-    const outcome = await reconcileOutcome(paseo, inFlight);
+    const outcome = await reconcileOutcome(paseo, groupId, inFlight);
     if (!outcome || disposed) return;
     const settled = await deps.groups.serialize(groupId, async () => {
       const record = await deps.groups.get(groupId);
