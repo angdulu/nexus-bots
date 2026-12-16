@@ -471,27 +471,52 @@ export function createRolloverController(deps: {
 
   async function processRecovery(paseo: PaseoClient, agentId: string, finished?: FinishedTurn): Promise<string | null> {
     return serializeAgent(agentId, async () => {
-      const entry = await recovery.get(agentId);
+      let entry = await recovery.get(agentId);
       if (!entry) return null;
-      if (now() - entry.createdAt >= ROLLOVER_STATE_TTL_MS) {
+      if (!(entry.kind === "archive" && entry.resume) && now() - entry.createdAt >= ROLLOVER_STATE_TTL_MS) {
         await recovery.set(agentId);
         return null;
+      }
+
+      const store = await deps.storeReady;
+      let bot = await store.get(entry.botId).catch((error) => {
+        if (error instanceof Error && error.message === "BOT_NOT_FOUND") return undefined;
+        throw error;
+      });
+      if (!bot) {
+        await recovery.set(agentId);
+        return null;
+      }
+
+      if (entry.kind === "archive" && entry.resume) {
+        const resume = entry.resume;
+        if (bot.agentId !== agentId && bot.agentId !== resume.targetAgentId) return null;
+        const targetRef = paseo.agents.ref(resume.targetAgentId);
+        const target = (await targetRef.refresh())?.agent;
+        if (!target || target.id !== resume.targetAgentId || target.workspaceId !== resume.workspaceId ||
+            isDisallowedAgent(target, bot)) return null;
+        // A restart can land after the durable write and before the binding update.
+        if (bot.agentId === agentId) {
+          bot = await store.bind(bot.id, { workspaceId: resume.workspaceId, agentId: resume.targetAgentId });
+          deps.notify();
+        }
+        const queue = await inspectQueue(targetRef);
+        const queued = queue.status === "ok" && queue.items.some((item) => item.id === resume.messageId);
+        const page = queued ? null : await targetRef.timeline.refetch({ direction: "tail", limit: 200, wholeTurns: true })
+          .catch(() => null);
+        const recorded = page?.entries.some(({ item }) => item.type === "user_message" &&
+          (item.messageId === resume.messageId || item.clientMessageId === resume.messageId));
+        if (!queued && !recorded) {
+          await targetRef.send(resume.text, { messageId: resume.messageId, activeTurnBehavior: "queue" });
+        }
+        entry = { ...entry, resume: undefined };
+        await recovery.set(agentId, entry);
       }
 
       const ref = paseo.agents.ref(agentId);
       const snapshot = await ref.refresh();
       const snap = snapshot?.agent;
       if (!snap || snap.archivedAt) {
-        await recovery.set(agentId);
-        return null;
-      }
-
-      const store = await deps.storeReady;
-      const bot = await store.get(entry.botId).catch((error) => {
-        if (error instanceof Error && error.message === "BOT_NOT_FOUND") return undefined;
-        throw error;
-      });
-      if (!bot) {
         await recovery.set(agentId);
         return null;
       }
@@ -792,27 +817,23 @@ export function createRolloverController(deps: {
         direction: "archived",
       });
 
-      // Record the archive before switching the binding. Recovery checks the binding
-      // before archiving, so a failed switch leaves the current session alone.
+      // Persist both the archive and any unanswered prompt before changing the binding.
       await recovery.set(oldAgentId, {
         kind: "archive", botId: bot.id, createdAt: now(), waitForQueue: readiness.atHardCeiling,
+        ...(card.resumed ? {
+          resume: {
+            workspaceId: created.workspaceId,
+            targetAgentId: created.agentId,
+            messageId: `${ROLLOVER_RESUME_PREFIX}${created.agentId}`,
+            text: resumeText,
+          },
+        } : {}),
       });
       await store.bind(bot.id, { workspaceId: created.workspaceId, agentId: created.agentId });
       deps.notify();
 
+      // A transport error leaves the saved request in place for startup and periodic recovery.
       await processRecovery(paseo, oldAgentId).catch((error) => logRecoveryError("archive", oldAgentId, error));
-
-      if (card.resumed) {
-        try {
-          await paseo.agents.ref(created.agentId).send(resumeText, {
-            messageId: `${ROLLOVER_RESUME_PREFIX}${created.agentId}`,
-            activeTurnBehavior: "queue",
-          });
-        } catch (error) {
-          console.error(`Bots rollover resume (${bot.slug}):`, error instanceof Error ? error.message : error);
-          await appendRolloverItem(paseo, created.agentId, { ...card, resumed: false });
-        }
-      }
     } finally {
       rollingOver.delete(botId);
     }

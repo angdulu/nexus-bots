@@ -20,6 +20,12 @@ const rolloverEntry = z.discriminatedUnion("kind", [
     kind: z.literal("archive"),
     waitForQueue: z.boolean(),
     relay: queuedRelay.optional(),
+    resume: z.object({
+      targetAgentId: z.string(),
+      workspaceId: z.string(),
+      text: z.string(),
+      messageId: z.string(),
+    }).optional(),
   }),
   work.extend({
     kind: z.literal("child"),

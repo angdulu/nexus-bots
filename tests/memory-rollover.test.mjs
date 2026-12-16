@@ -871,6 +871,51 @@ test("bot sends wait for overflow recovery and keep their receipt across later r
   assert.equal(state.sendCalls.length, 2);
 });
 
+test("an unanswered overflow prompt is persisted before replay and retried after restart", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-overflow-resume-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "plugin");
+  const botsDir = join(root, "bots");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  const options = { botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 } };
+  let failedOnce = false;
+  const { paseo, state } = createRolloverMockPaseo({
+    async onSend(request, state) {
+      state.sendCalls.push(request);
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error("Fixture transport interruption");
+      }
+    },
+  });
+  const service = createBotService(Promise.resolve(dataDir), options);
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Fixture", cwd } }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  state.timelines[first.id] = [{ turnId: "overflow", item: { type: "user_message", text: "Finish the fixture report." } }];
+  const replacement = await overflowSession(service, paseo, state, first.id);
+  const resumeId = ROLLOVER_RESUME_PREFIX + replacement;
+  assert.deepEqual(state.sendCalls.map((call) => call.opts.messageId), [resumeId]);
+  const pending = await createRolloverStore(Promise.resolve(dataDir)).get(first.id);
+  assert.deepEqual(pending?.resume, {
+    targetAgentId: replacement,
+    workspaceId: state.createdAgents.at(-1).agent.workspaceId,
+    text: "Finish the fixture report.",
+    messageId: resumeId,
+  });
+  service.dispose();
+
+  const restarted = createBotService(Promise.resolve(dataDir), options);
+  t.after(() => restarted.dispose());
+  await restarted.recoverRollover(paseo);
+  assert.deepEqual(state.sendCalls.map(({ agentId, prompt, opts }) => [agentId, prompt, opts.messageId]),
+    Array(2).fill([replacement, "Finish the fixture report.", resumeId]));
+  assert.equal(state.archivedAgents.includes(first.id), true);
+  await restarted.recoverRollover(paseo);
+  assert.equal(state.sendCalls.length, 2);
+});
+
 test("overflow recovery keeps the live session config; legacy linked chats stay excluded", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-bots-"));
