@@ -680,12 +680,23 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           detachedAt: null,
           now: now(),
         }).catch(() => undefined);
-        // Keep the host's default window for chats. Only bot-owned Claude workers
-        // receive this launch override, including when their runtime resumes.
+        // Launch overrides only for interactive Nexus workers. Preserve chat defaults.
         if (request.provider === "claude" && request.purpose === "interactive") {
           return {
             ...request,
             env: { ...request.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000" },
+          };
+        }
+        if (request.provider === "codex" && request.purpose === "interactive" && !request.wrap) {
+          // Some Codex models default to 272K. Leave headroom above the threshold.
+          // Paseo supplies the executable and arguments as distinct positional values.
+          return {
+            ...request,
+            wrap: [
+              "/bin/sh", "-c",
+              'exec "$@" -c model_context_window=640000 -c model_auto_compact_token_limit=512000',
+              "nexus-codex-worker",
+            ] as const,
           };
         }
       }

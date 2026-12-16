@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -439,7 +440,42 @@ test("only bot-owned Claude workers use the larger context on launch and resume"
   assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "200000");
   assert.equal(await open("outside", "unrelated-agent"), undefined);
   assert.equal(await open("history", main.id, { purpose: "history" }), undefined);
-  for (const provider of ["codex", "antigravity"]) {
-    assert.equal(await open("other-" + provider, main.id, { provider }), undefined);
+  assert.equal(await open("other", main.id, { provider: "antigravity" }), undefined);
+});
+
+test("Codex worker launch preserves argv and scopes both window overrides to owned workers", async t => {
+  const { create, rpc, service } = await setup(t);
+  const bot = await create("Astra");
+  const main = (await rpc({ op: "open", id: bot.id })).agent;
+  const chat = (await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A })).agent;
+  const open = (id, parent, patch = {}) => service.handleAgentOpenBefore({
+    agentId: id, workspaceId: "workspace", provider: "codex", cwd: "/tmp",
+    reason: "create", purpose: "interactive", title: "Worker", background: false,
+    labels: parent ? { "paseo.parent-agent-id": parent } : {},
+    metadata: {}, env: { KEEP: "yes" }, tools: [], mcpServers: {}, ...patch,
+  });
+  let checkedWrap;
+  for (const parent of [main.id, chat.id]) {
+    for (const reason of ["create", "resume", "refresh"]) {
+      const launch = await open("worker-" + parent, parent, { reason });
+      assert.deepEqual(launch.env, { KEEP: "yes" });
+      assert.deepEqual(launch.tools, []);
+      if (checkedWrap) {
+        assert.deepEqual(launch.wrap, checkedWrap);
+        continue;
+      }
+      checkedWrap = launch.wrap;
+      const [executable, ...prefix] = launch.wrap;
+      const args = ["app-server", "--enable", "goals", "spaces and $HOME", "a;b"];
+      const actual = execFileSync(executable, [...prefix, process.execPath, "-e",
+        "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...args], { encoding: "utf8" });
+      assert.deepEqual(JSON.parse(actual), [...args, "-c", "model_context_window=640000",
+        "-c", "model_auto_compact_token_limit=512000"]);
+    }
+    const opened = await open(parent, null, { metadata: { [BOT_ID_METADATA_KEY]: bot.id } });
+    assert.equal(opened.wrap, undefined);
   }
+  assert.equal(await open("outside", "unrelated-agent"), undefined);
+  assert.equal(await open("history", main.id, { purpose: "history" }), undefined);
+  assert.equal(await open("protected", main.id, { wrap: ["/existing/launcher"] }), undefined);
 });
