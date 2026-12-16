@@ -413,3 +413,33 @@ test("Gemini compaction targets each additional chat independently", async t => 
   assert.deepEqual(sent.map(s => s.agentId), [chat.id, main.id]);
   assert.deepEqual(mock.state.archivedAgents, []);
 });
+
+test("only bot-owned Claude workers use the larger context on launch and resume", async t => {
+  const { create, rpc, service } = await setup(t);
+  const bot = await create("Atlas");
+  const main = (await rpc({ op: "open", id: bot.id })).agent;
+  const chat = (await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A })).agent;
+  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000", KEEP: "yes" };
+  const open = (id, parent, patch = {}) => service.handleAgentOpenBefore({
+    agentId: id, workspaceId: "workspace", provider: "claude", cwd: "/tmp",
+    reason: "create", purpose: "interactive", title: "Worker", background: false,
+    labels: parent ? { "paseo.parent-agent-id": parent } : {},
+    metadata: {}, env, tools: [], mcpServers: {}, ...patch,
+  });
+  for (const parent of [main.id, chat.id]) {
+    for (const reason of ["create", "resume", "refresh"]) {
+      const result = await open("worker-" + parent, parent, { reason });
+      assert.deepEqual(result.env, { ...env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000" });
+      assert.deepEqual(result.tools, []);
+      assert.equal(result.appendSystemPrompt, undefined);
+    }
+    const opened = await open(parent, null, { metadata: { [BOT_ID_METADATA_KEY]: bot.id } });
+    assert.equal(opened.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "200000");
+  }
+  assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "200000");
+  assert.equal(await open("outside", "unrelated-agent"), undefined);
+  assert.equal(await open("history", main.id, { purpose: "history" }), undefined);
+  for (const provider of ["codex", "antigravity"]) {
+    assert.equal(await open("other-" + provider, main.id, { provider }), undefined);
+  }
+});

@@ -680,6 +680,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           detachedAt: null,
           now: now(),
         }).catch(() => undefined);
+        // Keep the host's default window for chats. Only bot-owned Claude workers
+        // receive this launch override, including when their runtime resumes.
+        if (request.provider === "claude" && request.purpose === "interactive") {
+          return {
+            ...request,
+            env: { ...request.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000" },
+          };
+        }
       }
     }
     const opened = await applyNativeBotMemoryOnOpen(request, {
