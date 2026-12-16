@@ -19,6 +19,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import { listBotAgentOptions, resolveBotConfig, type ProviderCatalog } from "./server/agent-config.ts";
 import { captureBrowserSnapshot, startBrowserLiveView } from "./server/browser.ts";
+import { createIdeaStore } from "./server/ideas.ts";
 import { createInboxStore } from "./server/inbox.ts";
 import { handleAgentOpenBefore as applyNativeBotMemoryOnOpen } from "./server/memory.ts";
 import { createBotMemoryTool, createBotMemoryWatch } from "./server/bot-memory.ts";
@@ -44,6 +45,7 @@ import { projectsRpc } from "./shared/projects.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
+import { ideaChanges, ideasRpc } from "./shared/ideas.ts";
 import { browserLiveViewRpc, browserSnapshotRpc } from "./shared/browser.ts";
 import {
   DEFAULT_BOT_CWD,
@@ -108,6 +110,8 @@ const readableErrors = new Set([
   "EMPTY_MESSAGE",
   "BOT_LOCK_TIMEOUT",
   "BRIEFING_NOT_FOUND",
+  "IDEA_NOT_FOUND",
+  "IDEA_INVALID_TRANSITION",
   "INVALID_WORKING_DIRECTORY",
   "BOT_AGENT_UNAVAILABLE",
   "BOT_PROVIDER_UNAVAILABLE",
@@ -200,6 +204,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   const listeners = new Set<() => Promise<void>>();
   let stopBotWatch: (() => void) | undefined;
   const briefingListeners = new Set<() => Promise<void>>();
+  const ideaListeners = new Set<() => Promise<void>>();
   const todoListeners = new Set<() => Promise<void>>();
   const scheduleListeners = new Set<() => Promise<void>>();
   const chatListeners = new Set<(change: ChatChange) => Promise<void>>();
@@ -207,6 +212,17 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
   const now = options?.now ?? Date.now;
+  const ideasReady = dataPath.then((path) => createIdeaStore(path, {
+    now,
+    onChange() {
+      for (const listener of ideaListeners) void listener().catch(() => undefined);
+    },
+    async insertTodo(todo) {
+      // restore is the existing locked insert-if-absent path; it never overwrites a match.
+      const { restored } = await todoStore.restore([todo]);
+      if (restored) notifyTodos();
+    },
+  }));
   const decisions = createDecisionStore(dataPath, now);
   const schedules = createScheduleStore(dataPath, now, { onChange: () => notifySchedules() });
   const spaces = createSpaces(dataPath, now, async (source, title) => {
@@ -1132,6 +1148,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     handleReloadIdleBots,
     handleBriefings,
+    async handleIdeas(input: typeof ideasRpc.input._output) {
+      try {
+        const handle = await ideasReady;
+        return await handle(input);
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
     async handleGroups(input: typeof groupsRpc.input._output, paseo: Paseo, notifications?: PluginNotifications) {
       try {
         return await groups.handleRpc(paseo, input, notifications);
@@ -1176,6 +1200,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       briefingListeners.add(listener);
       return () => { briefingListeners.delete(listener); };
     },
+    subscribeIdeas(listener: () => Promise<void>) {
+      ideaListeners.add(listener);
+      return () => { ideaListeners.delete(listener); };
+    },
     subscribeSchedules(listener: () => Promise<void>) {
       scheduleListeners.add(listener);
       return () => { scheduleListeners.delete(listener); };
@@ -1208,6 +1236,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       stopBotWatch?.();
       stopBotWatch = undefined;
       briefingListeners.clear();
+      ideaListeners.clear();
       todoListeners.clear();
       scheduleListeners.clear();
       chatListeners.clear();
@@ -1253,6 +1282,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(photoOriginalRpc, (input, { paseo }) => service.handlePhotoOriginal(input, paseo));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
+  server.handle(ideasRpc, (input) => service.handleIdeas(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
   server.handle(projectsRpc, (input) => service.handleProjects(input));
   server.handle(groupsRpc, (input, { paseo }) => service.handleGroups(input, paseo, server.notifications));
@@ -1267,6 +1297,10 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(briefingChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeBriefings(() => push({ changed: true }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
+  server.handle(ideaChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeIdeas(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
   server.handle(todoChanges, (_, { push, signal }) => {
