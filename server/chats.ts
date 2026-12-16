@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { DEFAULT_CHAT_TITLE, cleanChatTitle, type BotChat, type ChatChange } from "../shared/bots.ts";
+import { stableUuid } from "./agents.ts";
 import {
   archiveNativeBotAgent,
   createNativeBotAgent,
@@ -12,7 +12,7 @@ import {
   type PaseoClient,
 } from "./native-bots.ts";
 import { restoreArchivedAgent } from "./rollover.ts";
-import { createSerialQueue, writeJsonAtomic, type StoredBot } from "./store.ts";
+import { createKeyedQueue, createSerialQueue, writeJsonAtomic, type StoredBot } from "./store.ts";
 
 export const CHATS_FILE = "chats.json";
 
@@ -40,11 +40,7 @@ export function normalizeChatTitle(raw: string | undefined): string {
 
 /** Stable agent ID for a chat so creation retries always target the same Paseo agent. */
 export function plannedChatAgentId(botId: string, chatId: string): string {
-  const bytes = createHash("sha256").update(JSON.stringify(["nexus-bots:chat", botId, chatId])).digest().subarray(0, 16);
-  bytes[6] = (bytes[6] & 0x0f) | 0x50;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+  return stableUuid("nexus-bots:chat", botId, chatId);
 }
 
 export function toBotChat(record: ChatRecord): BotChat {
@@ -141,15 +137,7 @@ export function createChatController(deps: {
 }) {
   // Deletion must wait for chat creation or resumption to finish before archiving.
   // Other bots remain independent.
-  const pendingByBot = new Map<string, Promise<unknown>>();
-
-  function serializeForBot<T>(botId: string, work: () => Promise<T>): Promise<T> {
-    const next = (pendingByBot.get(botId) ?? Promise.resolve()).then(work, work);
-    pendingByBot.set(botId, next);
-    return next.finally(() => {
-      if (pendingByBot.get(botId) === next) pendingByBot.delete(botId);
-    });
-  }
+  const serializeForBot = createKeyedQueue();
 
   function agentRef(hostId: string, agentId: string): AgentRef {
     return { kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) };

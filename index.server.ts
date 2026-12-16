@@ -32,11 +32,13 @@ import { createPhotoPreviewStore } from "./server/photo-previews.ts";
 import { photoBelongs, type ScopedTimelineEntry } from "./server/photo-scope.ts";
 import { createFeedPostTool } from "./server/feed-posts.ts";
 import { withLocalDaemon, withLocalPaseo } from "./server/rollover-startup.ts";
+import { eachAgent, readParentAgentId, type ListedAgent } from "./server/agents.ts";
 import { COMPACT_MESSAGE_PREFIX, createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createChatController, createChatStore } from "./server/chats.ts";
 import { createClaudeCliRouter, type GroupRouter } from "./server/group-router.ts";
-import { createGroupController, createGroupStore } from "./server/groups.ts";
+import { createGroupStore } from "./server/group-store.ts";
+import { createGroupController } from "./server/groups.ts";
 import { createProjectStore } from "./server/projects.ts";
 import { projectsRpc } from "./shared/projects.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
@@ -72,7 +74,6 @@ import { coreFileKinds, coreFilePaths, readCoreFile, type CoreFileKind } from ".
 import { groupChanges, groupsRpc, type GroupChange } from "./shared/groups.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
-type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
 
 const readableErrors = new Set([
   "AGENT_UNAVAILABLE",
@@ -137,43 +138,18 @@ const readableErrors = new Set([
 // Note: includeBackground: true is required so non-background native bot agents inside
 // background workspaces are visible (see Paseo agent/directory.js:69-94). Background helper
 // agents themselves are still excluded via `!agent.background`.
-async function listActiveAgents(paseo: Paseo): Promise<ListedAgent[]> {
-  const found: ListedAgent[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
-    for (const { agent } of page.entries) {
-      const extra = agent as ListedAgent & { internal?: boolean };
-      if (!agent.archivedAt && !agent.background && !extra.internal) found.push(agent);
-    }
-    cursor = page.pageInfo?.nextCursor ?? undefined;
-  } while (cursor);
-  return found;
-}
-
+/** Visible agents of every workspace; `includeArchived` also returns archived ones. */
 async function listKnownAgents(paseo: Paseo, includeArchived: boolean): Promise<ListedAgent[]> {
   const found: ListedAgent[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await paseo.agents.list({
-      includeBackground: true,
-      ...(includeArchived ? { includeArchived: true } : {}),
-      page: { limit: 100, cursor },
-    });
-    for (const { agent } of page.entries) {
-      const extra = agent as ListedAgent & { internal?: boolean };
-      if (!agent.background && !extra.internal) found.push(agent);
-    }
-    cursor = page.pageInfo?.nextCursor ?? undefined;
-  } while (cursor);
+  for await (const agent of eachAgent(paseo, { includeArchived })) {
+    const { internal } = agent as ListedAgent & { internal?: boolean };
+    if (!agent.background && !internal) found.push(agent);
+  }
   return found;
 }
 
-function readParentAgentId(agent: { parentAgentId?: string | null; labels?: Record<string, unknown> } | undefined): string | null {
-  if (!agent) return null;
-  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) return agent.parentAgentId.trim();
-  const label = agent.labels?.["paseo.parent-agent-id"];
-  return typeof label === "string" && label.trim() ? label.trim() : null;
+async function listActiveAgents(paseo: Paseo): Promise<ListedAgent[]> {
+  return (await listKnownAgents(paseo, false)).filter((agent) => !agent.archivedAt);
 }
 
 async function resolveActiveAgentById(

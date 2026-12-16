@@ -1,8 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { PluginHookEvents, PluginNotifications } from "@getpaseo/plugin/server";
-import { z } from "zod";
 import { DEFAULT_BOT_CWD, nativeTurnPushBody } from "../shared/bots.ts";
 import {
   GROUP_LOG_LIMIT_MAX,
@@ -15,8 +12,6 @@ import {
   GROUP_SCREEN_ID,
   baseGroupHandle,
   cleanGroupName,
-  groupEventSchema,
-  groupSchema,
   parseGroupMentions,
   type Group,
   type GroupChange,
@@ -24,7 +19,15 @@ import {
   type GroupMember,
   type GroupsInput,
 } from "../shared/groups.ts";
+import { inspectQueue } from "./bot-queue.ts";
 import type { GroupRouter, GroupRouterMember } from "./group-router.ts";
+import {
+  plannedGroupMemberAgentId,
+  type GroupFileState,
+  type GroupStore,
+  type InFlightTurn,
+  type UnseenMessage,
+} from "./group-store.ts";
 import {
   DEFAULT_RESUME_PROMPT,
   GROUP_PROMPT_ID_PREFIX,
@@ -45,77 +48,14 @@ import {
   type NativeWorkspaceMode,
   type PaseoClient,
 } from "./native-bots.ts";
-import { inspectQueue, restoreArchivedAgent, sendGroupMemberPrompt } from "./rollover.ts";
-import { createSerialQueue, writeJsonAtomic, type StoredBot } from "./store.ts";
+import { restoreArchivedAgent, sendGroupMemberPrompt } from "./rollover.ts";
+import type { StoredBot } from "./store.ts";
 
-export const GROUPS_DIR = "groups";
 export const GROUP_UNSEEN_MAX_MESSAGES = 20;
 export const GROUP_UNSEEN_ENTRY_MAX_CHARS = 1500;
 export const GROUP_UNSEEN_MAX_CHARS = 12_000;
 const INVALIDATED_MESSAGE_IDS_MAX = 200;
 const DEFAULT_READ_LIMIT = 200;
-
-const unseenMessageSchema = z.object({
-  seq: z.number(),
-  eventId: z.string(),
-  authorLabel: z.string(),
-  text: z.string(),
-});
-type UnseenMessage = z.infer<typeof unseenMessageSchema>;
-
-const inFlightTurnSchema = z.object({
-  memberId: z.string(),
-  agentId: z.string(),
-  messageId: z.string(),
-  generation: z.number(),
-  triggerEventId: z.string(),
-  targetEventId: z.string(),
-  threadId: z.string(),
-  prompt: z.string(),
-  includedUnseenSeq: z.number(),
-  sent: z.boolean(),
-  startedAt: z.number(),
-  /** Set when Paseo canceled the turn while its agent was closing; a resumed turn may still answer. */
-  cancelReason: z.string().optional(),
-});
-type InFlightTurn = z.infer<typeof inFlightTurnSchema>;
-
-const groupFileSchema = z.object({
-  version: z.literal(1),
-  state: z.enum(["pending", "ready"]),
-  group: groupSchema,
-  events: z.array(groupEventSchema),
-  generation: z.number(),
-  lastCompletedMemberId: z.string().nullable().default(null),
-  activeThreadId: z.string().default(GROUP_MAIN_THREAD),
-  inFlight: z.record(z.string(), inFlightTurnSchema).default({}),
-  nextRoundMemberIds: z.array(z.string()).default([]),
-  nextRoundSourceByMember: z.record(z.string(), z.string()).default({}),
-  deferredSourceByMember: z.record(z.string(), z.string()).default({}),
-  unseenByMember: z.record(z.string(), z.array(unseenMessageSchema)).default({}),
-  invalidatedMessageIds: z.array(z.string()).default([]),
-});
-export type GroupFileState = z.infer<typeof groupFileSchema>;
-
-export type GroupAgentIndexEntry = {
-  groupId: string;
-  memberId: string;
-  botId: string;
-  removedAt: number | null;
-};
-
-/** Deterministic Paseo agent ID per (group, member) so retries never create duplicate sessions. */
-export function plannedGroupMemberAgentId(groupId: string, memberId: string): string {
-  const bytes = createHash("sha256").update(JSON.stringify(["nexus-bots:group-member", groupId, memberId])).digest().subarray(0, 16);
-  bytes[6] = (bytes[6] & 0x0f) | 0x50;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-function groupFileName(groupId: string): string {
-  return `${createHash("sha256").update(groupId).digest("hex")}.json`;
-}
 
 function clipText(text: string, maxChars: number): string {
   const trimmed = text.trim();
@@ -153,113 +93,6 @@ function idleRun(): Group["run"] {
     deferredMemberIds: [],
   };
 }
-
-export function createGroupStore(dataPath: Promise<string>) {
-  const loadQueue = createSerialQueue();
-  const groupQueues = new Map<string, ReturnType<typeof createSerialQueue>>();
-  let cache: Map<string, GroupFileState> | undefined;
-  let agentIndex: Map<string, GroupAgentIndexEntry> | undefined;
-
-  function queueFor(groupId: string) {
-    let q = groupQueues.get(groupId);
-    if (!q) {
-      q = createSerialQueue();
-      groupQueues.set(groupId, q);
-    }
-    return q;
-  }
-
-  function indexRecord(record: GroupFileState) {
-    if (!agentIndex) return;
-    for (const member of record.group.members) {
-      agentIndex.set(member.agentId, {
-        groupId: record.group.groupId,
-        memberId: member.memberId,
-        botId: member.botId,
-        removedAt: member.removedAt,
-      });
-    }
-  }
-
-  async function dirPath(): Promise<string> {
-    const dir = join(await dataPath, GROUPS_DIR);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    return dir;
-  }
-
-  async function ensureLoaded(): Promise<Map<string, GroupFileState>> {
-    if (cache) return cache;
-    return loadQueue(async () => {
-      if (cache) return cache;
-      const dir = await dirPath();
-      const entries = await readdir(dir, { withFileTypes: true });
-      const nextCache = new Map<string, GroupFileState>();
-      const nextIndex = new Map<string, GroupAgentIndexEntry>();
-      for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-        const raw = await readFile(join(dir, entry.name), "utf8");
-        const parsed = groupFileSchema.parse(JSON.parse(raw));
-        nextCache.set(parsed.group.groupId, parsed);
-        for (const member of parsed.group.members) {
-          nextIndex.set(member.agentId, {
-            groupId: parsed.group.groupId,
-            memberId: member.memberId,
-            botId: member.botId,
-            removedAt: member.removedAt,
-          });
-        }
-      }
-      cache = nextCache;
-      agentIndex = nextIndex;
-      return cache;
-    });
-  }
-
-  async function writeRecord(record: GroupFileState): Promise<void> {
-    const dir = await dirPath();
-    const cloned = structuredClone(record);
-    await writeJsonAtomic(join(dir, groupFileName(record.group.groupId)), cloned);
-    const map = await ensureLoaded();
-    map.set(record.group.groupId, cloned);
-    indexRecord(cloned);
-  }
-
-  return {
-    serialize: <T>(groupId: string, work: () => Promise<T>): Promise<T> => queueFor(groupId)(work),
-
-    list: async (includeArchived = false): Promise<Group[]> => {
-      const map = await ensureLoaded();
-      return [...map.values()]
-        .filter((entry) => entry.state === "ready" && (includeArchived || entry.group.archivedAt === null))
-        .map((entry) => structuredClone(entry.group))
-        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.groupId.localeCompare(b.groupId));
-    },
-
-    listRaw: async (): Promise<GroupFileState[]> => {
-      const map = await ensureLoaded();
-      return [...map.values()].map((entry) => structuredClone(entry));
-    },
-
-    get: async (groupId: string): Promise<GroupFileState | undefined> => {
-      const map = await ensureLoaded();
-      const found = map.get(groupId);
-      return found ? structuredClone(found) : undefined;
-    },
-
-    findMemberByAgentId: async (agentId: string): Promise<GroupAgentIndexEntry | undefined> => {
-      await ensureLoaded();
-      const found = agentIndex?.get(agentId);
-      return found ? { ...found } : undefined;
-    },
-
-    save: async (record: GroupFileState): Promise<GroupFileState> => {
-      await writeRecord(record);
-      return structuredClone(record);
-    },
-  };
-}
-
-export type GroupStore = ReturnType<typeof createGroupStore>;
 
 /** How long a sent turn must look finished, with no completion event, before recovery settles it. */
 const RECONCILE_GRACE_MS = 45_000;

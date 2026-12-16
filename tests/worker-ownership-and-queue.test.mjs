@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { createBotService } from "../index.server.ts";
 import { createRolloverStore } from "../server/rollover-store.ts";
 import { createWorkerOwnershipStore } from "../server/worker-ownership.ts";
-import { canSafelySteerSnapshot, isUnsafeSteerPrompt } from "../server/rollover.ts";
+import { canSafelySteerSnapshot, isUnsafeSteerPrompt } from "../server/bot-queue.ts";
 import { BOT_ID_METADATA_KEY } from "../shared/bots.ts";
 
 function createQueueMockPaseo(options = {}) {
@@ -316,14 +316,16 @@ test("persistent bot worker ownership survives rollover for both active and fini
   // Overflow Bot A past the hard ceiling while activeWorker is still running and finishedWorker is idle.
   const oldSnapA = state.agents.find((a) => a.id === oldAgentA);
   oldSnapA.lastUsage = { contextWindowUsedTokens: 190_000, contextWindowMaxTokens: 200_000 };
-  const overflow = async ({ id, title, metadata, labels }) => {
+  const overflow = async ({ id, title, metadata, labels }, finished) => {
     await service.handleAgentTurnAfter({
       agent: { id, title, background: false, metadata, labels }, turnId: "turn-overflow",
       outcome: { kind: "failed", error: { message: "prompt is too long" } },
     }, paseo);
-    await new Promise((r) => setTimeout(r, 40));
+    const deadline = Date.now() + (finished ? 10_000 : 40);
+    const settled = () => finished?.() && !service.rolloverState.isRollingOver(botA.id);
+    while (!settled() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
   };
-  await overflow(oldSnapA);
+  await overflow(oldSnapA, () => state.archivedAgents.includes(oldAgentA));
 
   // Both active and finished direct children were detached BEFORE archiving oldAgentA -> NO accidental cascade archive!
   assert.equal(state.archivedAgents.includes(oldAgentA), true);
@@ -518,7 +520,6 @@ test("send-to-bot steer safeguards, retry idempotency, and bot-queue edit/delete
   assert.equal(errList.error, "QUEUE_UNAVAILABLE");
 });
 
-
 test("rollover race and lost-ack retry preserve target pinning, effectiveBehavior idempotency, and reject queue mutations during rollover", async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-race-"));
   const cwdDir = await mkdtemp(join(tmpdir(), "paseo-race-cwd-"));
@@ -574,7 +575,6 @@ test("rollover race and lost-ack retry preserve target pinning, effectiveBehavio
   assert.equal(blockedSteer.promoted, false);
   assert.equal(blockedSteer.reason, "not_head");
 });
-
 
 test("queue edit failure modes: lost ack after acceptance (queue & timeline), restore failure, uncertain outcome, queue advancing, and head-only steer against human/agent prefixes", async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-queue-fail-"));

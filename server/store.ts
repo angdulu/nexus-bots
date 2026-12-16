@@ -181,6 +181,22 @@ export function createSerialQueue() {
   };
 }
 
+/**
+ * Runs work for the same key one at a time, in order; different keys do not wait for each other.
+ * As with createSerialQueue, a caller sees its result before the next work for that key starts.
+ */
+export function createKeyedQueue() {
+  const tails = new Map<string, Promise<void>>();
+  return <T>(key: string, work: () => Promise<T>): Promise<T> => {
+    const next = (tails.get(key) ?? Promise.resolve()).then(work);
+    const tail = next.then(() => undefined, () => undefined).then(() => {
+      if (tails.get(key) === tail) tails.delete(key);
+    });
+    tails.set(key, tail);
+    return next;
+  };
+}
+
 function parseStoredEntries(
   parsed: unknown,
   { fromLegacy }: { fromLegacy: boolean },

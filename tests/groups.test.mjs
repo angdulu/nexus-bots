@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createBotService } from "../index.server.ts";
 import { buildRouterPrompt, parseRouterOutput } from "../server/group-router.ts";
-import { GROUP_UNSEEN_MAX_MESSAGES, plannedGroupMemberAgentId } from "../server/groups.ts";
+import { plannedGroupMemberAgentId } from "../server/group-store.ts";
+import { GROUP_UNSEEN_MAX_MESSAGES } from "../server/groups.ts";
 import { botRpc, botWorkersRpc } from "../shared/bots.ts";
 import {
   GROUP_ID_LABEL_KEY,
@@ -182,7 +183,7 @@ async function setupGroups(t, extraOptions = {}) {
   const dataDir = await realpath(await mkdtemp(join(tmpdir(), "bots-groups-data-")));
   const botsDir = await realpath(await mkdtemp(join(tmpdir(), "bots-groups-store-")));
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "bots-groups-cwd-")));
-  t.after(() => Promise.all([dataDir, botsDir, workDir].map((d) => rm(d, { recursive: true, force: true }))));
+  t.after(() => Promise.all([dataDir, botsDir, workDir].map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 }))));
 
   let clock = 10_000;
   const mock = createGroupMockPaseo();
@@ -433,6 +434,11 @@ test("group sessions are isolated from canonical/personal chats, handoffs, and r
   assert.deepEqual(mock.state.sent, []);
 });
 
+async function waitUntil(condition) {
+  const deadline = Date.now() + 10_000;
+  while (!condition() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+}
+
 test("routing bypasses router for @handle, @all, and directed reply; unaddressed messages use async router with validation and fallback", async (t) => {
   const { createBot, groupRpc, completeLatestSent, mock, routerCalls, setRouter } = await setupGroups(t);
   const atlas = await createBot("Atlas", "Code reviewer");
@@ -488,7 +494,7 @@ test("routing bypasses router for @handle, @all, and directed reply; unaddressed
     text: "> @nova said hi\n`@opus` in code\nWho can summarize our plan?",
   });
   assert.equal(unaddressed.group.run.status, "routing");
-  await new Promise((r) => setTimeout(r, 20));
+  await waitUntil(() => mock.state.sent.length > sentBeforeQuoted);
   assert.equal(routerCalls.length, 1);
   assert.equal(mock.state.sent.length, sentBeforeQuoted + 1);
   assert.equal(mock.state.sent.at(-1).agentId, mAtlas.agentId);
@@ -497,7 +503,7 @@ test("routing bypasses router for @handle, @all, and directed reply; unaddressed
   // 5. Router failure falls back to single active member favoring last responder (Atlas).
   setRouter(async () => { throw new Error("ROUTER_TIMEOUT"); });
   await groupRpc({ op: "send", groupId: "grp-route", eventId: "u-5", text: "What next?" });
-  await new Promise((r) => setTimeout(r, 20));
+  await waitUntil(() => mock.state.sent.length > sentBeforeQuoted + 1);
   assert.equal(routerCalls.length, 2);
   assert.equal(mock.state.sent.at(-1).agentId, mAtlas.agentId);
   const log = await groupRpc({ op: "read", groupId: "grp-route" });

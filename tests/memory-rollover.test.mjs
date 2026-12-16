@@ -15,11 +15,11 @@ import {
   parseHandoffDocument,
   truncateMemoryContent,
 } from "../server/memory.ts";
+import { ROLLOVER_WRAPUP_PREFIX } from "../server/bot-queue.ts";
 import {
   RECENT_CHILD_ACTIVITY_MS,
   ROLLOVER_CARD_MAX_BYTES,
   ROLLOVER_RESUME_PREFIX,
-  ROLLOVER_WRAPUP_PREFIX,
   buildRolloverCardData,
   computeRolloverHardCeiling,
   isContextOverflowError,
@@ -39,7 +39,7 @@ function delay(ms) {
 }
 
 async function waitForRollover(service, botId, started) {
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 10_000;
   while ((!started() || service.rolloverState.isRollingOver(botId)) && Date.now() < deadline) {
     await delay(10);
   }
@@ -776,7 +776,7 @@ test("overflow recovery guards: waits for busy, queued, permission, and live or 
     state.agents.push({ ...child, id: "unrelated", updatedAt: new Date(now).toISOString(), labels: {} });
     now += 1;
     await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(80);
+    await waitForRollover(service, bot.id, () => state.createdAgents.length === 2);
     assert.equal(state.createdAgents.length, 2);
     assert.deepEqual(state.archivedAgents, [oldAgentId]);
   } finally {
@@ -1213,7 +1213,7 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
       { seqStart: 4, turnId: "failed", item: { type: "error" } },
     ];
     await service.handleAgentTurnAfter({ agent: old, turnId: "failed", outcome: overflow }, paseo);
-    await delay(80);
+    await waitForRollover(service, bot.id, () => state.sendCalls.length === 1);
 
     assert.equal(state.runCalls.length, 0);
     assert.deepEqual(state.archivedAgents, [oldId]);
@@ -1539,7 +1539,6 @@ test("startup recovers a missed worker finish and retries a lost acknowledgement
   await service.handleAgentTurnAfter(finish, paseo);
   assert.equal(calls.length, 2);
 });
-
 
 test("stale bot turns forward once and archive the previous session without changing the binding", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "nexus-stale-turn-"));
