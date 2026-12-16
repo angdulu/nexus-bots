@@ -305,11 +305,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     workerOwnership,
     currentHostId,
     notify,
-    readyChatOwner: async (agentId) => {
-      const chat = await chatStore.findByAgentId(agentId);
-      return chat?.state === "ready" && !chat.archivedAt ? chat.botId : undefined;
-    },
-    readyGroupOwner: (agentId) => groupStore.findReadyMemberByAgentId(agentId),
     isChatAgent: async (agentId) =>
       Boolean(await chatStore.findByAgentId(agentId)) || Boolean(await groupStore.findMemberByAgentId(agentId)),
     options: {
@@ -777,6 +772,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           now: now(),
         }).catch(() => undefined);
         // Launch overrides only for interactive Nexus workers. Preserve chat defaults.
+        if (request.provider === "antigravity" && request.purpose === "interactive") {
+          // agy ACP 1.5.32+ honors the native window per session.
+          return {
+            ...request,
+            env: { ...request.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: "512K" },
+          };
+        }
         if (request.provider === "claude" && request.purpose === "interactive") {
           return {
             ...request,
@@ -817,12 +819,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     } catch (error) {
       console.error("Bots stale session:", error instanceof Error ? error.message : error);
     }
-  }
-
-  async function compactGeminiAfterTurnSafely(event: PluginHookEvents["agent.turn.after"], paseo: Paseo) {
-    await rollover.compactGeminiAfterTurn(event, paseo).catch(error => {
-      console.error("Gemini auto-compact:", error instanceof Error ? error.message : error);
-    });
   }
 
   async function handleAgentTurnAfter(
@@ -868,7 +864,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
       }
       if (await groups.handleAgentTurnAfter(event, paseo, notifications)) {
-        await compactGeminiAfterTurnSafely(event, paseo);
         return;
       }
       if (event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
@@ -920,7 +915,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       console.error("Bots memory check:", error instanceof Error ? error.message : error);
     }
     await rollover.handleAgentTurnAfter(event, paseo);
-    await compactGeminiAfterTurnSafely(event, paseo);
   }
 
   return {

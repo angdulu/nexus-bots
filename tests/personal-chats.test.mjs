@@ -315,122 +315,35 @@ test("concurrent bot deletion waits for a new chat and removes its binding", asy
   assert.ok((await rpc({ op: "createChat", id: atlas.id, chatId: CHAT_B })).error);
 });
 
-async function geminiFixture(t) {
-  const setupResult = await setup(t);
-  const { mock, create, rpc, service } = setupResult;
+test("Gemini leaves main and additional chat compaction to ACP after 200K", async t => {
+  const { mock, create, rpc, service } = await setup(t);
   const bot = await create("Gemini");
-  const { agent } = await rpc({ op: "open", id: bot.id });
-  const main = mock.state.agents.find(a => a.id === agent.id);
-  const configure = a => Object.assign(a, {
-    provider: "antigravity", model: "gemini-4-hydrogen",
-    lastUsage: { contextWindowUsedTokens: 200_000 },
-  });
-  configure(main);
-  const control = { turnId: "t1", queue: { items: [] }, text: "hello", pushes: [] };
-  const original = mock.paseo.agents.ref;
-  mock.paseo.agents.ref = id => ({
-    ...original(id),
-    queue: { async list() { return control.queue; } },
-    timeline: { async refetch() { return { entries: [
-      { turnId: control.turnId, item: { type: "user_message", text: control.text, clientMessageId: control.messageId } },
-    ] }; } },
-  });
-  const finish = (a = main, kind = "completed", current = service) =>
-    current.handleAgentTurnAfter({ agent: a, turnId: control.turnId, outcome: { kind } }, mock.paseo,
-      { async send(message) { control.pushes.push(message); } });
-  return { ...setupResult, bot, main, configure, control, finish, sent: mock.state.sent };
-}
-
-test("Gemini compacts once per crossing even with concurrent hooks, stale usage and restart", async t => {
-  const { finish, main, control, sent, dataDir, botsDir } = await geminiFixture(t);
-  main.lastUsage = { contextWindowUsedTokens: 199999, inputTokens: 400000 };
-  await finish();
-  assert.equal(sent.length, 0);
-  main.lastUsage.contextWindowUsedTokens++;
-  await Promise.all([finish(), finish()]);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].agentId, main.id);
-  assert.equal(sent[0].text, "/compact");
-  assert.equal(sent[0].opts.activeTurnBehavior, "queue");
-  const pushes = control.pushes.length;
-  control.messageId = sent[0].opts.messageId;
-  control.turnId = "acp:" + control.messageId;
-  control.text = "/compact";
-  await finish();
-  assert.equal(control.pushes.length, pushes);
-  control.messageId = undefined;
-  control.text = "next";
-  control.turnId = "t2";
-  const restarted = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
-  await finish(main, "completed", restarted);
-  assert.equal(sent.length, 1);
-  main.lastUsage.contextWindowUsedTokens = 42000;
-  control.turnId = "t3";
-  await finish();
-  main.lastUsage.contextWindowUsedTokens = 297288;
-  control.turnId = "t4";
-  await finish();
-  assert.equal(sent.length, 2);
-  assert.notEqual(sent[0].opts.messageId, sent[1].opts.messageId);
-});
-
-test("Gemini compacts a bot whose stored settings still enable the removed rollover", async t => {
-  const { finish, sent, botsDir } = await geminiFixture(t);
-  const file = join(botsDir, "bots.json");
-  const stored = JSON.parse(await readFile(file, "utf8"));
-  for (const bot of stored) bot.rollover = { enabled: true, lastRolledOverAt: null };
-  await writeFile(file, JSON.stringify(stored));
-  await finish();
-  assert.deepEqual(sent.map(({ text }) => text), ["/compact"]);
-});
-
-test("Gemini skips busy, held, pending, disabled, non-Gemini and manual compact turns", async t => {
-  const { finish, main, control, sent } = await geminiFixture(t);
-  await finish(main, "canceled");
-  for (const patch of [{ model: "claude-opus" }, { provider: "codex" }, { status: "running" },
-      { pendingPermissions: [{}] }, { activeTurn: { turnId: "t2" } }, { lastUsage: {} }]) {
-    const saved = { ...main };
-    Object.assign(main, patch);
-    await finish();
-    for (const key of Object.keys(patch)) main[key] = saved[key];
+  const main = (await rpc({ op: "open", id: bot.id })).agent;
+  const chat = (await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A })).agent;
+  for (const id of [main.id, chat.id]) {
+    const agent = mock.state.agents.find(a => a.id === id);
+    Object.assign(agent, { provider: "antigravity", model: "gemini-4-hydrogen",
+      lastUsage: { contextWindowUsedTokens: 210_000 } });
+    const ref = mock.paseo.agents.ref;
+    mock.paseo.agents.ref = key => ({
+      ...ref(key),
+      timeline: { async refetch() { return { entries: [
+        { turnId: "t1", item: { type: "user_message", text: "hello" } },
+      ] }; } },
+    });
+    await service.handleAgentTurnAfter({ agent, turnId: "t1", outcome: { kind: "completed" } }, mock.paseo);
+    mock.paseo.agents.ref = ref;
   }
-  control.queue = { items: [{}] };
-  await finish();
-  control.queue = { held: true, items: [] };
-  await finish();
-  control.queue = { items: [] };
-  control.text = "/compact focus";
-  await finish();
-  control.text = "hello";
-  const old = process.env.NEXUS_GEMINI_AUTO_COMPACT;
-  try {
-    process.env.NEXUS_GEMINI_AUTO_COMPACT = "0";
-    await finish();
-  } finally {
-    if (old == null) delete process.env.NEXUS_GEMINI_AUTO_COMPACT;
-    else process.env.NEXUS_GEMINI_AUTO_COMPACT = old;
-  }
-  assert.equal(sent.length, 0);
-  await finish();
-  assert.equal(sent.length, 1);
-});
-
-test("Gemini compaction targets each additional chat independently", async t => {
-  const { finish, main, mock, bot, rpc, configure, sent } = await geminiFixture(t);
-  const result = await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A });
-  const chat = configure(mock.state.agents.find(a => a.id === result.agent.id));
-  await finish(chat);
-  await finish(main);
-  assert.deepEqual(sent.map(s => s.agentId), [chat.id, main.id]);
+  assert.deepEqual(mock.state.sent, []);
   assert.deepEqual(mock.state.archivedAgents, []);
 });
 
-test("only bot-owned Claude workers use the larger context on launch and resume", async t => {
+test("only bot-owned Claude and Gemini workers use the larger context on launch and resume", async t => {
   const { create, rpc, service } = await setup(t);
   const bot = await create("Atlas");
   const main = (await rpc({ op: "open", id: bot.id })).agent;
   const chat = (await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A })).agent;
-  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "233000", KEEP: "yes" };
+  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "233000", AGY_CLI_AUTO_COMPACT_OVERRIDE: "200K", KEEP: "yes" };
   const open = (id, parent, patch = {}) => service.handleAgentOpenBefore({
     agentId: id, workspaceId: "workspace", provider: "claude", cwd: "/tmp",
     reason: "create", purpose: "interactive", title: "Worker", background: false,
@@ -443,6 +356,8 @@ test("only bot-owned Claude workers use the larger context on launch and resume"
       assert.deepEqual(result.env, { ...env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "545000" });
       assert.deepEqual(result.tools, []);
       assert.equal(result.appendSystemPrompt, undefined);
+      const gemini = await open("gemini-" + parent, parent, { reason, provider: "antigravity" });
+      assert.deepEqual(gemini.env, { ...env, AGY_CLI_AUTO_COMPACT_OVERRIDE: "512K" });
     }
     const opened = await open(parent, null, { metadata: { [BOT_ID_METADATA_KEY]: bot.id } });
     assert.equal(opened.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "233000");
@@ -450,7 +365,9 @@ test("only bot-owned Claude workers use the larger context on launch and resume"
   assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "233000");
   assert.equal(await open("outside", "unrelated-agent"), undefined);
   assert.equal(await open("history", main.id, { purpose: "history" }), undefined);
-  assert.equal(await open("other", main.id, { provider: "antigravity" }), undefined);
+  assert.equal(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, "200K");
+  assert.equal(await open("outside", "unrelated-agent", { provider: "antigravity" }), undefined);
+  assert.equal(await open("history", main.id, { provider: "antigravity", purpose: "history" }), undefined);
 });
 
 test("Codex worker launch preserves argv and scopes both window overrides to owned workers", async t => {
