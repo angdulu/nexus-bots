@@ -180,7 +180,7 @@ type QueueInspection =
   | { status: "unsupported" }
   | { status: "error"; error: unknown };
 
-async function inspectQueue(ref: ReturnType<PaseoClient["agents"]["ref"]>): Promise<QueueInspection> {
+export async function inspectQueue(ref: ReturnType<PaseoClient["agents"]["ref"]>): Promise<QueueInspection> {
   const queueHandle = ref.queue;
   if (!queueHandle || typeof queueHandle.list !== "function") return { status: "unsupported" };
   try {
@@ -1332,7 +1332,7 @@ export function createRolloverController(deps: {
         hostId,
         dataRoot,
         agentId: newAgentId,
-        inheritedConfig: extractAgentConfigFromSnapshot(readiness.snap),
+        continuedConfig: extractAgentConfigFromSnapshot(readiness.snap),
         workspaceMode,
       });
 

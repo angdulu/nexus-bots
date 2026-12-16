@@ -26,16 +26,26 @@ import {
 } from "../shared/groups.ts";
 import type { GroupRouter, GroupRouterMember } from "./group-router.ts";
 import {
+  DEFAULT_RESUME_PROMPT,
+  GROUP_PROMPT_ID_PREFIX,
+  groupReplyText,
+  groupTimelineTurns,
+  isTurnStampedComplete,
+  turnsOfPrompt,
+  turnsResumedBy,
+  type GroupTimelineEntry,
+  type GroupTimelineTurn,
+} from "./group-turns.ts";
+import {
   archiveNativeBotAgent,
   createNativeBotAgent,
-  extractAgentConfigFromSnapshot,
   isOwnedNativeAgent,
   readGroupId,
   validateWorkingDirectory,
   type NativeWorkspaceMode,
   type PaseoClient,
 } from "./native-bots.ts";
-import { restoreArchivedAgent, sendGroupMemberPrompt } from "./rollover.ts";
+import { inspectQueue, restoreArchivedAgent, sendGroupMemberPrompt } from "./rollover.ts";
 import { createSerialQueue, writeJsonAtomic, type StoredBot } from "./store.ts";
 
 export const GROUPS_DIR = "groups";
@@ -65,6 +75,8 @@ const inFlightTurnSchema = z.object({
   includedUnseenSeq: z.number(),
   sent: z.boolean(),
   startedAt: z.number(),
+  /** Set when Paseo canceled the turn while its agent was closing; a resumed turn may still answer. */
+  cancelReason: z.string().optional(),
 });
 type InFlightTurn = z.infer<typeof inFlightTurnSchema>;
 
@@ -249,69 +261,16 @@ export function createGroupStore(dataPath: Promise<string>) {
 
 export type GroupStore = ReturnType<typeof createGroupStore>;
 
-type TurnCompletionData = {
-  promptMessageId: string | null;
-  assistantText: string;
-};
+/** How long a sent turn must look finished, with no completion event, before recovery settles it. */
+const RECONCILE_GRACE_MS = 45_000;
+const RECONCILE_TIMELINE_LIMIT = 200;
 
-type TimelineEntry = {
-  seqStart?: number;
-  turnId?: string;
-  item?: {
-    type?: string;
-    text?: string;
-    messageId?: string;
-    clientMessageId?: string;
-  };
-};
+type TurnOutcome =
+  | { kind: "completed"; text: string; turnIds?: (string | null)[] }
+  | { kind: "failed"; reason: string }
+  | { kind: "canceled"; reason: string };
 
-export function extractGroupTurnFromTimeline(
-  entries: readonly TimelineEntry[] | undefined,
-  turnId: string | null | undefined,
-): TurnCompletionData {
-  if (!Array.isArray(entries) || entries.length === 0 || !turnId) {
-    return { promptMessageId: null, assistantText: "" };
-  }
-  const turnEntries = entries
-    .map((entry, idx) => ({ entry, idx }))
-    .filter(({ entry }) => entry.turnId === turnId)
-    .sort((a, b) => {
-      const seqA = typeof a.entry.seqStart === "number" ? a.entry.seqStart : a.idx;
-      const seqB = typeof b.entry.seqStart === "number" ? b.entry.seqStart : b.idx;
-      return seqA !== seqB ? seqA - seqB : a.idx - b.idx;
-    })
-    .map(({ entry }) => entry);
-
-  let promptMessageId: string | null = null;
-  let assistantParts: string[] = [];
-  let afterTool = false;
-
-  for (const { item } of turnEntries) {
-    if (!item) continue;
-    if (item.type === "user_message") {
-      const candidate = item.messageId ?? item.clientMessageId;
-      if (typeof candidate === "string" && candidate.trim()) {
-        promptMessageId = candidate.trim();
-      }
-      continue;
-    }
-    if (item.type === "tool_call") {
-      if (assistantParts.length) afterTool = true;
-      continue;
-    }
-    if (item.type === "assistant_message") {
-      const text = typeof item.text === "string" ? item.text.trim() : "";
-      if (!text) continue;
-      if (afterTool) {
-        assistantParts = [];
-        afterTool = false;
-      }
-      assistantParts.push(text);
-    }
-  }
-
-  return { promptMessageId, assistantText: assistantParts.join("\n\n").trim() };
-}
+type MemberNotification = { group: Group; member: GroupMember; event: GroupEvent; text: string };
 
 function dedupe(items: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -338,6 +297,10 @@ export function createGroupController(deps: {
   groupChanged?: (change: GroupChange) => void;
 }) {
   const activeRouters = new Map<string, { generation: number; controller: AbortController }>();
+  /** Sent turns that look finished without a completion event, by prompt ID. */
+  const quietTurns = new Map<string, { since: number; resent: boolean }>();
+  /** Turns whose text recovery already recorded (agent and turn ID), so a late event adds nothing. */
+  const reconciledTurns = new Set<string>();
   let disposed = false;
 
   function serializeForBots<T>(botIds: readonly string[], work: () => Promise<T>): Promise<T> {
@@ -393,6 +356,7 @@ export function createGroupController(deps: {
     const next = [...record.invalidatedMessageIds];
     for (const id of messageIds) {
       if (id && !next.includes(id)) next.push(id);
+      quietTurns.delete(id);
     }
     record.invalidatedMessageIds = next.slice(-INVALIDATED_MESSAGE_IDS_MAX);
   }
@@ -484,12 +448,6 @@ export function createGroupController(deps: {
     return { prompt: parts.join("\n"), includedUnseenSeq };
   }
 
-  async function inheritedCanonicalConfig(paseo: PaseoClient, bot: StoredBot) {
-    if (!bot.agentId) return null;
-    const snap = (await paseo.agents.ref(bot.agentId).refresh().catch(() => null))?.agent;
-    return snap && isOwnedNativeAgent(snap, bot) ? extractAgentConfigFromSnapshot(snap) : null;
-  }
-
   async function ensureMemberAgent(
     paseo: PaseoClient,
     bot: StoredBot,
@@ -514,7 +472,6 @@ export function createGroupController(deps: {
       hostId,
       dataRoot: await deps.dataPath,
       agentId: member.agentId,
-      inheritedConfig: await inheritedCanonicalConfig(paseo, bot),
       workspaceMode: deps.workspaceMode,
       group: { groupId, memberId: member.memberId, name: groupName },
     });
@@ -642,7 +599,7 @@ export function createGroupController(deps: {
       if (!member) continue;
       const target = targetByMember.get(memberId) ?? fallbackTarget;
       const { prompt, includedUnseenSeq } = buildMemberPrompt(record, member, target);
-      const messageId = `grp_${randomUUID()}`;
+      const messageId = `${GROUP_PROMPT_ID_PREFIX}${randomUUID()}`;
       const turn: InFlightTurn = {
         memberId: member.memberId,
         agentId: member.agentId,
@@ -1512,6 +1469,79 @@ export function createGroupController(deps: {
     return result;
   }
 
+  /**
+   * Ends a member's in-flight turn and records its outcome. Caller holds serialize(groupId), has
+   * checked that `inFlight` is still current, and saves the record. The completion hook and restart
+   * reconciliation share this, so whichever comes second finds no in-flight turn to settle.
+   */
+  function settleTurnLocked(
+    record: GroupFileState,
+    member: GroupMember,
+    inFlight: InFlightTurn,
+    outcome: TurnOutcome,
+  ): { followUpTurns: InFlightTurn[]; notify: MemberNotification | null } {
+    let notify: MemberNotification | null = null;
+    delete record.inFlight[member.memberId];
+    quietTurns.delete(inFlight.messageId);
+    trimUnseenUpTo(record, member.memberId, inFlight.includedUnseenSeq);
+    record.group.run.pendingMemberIds = record.group.run.pendingMemberIds.filter((id) => id !== member.memberId);
+
+    if (outcome.kind === "completed" && outcome.text) {
+      const replyEvent = appendEvent(record, {
+        kind: "message.member",
+        actor: { kind: "member", memberId: member.memberId, botId: member.botId, name: member.name },
+        threadId: inFlight.threadId,
+        text: outcome.text,
+        replyToEventId: inFlight.triggerEventId,
+      });
+      record.lastCompletedMemberId = member.memberId;
+      record.group.run.replies += 1;
+      appendUnseen(record, new Set([member.memberId]), replyEvent, formatMemberAuthor(member));
+
+      const activeByHandle = new Map(
+        activeMembersOf(record)
+          .filter((m) => m.memberId !== member.memberId)
+          .map((m) => [m.handle.toLowerCase(), m.memberId]),
+      );
+      for (const handle of parseGroupMentions(outcome.text)) {
+        const targetId = activeByHandle.get(handle);
+        if (!targetId) continue;
+        if (!record.nextRoundMemberIds.includes(targetId)) {
+          record.nextRoundMemberIds.push(targetId);
+        }
+        record.nextRoundSourceByMember[targetId] = replyEvent.eventId;
+      }
+      notify = { group: structuredClone(record.group), member: { ...member }, event: replyEvent, text: outcome.text };
+    } else {
+      appendEvent(record, {
+        kind: outcome.kind === "canceled" ? "turn.cancelled" : "turn.failed",
+        actor: { kind: "system" },
+        threadId: inFlight.threadId,
+        replyToEventId: inFlight.triggerEventId,
+        memberIds: [member.memberId],
+        reason: outcome.kind === "completed" ? "EMPTY_REPLY" : outcome.reason,
+      });
+    }
+
+    const followUpTurns = record.group.run.pendingMemberIds.length === 0 ? settleOrAdvanceRoundLocked(record) : [];
+    return { followUpTurns, notify };
+  }
+
+  /** The prompt Paseo sends to agents it resumes after a daemon restart. */
+  async function resumePromptOf(paseo: PaseoClient): Promise<string> {
+    const result = await paseo.config?.get().catch(() => null);
+    return result?.config.resumePrompt || DEFAULT_RESUME_PROMPT;
+  }
+
+  async function readTurns(paseo: PaseoClient, agentId: string, limit: number): Promise<GroupTimelineTurn[] | null> {
+    try {
+      const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit, wholeTurns: true });
+      return groupTimelineTurns(page?.entries as readonly GroupTimelineEntry[] | undefined);
+    } catch {
+      return null;
+    }
+  }
+
   async function handleAgentTurnAfter(
     event: PluginHookEvents["agent.turn.after"],
     paseo: PaseoClient,
@@ -1524,15 +1554,27 @@ export function createGroupController(deps: {
     if (!indexed && !metaGroupId) return false;
 
     const groupId = indexed?.groupId ?? metaGroupId!;
-    const ref = paseo.agents.ref(agentId);
-    const page = ref.timeline && typeof ref.timeline.refetch === "function"
-      ? await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true }).catch(() => null)
-      : null;
-    const extracted = extractGroupTurnFromTimeline(page?.entries as TimelineEntry[] | undefined, event.turnId);
+    const turns = event.turnId ? await readTurns(paseo, agentId, 24) : null;
+    const index = turns ? turns.findIndex((turn) => turn.turnId === event.turnId) : -1;
+    const turn = turns?.[index];
+    const isGroupTurn = turn?.promptIds.some((id) => id.startsWith(GROUP_PROMPT_ID_PREFIX)) ?? false;
+    // A turn that resumes an interrupted one answers the interrupted turn's prompt.
+    const chain = !turns || !turn ? []
+      : isGroupTurn || !turn.promptTexts.length ? [turn]
+      : turnsResumedBy(turns, index, await resumePromptOf(paseo));
+    const promptIds = chain.flatMap((item) => item.promptIds);
+    const outcome: TurnOutcome = event.outcome.kind === "failed"
+      ? { kind: "failed", reason: event.outcome.error?.message || "FAILED" }
+      : event.outcome.kind === "canceled"
+        ? { kind: "canceled", reason: event.outcome.reason || "canceled" }
+        : { kind: "completed", text: groupReplyText(chain) };
+    // A closing agent also cancels its turn, and Paseo resumes that turn after a daemon restart.
+    const mayResume = outcome.kind === "canceled" && isGroupTurn &&
+      (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent?.status !== "idle";
 
     let followUpTurns: InFlightTurn[] = [];
     const deactivatedCleanup: DeactivatedCleanup[] = [];
-    let notifyPayload: { group: Group; member: GroupMember; event: GroupEvent; text: string } | null = null;
+    let notifyPayload: MemberNotification | null = null;
 
     await deps.groups.serialize(groupId, async () => {
       const record = await deps.groups.get(groupId);
@@ -1553,93 +1595,37 @@ export function createGroupController(deps: {
         return;
       }
 
-      if (extracted.promptMessageId && record.invalidatedMessageIds.includes(extracted.promptMessageId)) {
-        // Turn belonged to a stopped, superseded, or removed run; drop stale output completely.
-        return;
-      }
+      // Without the turn's own rows nothing proves whose prompt it answered. Reconciliation settles
+      // the in-flight turn, if any, once the timeline can be read.
+      if (!turn) return;
 
       const inFlight = record.inFlight[member.memberId];
-      const matchesInFlight = Boolean(
-        inFlight && (!extracted.promptMessageId || extracted.promptMessageId === inFlight.messageId),
-      );
-
-      if (matchesInFlight && inFlight) {
-        delete record.inFlight[member.memberId];
-        trimUnseenUpTo(record, member.memberId, inFlight.includedUnseenSeq);
-        record.group.run.pendingMemberIds = record.group.run.pendingMemberIds.filter((id) => id !== member.memberId);
-
-        if (event.outcome.kind === "completed") {
-          if (extracted.assistantText) {
-            const replyEvent = appendEvent(record, {
-              kind: "message.member",
-              actor: { kind: "member", memberId: member.memberId, botId: member.botId, name: member.name },
-              threadId: inFlight.threadId,
-              text: extracted.assistantText,
-              replyToEventId: inFlight.triggerEventId,
-            });
-            record.lastCompletedMemberId = member.memberId;
-            record.group.run.replies += 1;
-            appendUnseen(record, new Set([member.memberId]), replyEvent, formatMemberAuthor(member));
-
-            const activeByHandle = new Map(
-              activeMembersOf(record)
-                .filter((m) => m.memberId !== member.memberId)
-                .map((m) => [m.handle.toLowerCase(), m.memberId]),
-            );
-            for (const handle of parseGroupMentions(extracted.assistantText)) {
-              const targetId = activeByHandle.get(handle);
-              if (!targetId) continue;
-              if (!record.nextRoundMemberIds.includes(targetId)) {
-                record.nextRoundMemberIds.push(targetId);
-              }
-              record.nextRoundSourceByMember[targetId] = replyEvent.eventId;
-            }
-            notifyPayload = { group: structuredClone(record.group), member: { ...member }, event: replyEvent, text: extracted.assistantText };
-          } else {
-            appendEvent(record, {
-              kind: "turn.failed",
-              actor: { kind: "system" },
-              threadId: inFlight.threadId,
-              replyToEventId: inFlight.triggerEventId,
-              memberIds: [member.memberId],
-              reason: "EMPTY_REPLY",
-            });
-          }
-        } else if (event.outcome.kind === "failed") {
-          appendEvent(record, {
-            kind: "turn.failed",
-            actor: { kind: "system" },
-            threadId: inFlight.threadId,
-            replyToEventId: inFlight.triggerEventId,
-            memberIds: [member.memberId],
-            reason: event.outcome.error?.message || "FAILED",
-          });
-        } else if (event.outcome.kind === "canceled") {
-          appendEvent(record, {
-            kind: "turn.cancelled",
-            actor: { kind: "system" },
-            threadId: inFlight.threadId,
-            replyToEventId: inFlight.triggerEventId,
-            memberIds: [member.memberId],
-            reason: event.outcome.reason || "canceled",
-          });
+      if (inFlight && promptIds.includes(inFlight.messageId)) {
+        if (mayResume && outcome.kind === "canceled") {
+          inFlight.cancelReason = outcome.reason;
+          await deps.groups.save(record);
+          return;
         }
-
-        if (record.group.run.pendingMemberIds.length === 0) {
-          followUpTurns = settleOrAdvanceRoundLocked(record);
-        }
+        const settled = settleTurnLocked(record, member, inFlight, outcome);
+        followUpTurns = settled.followUpTurns;
+        notifyPayload = settled.notify;
         await deps.groups.save(record);
         emitChange("events", record);
         return;
       }
 
+      // A group prompt that is no longer in flight was stopped, superseded, or already settled.
+      if (isGroupTurn || reconciledTurns.has(`${agentId}:${event.turnId}`) ||
+          promptIds.some((id) => record.invalidatedMessageIds.includes(id))) return;
+
       // Unsolicited turn (e.g. a worker finished and woke the member agent on its own).
-      if (event.outcome.kind === "completed" && extracted.assistantText) {
+      const text = groupReplyText([turn]);
+      if (outcome.kind === "completed" && text) {
         const replyEvent = appendEvent(record, {
           kind: "message.member",
           actor: { kind: "member", memberId: member.memberId, botId: member.botId, name: member.name },
           threadId: record.activeThreadId || GROUP_MAIN_THREAD,
-          text: extracted.assistantText,
+          text,
           replyToEventId: null,
           unsolicited: true,
         });
@@ -1647,23 +1633,101 @@ export function createGroupController(deps: {
         appendUnseen(record, new Set([member.memberId]), replyEvent, formatMemberAuthor(member));
         await deps.groups.save(record);
         emitChange("events", record);
-        notifyPayload = { group: structuredClone(record.group), member: { ...member }, event: replyEvent, text: extracted.assistantText };
+        notifyPayload = { group: structuredClone(record.group), member: { ...member }, event: replyEvent, text };
       }
     });
 
     if (deactivatedCleanup.length > 0) {
       await cleanupDeactivated(paseo, deactivatedCleanup);
     }
-    if (notifyPayload) {
-      const { group, member, event: replyEvent, text } = notifyPayload;
-      await sendGroupNotification(notifications, group, member, replyEvent, text);
-    }
-
-    if (followUpTurns.length > 0) {
-      await dispatchPreparedTurns(paseo, groupId, followUpTurns, notifications);
-    }
-
+    await publishSettled(paseo, groupId, notifyPayload, followUpTurns, notifications);
     return true;
+  }
+
+  /** Sends the push and the next round's prompts after a settle, outside the group lock. */
+  async function publishSettled(
+    paseo: PaseoClient,
+    groupId: string,
+    notify: MemberNotification | null,
+    followUpTurns: readonly InFlightTurn[],
+    notifications?: PluginNotifications,
+  ): Promise<void> {
+    if (notify) await sendGroupNotification(notifications, notify.group, notify.member, notify.event, notify.text);
+    if (followUpTurns.length > 0) await dispatchPreparedTurns(paseo, groupId, followUpTurns, notifications);
+  }
+
+  /**
+   * Decides how a sent turn ended when no completion event settled it. Null means it is still
+   * queued or running, or its state is unknown, so the next pass looks again.
+   */
+  async function reconcileOutcome(paseo: PaseoClient, inFlight: InFlightTurn): Promise<TurnOutcome | null> {
+    const { agentId, messageId } = inFlight;
+    const ref = paseo.agents.ref(agentId);
+    const wait = () => {
+      quietTurns.delete(messageId);
+      return null;
+    };
+    // Order matters: a prompt leaves the queue only once its agent is running, and an agent stops
+    // running only after the turn's rows are in the timeline.
+    const queue = await inspectQueue(ref);
+    if (queue.status === "error") return wait();
+    if (queue.status === "ok" && queue.items.some((item) => item.id === messageId)) return wait();
+    const fetched = await ref.refresh().then((result) => ({ agent: result?.agent ?? null }), () => null);
+    if (!fetched) return wait();
+    const { agent } = fetched;
+    if (agent && (agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions?.length)) {
+      return wait();
+    }
+    const turns = agent ? await readTurns(paseo, agentId, RECONCILE_TIMELINE_LIMIT) : [];
+    if (!turns) return wait();
+
+    const chain = turns.length ? turnsOfPrompt(turns, messageId, await resumePromptOf(paseo)) : [];
+    const quiet = quietTurns.get(messageId) ?? { since: deps.now(), resent: false };
+    quietTurns.set(messageId, quiet);
+    // Unless Paseo marked the turn complete, leave time for its completion event or a resumed turn.
+    if (!isTurnStampedComplete(chain.at(-1)) && deps.now() - quiet.since < RECONCILE_GRACE_MS) return null;
+
+    if (chain.length) {
+      if (inFlight.cancelReason && chain.length === 1) return { kind: "canceled", reason: inFlight.cancelReason };
+      if (agent?.status === "error" && chain.at(-1) === turns.at(-1)) {
+        return { kind: "failed", reason: agent.lastError || "FAILED" };
+      }
+      return { kind: "completed", text: groupReplyText(chain), turnIds: chain.map((turn) => turn.turnId) };
+    }
+    if (!agent || agent.archivedAt) return { kind: "failed", reason: "GROUP_AGENT_UNAVAILABLE" };
+    if (quiet.resent) return { kind: "failed", reason: "GROUP_DELIVERY_UNCONFIRMED" };
+    try {
+      // Paseo ignores a message ID it already delivered, so this can only deliver a lost prompt.
+      await sendGroupMemberPrompt(paseo, agentId, inFlight.prompt, messageId);
+      quietTurns.set(messageId, { since: deps.now(), resent: true });
+      return null;
+    } catch (error) {
+      return { kind: "failed", reason: error instanceof Error && error.message ? error.message : "GROUP_SEND_FAILED" };
+    }
+  }
+
+  async function reconcileSentTurn(
+    paseo: PaseoClient,
+    groupId: string,
+    inFlight: InFlightTurn,
+    notifications?: PluginNotifications,
+  ): Promise<void> {
+    const outcome = await reconcileOutcome(paseo, inFlight);
+    if (!outcome || disposed) return;
+    const settled = await deps.groups.serialize(groupId, async () => {
+      const record = await deps.groups.get(groupId);
+      const member = record?.group.members.find((m) => m.memberId === inFlight.memberId && m.removedAt === null);
+      const current = record?.inFlight[inFlight.memberId];
+      if (!record || !member || record.group.archivedAt !== null || current?.messageId !== inFlight.messageId) return null;
+      const result = settleTurnLocked(record, member, current, outcome);
+      if (outcome.kind === "completed") {
+        for (const turnId of outcome.turnIds ?? []) reconciledTurns.add(`${inFlight.agentId}:${turnId}`);
+      }
+      await deps.groups.save(record);
+      emitChange("events", record);
+      return result;
+    });
+    if (settled) await publishSettled(paseo, groupId, settled.notify, settled.followUpTurns, notifications);
   }
 
   async function handleBotDeleted(paseo: PaseoClient, bot: StoredBot): Promise<void> {
@@ -1696,8 +1760,7 @@ export function createGroupController(deps: {
     return all.some((record) =>
       record.state === "ready" &&
       record.group.archivedAt === null &&
-      (record.group.run.status === "routing" ||
-        Object.values(record.inFlight).some((turn) => !turn.sent)));
+      (record.group.run.status === "routing" || Object.keys(record.inFlight).length > 0));
   }
 
   async function recover(paseo: PaseoClient, notifications?: PluginNotifications): Promise<void> {
@@ -1718,6 +1781,12 @@ export function createGroupController(deps: {
         const unsent = Object.values(candidate.inFlight).filter((turn) => !turn.sent);
         if (unsent.length > 0) {
           await dispatchPreparedTurns(paseo, groupId, unsent, notifications);
+        }
+        for (const turn of Object.values(candidate.inFlight).filter((item) => item.sent)) {
+          if (disposed) return;
+          await reconcileSentTurn(paseo, groupId, turn, notifications).catch((error) => {
+            console.error("Bots group recovery:", error instanceof Error ? error.message : error);
+          });
         }
       }
     }

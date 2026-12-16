@@ -86,22 +86,6 @@ export function createMockPaseo() {
   return { paseo, state };
 }
 
-/** Stands in for the daemon's agent.config.apply: model first, then thinking, never reloads. */
-export function fakeLiveConfig(mock, behavior = {}) {
-  const calls = [];
-  async function apply(agentId, patch, expectedProvider) {
-    calls.push({ agentId, patch: structuredClone(patch), expectedProvider });
-    if (behavior.unsupported) throw new Error("LIVE_CONFIG_UNSUPPORTED");
-    const agent = mock.state.agents.find((a) => a.id === agentId);
-    if (!agent || agent.provider !== expectedProvider) throw new Error("provider mismatch");
-    if (behavior.ignore) return;
-    if (patch.modelId !== undefined) agent.model = patch.modelId;
-    if (behavior.rejectThinking && patch.thinkingOptionId !== undefined) throw new Error("thinking rejected");
-    if (patch.thinkingOptionId !== undefined) agent.thinkingOptionId = patch.thinkingOptionId;
-  }
-  return { apply, calls };
-}
-
 /** A bot service on temp dirs with the mock Paseo; chat-changes events land in `changes`. */
 export async function setup(t, serviceOptions = {}) {
   const dataDir = await realpath(await mkdtemp(join(tmpdir(), "bots-mgmt-data-")));

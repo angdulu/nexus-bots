@@ -198,28 +198,26 @@ export async function ensureNativeWorkspace(
   });
 }
 
+/**
+ * The bot profile is the default for every new agent. Only a session that continues an existing
+ * chat passes `continuedConfig`, the model that chat was running, and keeps it.
+ */
 export async function resolveNativeAgentConfig(
   paseo: PaseoClient,
   bot: Pick<StoredBot, "agentConfig">,
   cwd: string,
-  inheritedConfig?: BotAgentConfig | null,
-  /** New personal chats: a profile that names a model is the default over the inherited config. */
-  preferSaved = false,
+  continuedConfig?: BotAgentConfig | null,
 ): Promise<ResolvedBotConfig> {
   const providers = paseo.providers as ProviderCatalog;
-  const useSaved = bot.agentConfig?.useForRollover === true || (preferSaved && Boolean(bot.agentConfig?.model));
-  const primary = useSaved ? bot.agentConfig : inheritedConfig;
-  const fallback = useSaved ? inheritedConfig : bot.agentConfig;
-  if (primary) {
+  if (continuedConfig) {
     try {
-      return await resolveBotConfig(providers, cwd, primary);
-    } catch (error) {
-      // A previously selected model may have left the provider's catalog.
-      if (useSaved && !fallback) throw error;
+      return await resolveBotConfig(providers, cwd, continuedConfig);
+    } catch {
+      // The chat's model may have left the provider's catalog; fall back to the profile.
     }
   }
-  return fallback
-    ? resolveBotConfig(providers, cwd, fallback)
+  return bot.agentConfig
+    ? resolveBotConfig(providers, cwd, bot.agentConfig)
     : selectDefaultConfig(providers, cwd);
 }
 
@@ -230,7 +228,8 @@ export async function createNativeBotAgent(
     hostId: string;
     dataRoot: string;
     agentId?: string;
-    inheritedConfig?: BotAgentConfig | null;
+    /** Live config of the chat this agent continues; new chats omit it and use the profile. */
+    continuedConfig?: BotAgentConfig | null;
     workspaceMode?: NativeWorkspaceMode;
     /** Creates an additional personal chat agent instead of the canonical bot agent. */
     chat?: { chatId: string; title: string };
@@ -244,8 +243,7 @@ export async function createNativeBotAgent(
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
   const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
   if (options.chat && options.group) throw new Error("AGENT_KIND_CONFLICT");
-  const secondary = Boolean(options.chat || options.group);
-  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.inheritedConfig, secondary);
+  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.continuedConfig);
   const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
   const title = options.chat ? `${bot.name} · ${options.chat.title}`
     : options.group ? `${bot.name} · ${options.group.name}`

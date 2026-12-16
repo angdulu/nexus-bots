@@ -37,7 +37,6 @@ import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createChatController, createChatStore } from "./server/chats.ts";
 import { createClaudeCliRouter, type GroupRouter } from "./server/group-router.ts";
 import { createGroupController, createGroupStore } from "./server/groups.ts";
-import { applyProfileToCanonical, createLocalLiveConfigApplier, type LiveConfigApplier } from "./server/live-config.ts";
 import { createProjectStore } from "./server/projects.ts";
 import { projectsRpc } from "./shared/projects.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
@@ -52,7 +51,6 @@ import {
   notifyRpc,
   botChanges,
   chatChanges,
-  type BotLiveConfigResult,
   type ChatChange,
   botRpc,
   workerOutcomesRpc,
@@ -206,8 +204,6 @@ export type BotServiceOptions = {
   todoWatchPollMs?: number;
   photoUploadsDir?: string;
   photoAttachmentsDir?: string;
-  /** Applies profile model/thinking to a live canonical agent; absent reports "unsupported". */
-  liveConfig?: LiveConfigApplier;
   /** Routes unaddressed group messages; defaults to isolated local Claude Haiku CLI. */
   groupRouter?: GroupRouter;
   /** Best-effort cancel for active group member turns on stop/archive/remove. */
@@ -467,21 +463,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           const patch = { ...input.profile };
           const cwd = await validateWorkingDirectory(patch.cwd ?? existing.cwd, root);
           if (patch.cwd !== undefined) patch.cwd = cwd;
-          const agentConfig = patch.agentConfig;
-          if (!agentConfig) {
-            const bot = await store.update(input.id, patch);
-            notify();
-            return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
+          if (patch.agentConfig) {
+            await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, patch.agentConfig);
           }
-          await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, agentConfig);
-          // Serialized with chat creation and deletion of the same bot.
-          return await chats.serializeForBot(input.id, async () => {
-            // Saved first: the profile is the default for new chats and agents whatever happens live.
-            const bot = await store.update(input.id, patch);
-            notify();
-            const liveConfig = await applyProfileLive(paseo, bot, agentConfig, cwd);
-            return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null }, liveConfig };
-          });
+          // The profile model is the default for new chats only; existing chats keep their own.
+          const bot = await store.update(input.id, patch);
+          notify();
+          return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
         }
         case "set-look": {
           const bot = await store.setLook(input.id, input.look);
@@ -533,21 +521,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       }
     } catch (error) {
       return { error: errorCode(error) };
-    }
-  }
-
-  /** Never throws: the profile is already saved, so a live failure is a result, not an error. */
-  async function applyProfileLive(
-    paseo: Paseo,
-    bot: StoredBot,
-    saved: NonNullable<StoredBot["agentConfig"]>,
-    cwd: string,
-  ): Promise<BotLiveConfigResult> {
-    try {
-      return await applyProfileToCanonical(paseo, bot, saved, cwd, options?.liveConfig);
-    } catch (error) {
-      console.error("Bots live config:", error instanceof Error ? error.message : error);
-      return { status: "failed", ...(bot.agentId ? { agentId: bot.agentId } : {}), error: "LIVE_CONFIG_REJECTED" };
     }
   }
 
@@ -1264,7 +1237,6 @@ export default function contribute(server: PluginServerContext) {
     legacyPetsFile: join(root, "pets.json"),
     photoUploadsDir: join(home, "uploads"),
     photoAttachmentsDir: join(home, "paseo-attachments"),
-    liveConfig: createLocalLiveConfigApplier(home),
     cancelAgent: (agentId) => withLocalDaemon(home, "nexus-bots-group-stop", (client) => client.cancelAgent(agentId)),
   });
 

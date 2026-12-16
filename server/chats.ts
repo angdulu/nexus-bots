@@ -6,7 +6,6 @@ import { DEFAULT_CHAT_TITLE, cleanChatTitle, type BotChat, type ChatChange } fro
 import {
   archiveNativeBotAgent,
   createNativeBotAgent,
-  extractAgentConfigFromSnapshot,
   isOwnedNativeAgent,
   readChatId,
   type NativeWorkspaceMode,
@@ -167,12 +166,6 @@ export function createChatController(deps: {
     return isOwnedNativeAgent(snap, bot) && readChatId(snap) === chatId;
   }
 
-  async function inheritedConfig(paseo: PaseoClient, bot: StoredBot) {
-    if (!bot.agentId) return null;
-    const snap = (await paseo.agents.ref(bot.agentId).refresh().catch(() => null))?.agent;
-    return snap && isOwnedNativeAgent(snap, bot) ? extractAgentConfigFromSnapshot(snap) : null;
-  }
-
   /** Creates the planned agent for a pending record, or adopts it if a previous attempt already did. */
   async function materialize(paseo: PaseoClient, bot: StoredBot, record: ChatRecord, hostId: string): Promise<ChatRecord> {
     if (record.agentId === bot.agentId) throw new Error("CHAT_AGENT_CONFLICT");
@@ -186,7 +179,6 @@ export function createChatController(deps: {
         hostId,
         dataRoot: await deps.dataPath,
         agentId: record.agentId,
-        inheritedConfig: await inheritedConfig(paseo, bot),
         workspaceMode: deps.workspaceMode,
         chat: { chatId: record.chatId, title: record.title },
       });

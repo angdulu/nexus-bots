@@ -29,6 +29,9 @@ function createGroupMockPaseo() {
     timelines: new Map(),
     failCreateCount: 0,
     failSendAgents: new Set(),
+    failTimelines: new Set(),
+    queues: new Map(),
+    resumePrompt: undefined,
   };
 
   const providers = {
@@ -37,6 +40,7 @@ function createGroupMockPaseo() {
       return {
         models: [
           { id: "claude-opus-5-5", label: "Opus", isDefault: true, thinkingOptions: [{ id: "high", label: "High" }] },
+          { id: "claude-sonnet-5-5", label: "Sonnet", thinkingOptions: [{ id: "medium", label: "Medium" }] },
         ],
       };
     },
@@ -86,6 +90,7 @@ function createGroupMockPaseo() {
   const paseo = {
     hosts: { async list() { return { self: { serverId: "srv_test" }, hosts: [] }; } },
     providers,
+    config: { async get() { return { requestId: "r", config: { resumePrompt: state.resumePrompt } }; } },
     workspaces: {
       async list() {
         return { entries: state.workspaces.map((w) => structuredClone(w)), pageInfo: { nextCursor: null } };
@@ -137,7 +142,7 @@ function createGroupMockPaseo() {
             state.sent.push({ agentId: id, text, opts: structuredClone(opts ?? {}) });
           },
           queue: {
-            async list() { return { items: [] }; },
+            async list() { return { items: structuredClone(state.queues.get(id) ?? []) }; },
             async withdraw(messageId) {
               state.withdrawn.push({ agentId: id, messageId });
               return { ok: true };
@@ -145,6 +150,7 @@ function createGroupMockPaseo() {
           },
           timeline: {
             async refetch() {
+              if (state.failTimelines.has(id)) throw new Error("TIMELINE_UNAVAILABLE");
               return { entries: structuredClone(state.timelines.get(id) ?? []) };
             },
           },
@@ -770,4 +776,294 @@ test("worker ownership, group notifications, unsolicited worker replies, and bot
   const afterStale = await groupRpc({ op: "read", groupId: "grp-wrk" });
   assert.equal(afterStale.group.latestSeq, seqBeforeStale);
   assert.equal(notificationsSent.length, 1);
+});
+
+// ---------- Turn attribution ----------
+
+/** A two-bot group with one prompt in flight to Atlas, plus helpers to end turns and read the log. */
+async function inFlightGroup(t) {
+  const ctx = await setupGroups(t);
+  const { createBot, groupRpc, mock, service, makeService, notifications } = ctx;
+  const atlas = await createBot("Atlas");
+  const nova = await createBot("Nova");
+  const { group } = await groupRpc({ op: "create", groupId: "g", name: "Group", botIds: [atlas.id, nova.id] });
+  const [mAtlas, mNova] = group.members;
+  await groupRpc({ op: "send", groupId: "g", eventId: "u-1", text: "@atlas first question" });
+  const promptId = mock.state.sent.at(-1).opts.messageId;
+  const agent = mock.state.agents.find((a) => a.id === mAtlas.agentId);
+  agent.status = "running";
+
+  let time = 1_000_000;
+  const restart = () => {
+    const next = makeService({ now: () => time });
+    t.after(() => next.dispose());
+    return next;
+  };
+  const recover = (svc, advanceMs = 0) => {
+    time += advanceMs;
+    return svc.recoverGroups(mock.paseo, notifications);
+  };
+  const turnAfter = (turnId, outcome = { kind: "completed" }, svc = service) => svc.handleAgentTurnAfter({
+    agent: { id: mAtlas.agentId, background: false }, turnId, outcome,
+  }, mock.paseo, notifications);
+  const read = async (svc = service) => {
+    const { group: current, events } = await groupRpc({ op: "read", groupId: "g" }, svc);
+    return {
+      run: current.run,
+      replies: events.filter((e) => e.kind === "message.member").map((e) => [e.text, Boolean(e.unsolicited)]),
+      ended: events.filter((e) => e.kind === "turn.failed" || e.kind === "turn.cancelled").map((e) => [e.kind, e.reason]),
+    };
+  };
+  const rows = (turnId, ...items) => {
+    const entries = mock.state.timelines.get(mAtlas.agentId) ?? [];
+    for (const item of items) entries.push({ ...(turnId ? { turnId } : {}), seqStart: entries.length + 1, item });
+    mock.state.timelines.set(mAtlas.agentId, entries);
+    return entries;
+  };
+  const prompt = (id, text = "prompt") => ({ type: "user_message", text, ...(id ? { messageId: id } : {}) });
+  const says = (text) => ({ type: "assistant_message", text });
+  return { ...ctx, mAtlas, mNova, promptId, agent, restart, recover, turnAfter, read, rows, prompt, says };
+}
+
+test("a turn without the group's prompt ID never settles the in-flight turn", async (t) => {
+  const { turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+
+  // A worker wake-up (no prompt row), then a prompt whose ID is missing, then someone else's prompt.
+  rows("t-worker", says("Worker is done"));
+  await turnAfter("t-worker");
+  rows("t-noid", prompt(null), says("Answer to something else"));
+  await turnAfter("t-noid");
+  rows("t-direct", prompt("msg_direct"), says("Direct answer"));
+  await turnAfter("t-direct");
+  const during = await read();
+  assert.equal(during.run.status, "running");
+  assert.deepEqual(during.replies, [["Worker is done", true], ["Answer to something else", true], ["Direct answer", true]]);
+
+  rows("t-group", prompt(promptId), says("The real answer"));
+  await turnAfter("t-group");
+  const after = await read();
+  assert.equal(after.run.status, "idle");
+  assert.deepEqual(after.replies.at(-1), ["The real answer", false]);
+  assert.deepEqual(after.ended, []);
+});
+
+test("a turn that cannot be read is attributed to nothing and settled later from the timeline", async (t) => {
+  const { mock, mAtlas, agent, restart, recover, turnAfter, read, rows, prompt, says, promptId, notificationsSent } = await inFlightGroup(t);
+  rows("t-1", prompt(promptId), says("Real answer"));
+  const svc = restart();
+
+  mock.state.failTimelines.add(mAtlas.agentId);
+  await turnAfter("t-1", { kind: "failed", error: { message: "from some turn" } }, svc);
+  mock.state.failTimelines.clear();
+  await turnAfter(null, undefined, svc);
+  await turnAfter("t-not-in-page", undefined, svc);
+  const unread = await read(svc);
+  assert.equal(unread.run.status, "running");
+  assert.deepEqual([unread.replies, unread.ended], [[], []]);
+
+  agent.status = "idle";
+  await recover(svc);
+  await recover(svc, 60_000);
+  assert.deepEqual((await read(svc)).replies, [["Real answer", false]]);
+  assert.equal(notificationsSent.length, 1);
+});
+
+test("prompts released as one turn settle the group prompt wherever it sits, by either ID field", async (t) => {
+  const { turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+  rows("t-batch",
+    { type: "user_message", text: "prompt", messageId: "provider-uuid", clientMessageId: promptId },
+    prompt("msg_direct", "and one more thing"), says("Both answered"));
+  await turnAfter("t-batch");
+  const after = await read();
+  assert.equal(after.run.status, "idle");
+  assert.deepEqual(after.replies, [["Both answered", false]]);
+});
+
+// ---------- Restart reconciliation ----------
+
+test("a reply finished while the plugin was down is recorded once, even if its event arrives late", async (t) => {
+  const { mock, mNova, agent, restart, recover, turnAfter, read, rows, prompt, says, promptId, notificationsSent } = await inFlightGroup(t);
+  const svc = restart();
+  assert.equal(await svc.hasGroupWork(), true);
+
+  // Still running, then waiting on a permission: nothing is settled however long it takes.
+  await recover(svc);
+  await recover(svc, 600_000);
+  agent.status = "idle";
+  agent.pendingPermissions = [{ id: "p" }];
+  await recover(svc, 600_000);
+  agent.pendingPermissions = [];
+  assert.equal((await read(svc)).run.status, "running");
+
+  rows("t-1", prompt(promptId), says("Looking"), { type: "tool_call" }, says("Done, @nova please check"));
+  await recover(svc);
+  assert.deepEqual((await read(svc)).replies, []);
+  const sentBefore = mock.state.sent.length;
+  await recover(svc, 60_000);
+  assert.deepEqual((await read(svc)).replies, [["Done, @nova please check", false]]);
+  // The discussion goes on exactly as it would have after the event.
+  assert.equal(mock.state.sent.length, sentBefore + 1);
+  assert.equal(mock.state.sent.at(-1).agentId, mNova.agentId);
+
+  await turnAfter("t-1", undefined, svc);
+  await recover(svc, 60_000);
+  assert.equal((await read(svc)).replies.length, 1);
+  assert.equal(notificationsSent.length, 1);
+});
+
+test("a turn Paseo stamped complete settles on the first pass, and racing settles record one reply", async (t) => {
+  const { agent, restart, recover, turnAfter, read, rows, prompt, says, promptId, notificationsSent } = await inFlightGroup(t);
+  const svc = restart();
+  rows("t-1", prompt(promptId), says("Finished")).at(-1).turnMetrics = [{ id: "duration" }];
+  agent.status = "idle";
+  await Promise.all([recover(svc), turnAfter("t-1", undefined, svc), recover(svc)]);
+  const after = await read(svc);
+  assert.deepEqual(after.replies, [["Finished", false]]);
+  assert.equal(after.run.status, "idle");
+  assert.equal(notificationsSent.length, 1);
+  assert.equal(await svc.hasGroupWork(), false);
+});
+
+test("a queued prompt waits; a lost one is sent again once under its own ID, then fails visibly", async (t) => {
+  const { mock, mAtlas, agent, restart, recover, read, promptId } = await inFlightGroup(t);
+  const svc = restart();
+  agent.status = "idle";
+  mock.state.queues.set(mAtlas.agentId, [{ id: promptId, state: "queued" }]);
+  await recover(svc);
+  await recover(svc, 60_000);
+  assert.equal(mock.state.sent.length, 1);
+
+  mock.state.queues.clear();
+  await recover(svc, 60_000);
+  assert.equal(mock.state.sent.length, 1);
+  await recover(svc, 60_000);
+  assert.equal(mock.state.sent.length, 2);
+  assert.equal(mock.state.sent[1].opts.messageId, promptId);
+  assert.equal(mock.state.sent[1].text, mock.state.sent[0].text);
+  assert.equal((await read(svc)).run.status, "running");
+
+  await recover(svc, 60_000);
+  const after = await read(svc);
+  assert.equal(mock.state.sent.length, 2);
+  assert.equal(after.run.status, "idle");
+  assert.deepEqual(after.ended, [["turn.failed", "GROUP_DELIVERY_UNCONFIRMED"]]);
+});
+
+test("a turn that failed while the plugin was down is recorded as failed", async (t) => {
+  const { agent, restart, recover, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+  const svc = restart();
+  rows("t-1", prompt(promptId), says("Partial"));
+  agent.status = "error";
+  agent.lastError = "Usage limit reached";
+  await recover(svc);
+  await recover(svc, 60_000);
+  const after = await read(svc);
+  assert.deepEqual([after.replies, after.ended], [[], [["turn.failed", "Usage limit reached"]]]);
+});
+
+for (const resumePrompt of [undefined, "Carry on."]) {
+  test(`a turn resumed after a daemon restart answers the group (${resumePrompt ?? "default"} resume prompt)`, async (t) => {
+    const { mock, agent, restart, recover, turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+    mock.state.resumePrompt = resumePrompt;
+    rows("t-1", prompt(promptId), says("Let me look"), { type: "tool_call" });
+
+    // Shutdown cancels the turn while the agent closes; that is not the end of it.
+    agent.status = "closed";
+    await turnAfter("t-1", { kind: "canceled", reason: "agent closed" });
+    const svc = restart();
+    await recover(svc);
+    assert.deepEqual((await read(svc)).ended, []);
+
+    agent.status = "running";
+    rows("t-2", prompt("provider-uuid", resumePrompt ?? "Resume working."), says("Here is the answer"));
+    await recover(svc, 60_000);
+    assert.equal((await read(svc)).run.status, "running");
+    agent.status = "idle";
+    await turnAfter("t-2", undefined, svc);
+    const after = await read(svc);
+    assert.deepEqual([after.replies, after.ended], [[["Here is the answer", false]], []]);
+    assert.equal(after.run.status, "idle");
+  });
+}
+
+test("a resumed turn whose own event was missed is settled from the timeline", async (t) => {
+  const { agent, restart, recover, turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+  const svc = restart();
+  rows("t-1", prompt(promptId), says("Half"));
+  rows("t-2", prompt("provider-uuid", "Resume working."), says("And the rest"));
+  agent.status = "idle";
+  await recover(svc);
+  await recover(svc, 60_000);
+  // Its late event must not post the same text again.
+  await turnAfter("t-2", undefined, svc);
+  assert.deepEqual((await read(svc)).replies, [["Half\n\nAnd the rest", false]]);
+});
+
+test("stopping a turn drops its resumed output, and a cancel in the member's own chat ends the turn", async (t) => {
+  const { mock, groupRpc, agent, turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+  await groupRpc({ op: "stop", groupId: "g" });
+  rows("t-1", prompt(promptId));
+  rows("t-2", prompt("provider-uuid", "Resume working."), says("Stale"));
+  await turnAfter("t-2");
+  assert.deepEqual((await read()).replies, []);
+
+  await groupRpc({ op: "send", groupId: "g", eventId: "u-2", text: "@atlas again" });
+  rows("t-3", prompt(mock.state.sent.at(-1).opts.messageId), says("Par"));
+  agent.status = "idle";
+  await turnAfter("t-3", { kind: "canceled", reason: "interrupted" });
+  const after = await read();
+  assert.equal(after.run.status, "idle");
+  assert.deepEqual(after.replies, []);
+  assert.deepEqual(after.ended.at(-1), ["turn.cancelled", "interrupted"]);
+});
+
+test("a turn replaced while recovery reads the timeline is not settled with the old reply", async (t) => {
+  const { mock, groupRpc, agent, restart, recover, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+  const svc = restart();
+  rows("t-1", prompt(promptId), says("Old reply")).at(-1).turnMetrics = [{ id: "duration" }];
+  agent.status = "idle";
+  let replaced = false;
+  mock.paseo.config.get = async () => {
+    if (!replaced) {
+      replaced = true;
+      await groupRpc({ op: "stop", groupId: "g" }, svc);
+      await groupRpc({ op: "send", groupId: "g", eventId: "u-2", text: "@atlas new question" }, svc);
+    }
+    return { requestId: "r", config: {} };
+  };
+  await recover(svc);
+  const after = await read(svc);
+  assert.equal(replaced, true);
+  assert.deepEqual(after.replies, []);
+  assert.equal(after.run.status, "running");
+});
+
+// ---------- Model defaults ----------
+
+test("group members start with the profile model and keep it when the profile changes", async (t) => {
+  const { createBot, groupRpc, mock, service } = await setupGroups(t);
+  const atlas = await createBot("Atlas");
+  const nova = await createBot("Nova");
+  const opus = await createBot("Opus");
+  const rpc = (input) => service.handleRpc(botRpc.input.parse(input), mock.paseo);
+  const modelOf = (id) => {
+    const found = mock.state.agents.find((a) => a.id === id);
+    return [found.model, found.thinkingOptionId];
+  };
+  const primaryId = (await rpc({ op: "open", id: opus.id })).agent.id;
+  Object.assign(mock.state.agents.find((a) => a.id === primaryId), { model: "claude-sonnet-5-5", thinkingOptionId: "medium" });
+
+  const { group } = await groupRpc({ op: "create", groupId: "g", name: "Group", botIds: [atlas.id, opus.id] });
+  await groupRpc({ op: "send", groupId: "g", eventId: "u-1", text: "@opus hi" });
+  const member = group.members.find((m) => m.botId === opus.id).agentId;
+  assert.deepEqual(modelOf(member), ["claude-opus-5-5", null]);
+
+  const agentConfig = { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "medium" };
+  for (const bot of [opus, nova]) await rpc({ op: "update", id: bot.id, profile: { agentConfig } });
+  await groupRpc({ op: "send", groupId: "g", eventId: "u-2", text: "@opus again" });
+  assert.deepEqual(modelOf(member), ["claude-opus-5-5", null]);
+
+  const added = await groupRpc({ op: "addMember", groupId: "g", botId: nova.id });
+  await groupRpc({ op: "send", groupId: "g", eventId: "u-3", text: "@nova hi" });
+  assert.deepEqual(modelOf(added.group.members.find((m) => m.botId === nova.id).agentId), ["claude-sonnet-5-5", "medium"]);
 });

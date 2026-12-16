@@ -192,26 +192,6 @@ export function cleanChatTitle(raw: string | null | undefined): string {
   return String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, CHAT_TITLE_MAX).trim();
 }
 
-/**
- * What a profile model or thinking change did to the bot's running canonical agent. The profile
- * itself is always saved first and is the default for new chats and new canonical agents.
- * - applied: the canonical agent runs the new model/thinking from its next turn.
- * - unchanged: it already did.
- * - no_agent: there is no canonical agent yet; the next one is created with the profile.
- * - archived: the canonical agent is archived and keeps its own config when restored.
- * - provider_mismatch: the profile names another provider; never switched live.
- * - unsupported: the daemon cannot change model/thinking on a live agent.
- * - partial / failed: what `applied` lists took effect, what `failed` lists did not.
- */
-export const botLiveConfigResultSchema = z.object({
-  status: z.enum(["applied", "unchanged", "no_agent", "archived", "provider_mismatch", "unsupported", "partial", "failed"]),
-  agentId: z.string().optional(),
-  applied: z.array(z.enum(["model", "thinking"])).optional(),
-  failed: z.array(z.enum(["model", "thinking"])).optional(),
-  error: z.string().optional(),
-});
-export type BotLiveConfigResult = z.infer<typeof botLiveConfigResultSchema>;
-
 const labeledOption = z.object({
   id: z.string(),
   label: z.string(),
@@ -394,8 +374,6 @@ export const botRpc = defineRpc({
     agent: agentRef.optional(),
     chats: z.array(botChatSchema).optional(),
     chat: botChatSchema.optional(),
-    // Only on an update that sets agentConfig.
-    liveConfig: botLiveConfigResultSchema.optional(),
     agentOptions: agentOptions.optional(),
     reloaded: z.array(z.string()).optional(),
     skipped: z.array(z.string()).optional(),

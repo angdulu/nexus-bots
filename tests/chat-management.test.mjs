@@ -3,8 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { botRpc, chatChanges, photoOriginalRpc } from "../shared/bots.ts";
-import { applyLiveConfigWith } from "../server/live-config.ts";
-import { fakeLiveConfig, setup } from "./chat-mock.mjs";
+import { setup } from "./chat-mock.mjs";
 
 const CHAT_A = "11111111-1111-4111-8111-111111111111";
 const CHAT_B = "22222222-2222-4222-8222-222222222222";
@@ -15,140 +14,53 @@ const turnAfter = (service, mock, agent, notifications) => service.handleAgentTu
 
 // ---------- Profile model / thinking ----------
 
-test("a profile model and thinking change applies to the canonical agent live without reload or lost chats", async (t) => {
-  let live;
-  const { mock, service, create, rpc, agent } = await setup(t, { liveConfig: (...args) => live.apply(...args) });
-  live = fakeLiveConfig(mock);
+const SONNET = { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "medium" };
+const modelOf = (agent) => [agent.model, agent.thinkingOptionId];
+
+test("changing the profile model never touches an existing chat, with or without useForRollover", async (t) => {
+  const { mock, create, rpc, agent } = await setup(t);
   const bot = await create("Nova");
-  const canonicalId = (await rpc({ op: "open", id: bot.id }, service)).agent.id;
-  const canonical = agent(canonicalId);
-  canonical.status = "running";
-  // A personal chat with its own composer choice is never touched.
-  const chat = await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A }, service);
-  agent(chat.agent.id).thinkingOptionId = "low";
+  const primary = agent((await rpc({ op: "open", id: bot.id })).agent.id);
+  const chat = agent((await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A })).agent.id);
+  chat.thinkingOptionId = "low";
+  const before = structuredClone(mock.state.agents);
 
-  const updated = await rpc({ op: "update", id: bot.id, profile: {
-    agentConfig: { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "medium", useForRollover: true },
-  } }, service);
-  assert.equal(updated.error, undefined);
-  assert.deepEqual(updated.liveConfig, { status: "applied", agentId: canonicalId, applied: ["model", "thinking"] });
-  assert.deepEqual(live.calls, [{
-    agentId: canonicalId, patch: { modelId: "claude-sonnet-5-5", thinkingOptionId: "medium" }, expectedProvider: "claude",
-  }]);
-  assert.equal(updated.bot.agentConfig.model, "claude-sonnet-5-5");
-  // Same agent, same session, running turn left alone.
-  assert.equal(canonical.model, "claude-sonnet-5-5");
-  assert.equal(canonical.status, "running");
-  assert.deepEqual(mock.state.reloaded, []);
-  assert.deepEqual(mock.state.archivedAgents, []);
-  assert.deepEqual(mock.state.sent, []);
-  assert.equal((await rpc({ op: "open", id: bot.id }, service)).agent.id, canonicalId);
-  assert.equal(agent(chat.agent.id).model, "claude-opus-5-5");
-  assert.equal(agent(chat.agent.id).thinkingOptionId, "low");
-
-  // New chats start from the new default.
-  const next = await rpc({ op: "createChat", id: bot.id, chatId: CHAT_B }, service);
-  assert.equal(agent(next.agent.id).model, "claude-sonnet-5-5");
-  assert.equal(agent(next.agent.id).thinkingOptionId, "medium");
-
-  // Same config again: nothing to apply.
-  const again = await rpc({ op: "update", id: bot.id, profile: {
-    agentConfig: { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "medium", useForRollover: true },
-  } }, service);
-  assert.deepEqual(again.liveConfig, { status: "unchanged", agentId: canonicalId });
-  assert.equal(live.calls.length, 1);
+  for (const agentConfig of [{ ...SONNET, useForRollover: true }, SONNET]) {
+    const updated = await rpc({ op: "update", id: bot.id, profile: { agentConfig } });
+    assert.equal(updated.error, undefined);
+    // The iOS app sends and reads the flag, so it round-trips.
+    assert.deepEqual(updated.bot.agentConfig, agentConfig);
+  }
+  assert.equal((await rpc({ op: "open", id: bot.id })).agent.id, primary.id);
+  assert.equal((await rpc({ op: "openChat", id: bot.id, chatId: CHAT_A })).agent.id, chat.id);
+  assert.deepEqual(mock.state.agents, before);
+  assert.deepEqual([mock.state.reloaded, mock.state.archivedAgents, mock.state.sent], [[], [], []]);
 });
 
-test("a saved model is the default for new chats even without useForRollover", async (t) => {
+test("new chats use the profile default, whatever model the primary chat runs", async (t) => {
   const { create, rpc, agent } = await setup(t);
   const bot = await create("Atlas");
-  await rpc({ op: "open", id: bot.id });
-  await rpc({ op: "update", id: bot.id, profile: { agentConfig: { provider: "claude", model: "claude-sonnet-5-5" } } });
-  const chat = await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A });
-  assert.equal(agent(chat.agent.id).model, "claude-sonnet-5-5");
+  const primary = agent((await rpc({ op: "open", id: bot.id })).agent.id);
+
+  // Changed in the primary chat's composer: only that chat follows. The profile names no model here.
+  [primary.model, primary.thinkingOptionId] = ["claude-sonnet-5-5", "medium"];
+  const first = agent((await rpc({ op: "createChat", id: bot.id, chatId: CHAT_A })).agent.id);
+  assert.deepEqual(modelOf(first), ["claude-opus-5-5", null]);
+
+  await rpc({ op: "update", id: bot.id, profile: { agentConfig: SONNET } });
+  [primary.model, primary.thinkingOptionId] = ["claude-opus-5-5", "low"];
+  const second = agent((await rpc({ op: "createChat", id: bot.id, chatId: CHAT_B })).agent.id);
+  assert.deepEqual(modelOf(second), ["claude-sonnet-5-5", "medium"]);
+  assert.deepEqual(modelOf(first), ["claude-opus-5-5", null]);
+  assert.deepEqual(modelOf(primary), ["claude-opus-5-5", "low"]);
 });
 
-test("live config never switches providers and reports unsupported, partial and unconfirmed changes honestly", async (t) => {
-  let live;
-  const { mock, create, rpc, agent } = await setup(t, { liveConfig: (...args) => live.apply(...args) });
-  live = fakeLiveConfig(mock);
-  const bot = await create("Atlas");
-  const sonnet = { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "medium", useForRollover: true };
-
-  // No canonical agent yet: saved, nothing live.
-  const none = await rpc({ op: "update", id: bot.id, profile: { agentConfig: sonnet } });
-  assert.deepEqual(none.liveConfig, { status: "no_agent" });
-  assert.equal(none.bot.agentConfig.model, "claude-sonnet-5-5");
-  await rpc({ op: "update", id: bot.id, profile: { agentConfig: { provider: "claude", useForRollover: true } } });
-  const canonicalId = (await rpc({ op: "open", id: bot.id })).agent.id;
-  const canonical = agent(canonicalId);
-  assert.equal(canonical.model, "claude-opus-5-5");
-
-  // Another provider is saved for new agents only; the live agent keeps its provider.
-  const codex = await rpc({ op: "update", id: bot.id, profile: { agentConfig: { provider: "codex", model: "claude-sonnet-5-5", useForRollover: true } } });
-  assert.deepEqual(codex.liveConfig, { status: "provider_mismatch", agentId: canonicalId });
-  assert.equal(codex.bot.agentConfig.provider, "codex");
-  assert.equal(canonical.provider, "claude");
-  assert.equal(live.calls.length, 0);
-
-  // The daemon lacks the live API.
-  live = fakeLiveConfig(mock, { unsupported: true });
-  const unsupported = await rpc({ op: "update", id: bot.id, profile: { agentConfig: sonnet } });
-  assert.deepEqual(unsupported.liveConfig, { status: "unsupported", agentId: canonicalId });
-  assert.equal(unsupported.bot.agentConfig.model, "claude-sonnet-5-5");
-  assert.equal(canonical.model, "claude-opus-5-5");
-
-  // Model applied, thinking rejected: partial, and says which.
-  live = fakeLiveConfig(mock, { rejectThinking: true });
-  const partial = await rpc({ op: "update", id: bot.id, profile: { agentConfig: sonnet } });
-  assert.deepEqual(partial.liveConfig, {
-    status: "partial", agentId: canonicalId, applied: ["model"], failed: ["thinking"], error: "LIVE_CONFIG_REJECTED",
-  });
-
-  // The call "succeeds" but nothing changed: never reported as applied.
-  canonical.model = "claude-opus-5-5";
-  canonical.thinkingOptionId = "high";
-  live = fakeLiveConfig(mock, { ignore: true });
-  const ignored = await rpc({ op: "update", id: bot.id, profile: { agentConfig: sonnet } });
-  assert.deepEqual(ignored.liveConfig, {
-    status: "failed", agentId: canonicalId, applied: [], failed: ["model", "thinking"], error: "LIVE_CONFIG_NOT_CONFIRMED",
-  });
-
-  // An archived canonical agent is left as it is.
-  canonical.archivedAt = new Date().toISOString();
-  live = fakeLiveConfig(mock);
-  const archived = await rpc({ op: "update", id: bot.id, profile: { agentConfig: sonnet } });
-  assert.deepEqual(archived.liveConfig, { status: "archived", agentId: canonicalId });
-  assert.equal(live.calls.length, 0);
-});
-
-test("without a live applier a needed change is unsupported; profile updates without agentConfig are unchanged", async (t) => {
+test("an unavailable profile model is refused before anything is saved", async (t) => {
   const { create, rpc } = await setup(t);
-  const bot = await create("Atlas");
-  const canonicalId = (await rpc({ op: "open", id: bot.id })).agent.id;
-  const result = await rpc({ op: "update", id: bot.id, profile: { agentConfig: { provider: "claude", model: "claude-sonnet-5-5" } } });
-  assert.deepEqual(result.liveConfig, { status: "unsupported", agentId: canonicalId });
-  const renamed = await rpc({ op: "update", id: bot.id, profile: { name: "Atlas Two" } });
-  assert.equal(renamed.liveConfig, undefined);
-  assert.equal(renamed.bot.name, "Atlas Two");
-  // Invalid configs are still refused before anything is saved.
+  const bot = await create("Atlas", SONNET);
   const invalid = await rpc({ op: "update", id: bot.id, profile: { agentConfig: { provider: "claude", model: "nope" } } });
   assert.deepEqual(invalid, { error: "BOT_MODEL_UNAVAILABLE" });
   assert.equal((await rpc({ op: "list" })).bots[0].agentConfig.model, "claude-sonnet-5-5");
-});
-
-test("the daemon live-config call is gated on the advertised feature and pins the provider", async () => {
-  const calls = [];
-  const client = (features) => ({
-    getLastServerInfoMessage: () => (features === undefined ? null : { features }),
-    async applyAgentConfig(...args) { calls.push(args); },
-  });
-  for (const features of [undefined, {}, { agentConfigApply: false }]) {
-    await assert.rejects(applyLiveConfigWith(client(features), "agt", { modelId: "m" }, "claude"), /LIVE_CONFIG_UNSUPPORTED/);
-  }
-  assert.deepEqual(calls, []);
-  await applyLiveConfigWith(client({ agentConfigApply: true }), "agt", { modelId: "m", thinkingOptionId: null }, "claude");
-  assert.deepEqual(calls, [["agt", { modelId: "m", thinkingOptionId: null }, { expectedProvider: "claude" }]]);
 });
 
 // ---------- Rename / archive / restore ----------
