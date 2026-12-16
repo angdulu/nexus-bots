@@ -139,9 +139,16 @@ export function createGroupStore(dataPath: Promise<string>) {
         .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.groupId.localeCompare(b.groupId));
     },
 
-    listRaw: async (): Promise<GroupFileState[]> => {
+    /** IDs of matching groups, tested without copying their histories. The test must not change the record. */
+    findIds: async (matches: (record: Readonly<GroupFileState>) => boolean): Promise<string[]> => {
       const map = await ensureLoaded();
-      return [...map.values()].map((entry) => structuredClone(entry));
+      return [...map.values()].filter(matches).map((entry) => entry.group.groupId);
+    },
+
+    /** The bot behind every member session, sessions of removed members included. */
+    botIdsByAgent: async (): Promise<Map<string, string>> => {
+      await ensureLoaded();
+      return new Map([...(agentIndex ?? [])].map(([agentId, entry]) => [agentId, entry.botId]));
     },
 
     get: async (groupId: string): Promise<GroupFileState | undefined> => {
@@ -156,10 +163,7 @@ export function createGroupStore(dataPath: Promise<string>) {
       return found ? { ...found } : undefined;
     },
 
-    save: async (record: GroupFileState): Promise<GroupFileState> => {
-      await writeRecord(record);
-      return structuredClone(record);
-    },
+    save: writeRecord,
   };
 }
 

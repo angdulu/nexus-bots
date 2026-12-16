@@ -1563,15 +1563,14 @@ export function createGroupController(deps: {
   }
 
   async function handleBotDeleted(paseo: PaseoClient, bot: StoredBot): Promise<void> {
-    const all = await deps.groups.listRaw();
-    for (const candidate of all) {
-      if (!candidate.group.members.some((m) => m.botId === bot.id && m.removedAt === null)) continue;
+    const isActiveMember = (m: GroupMember) => m.botId === bot.id && m.removedAt === null;
+    for (const groupId of await deps.groups.findIds(({ group }) => group.members.some(isActiveMember))) {
       let nextTurns: InFlightTurn[] = [];
       const cleanup: DeactivatedCleanup[] = [];
-      await deps.groups.serialize(candidate.group.groupId, async () => {
-        const record = await deps.groups.get(candidate.group.groupId);
+      await deps.groups.serialize(groupId, async () => {
+        const record = await deps.groups.get(groupId);
         if (!record) return;
-        const member = record.group.members.find((m) => m.botId === bot.id && m.removedAt === null);
+        const member = record.group.members.find(isActiveMember);
         if (!member) return;
         cleanup.push(deactivateMemberLocked(record, member, "bot_deleted", "system"));
         if (record.group.run.status === "running" && record.group.run.pendingMemberIds.length === 0) {
@@ -1582,24 +1581,24 @@ export function createGroupController(deps: {
       });
       if (cleanup.length > 0) await cleanupDeactivated(paseo, cleanup);
       if (nextTurns.length > 0) {
-        await dispatchPreparedTurns(paseo, candidate.group.groupId, nextTurns);
+        await dispatchPreparedTurns(paseo, groupId, nextTurns);
       }
     }
   }
 
   async function hasRecoveryWork(): Promise<boolean> {
-    const all = await deps.groups.listRaw();
-    return all.some((record) =>
+    return (await deps.groups.findIds((record) =>
       record.state === "ready" &&
       record.group.archivedAt === null &&
-      (record.group.run.status === "routing" || Object.keys(record.inFlight).length > 0));
+      (record.group.run.status === "routing" || Object.keys(record.inFlight).length > 0))).length > 0;
   }
 
   async function recover(paseo: PaseoClient, notifications?: PluginNotifications): Promise<void> {
-    const all = await deps.groups.listRaw();
-    for (const candidate of all) {
-      if (candidate.state !== "ready" || candidate.group.archivedAt !== null) continue;
-      const groupId = candidate.group.groupId;
+    const active = await deps.groups.findIds((record) =>
+      record.state === "ready" && record.group.archivedAt === null && record.group.run.status !== "idle");
+    for (const groupId of active) {
+      const candidate = await deps.groups.get(groupId);
+      if (!candidate || candidate.group.archivedAt !== null) continue;
 
       if (candidate.group.run.status === "routing" && candidate.group.run.triggerEventId) {
         const trigger = candidate.events.find((e) => e.eventId === candidate.group.run.triggerEventId);

@@ -916,12 +916,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         for (const chat of await chatStore.list()) {
           if (chat.state === "ready" && bots.some((bot) => bot.id === chat.botId)) botByCurrentAgent.set(chat.agentId, chat.botId);
         }
-        for (const groupFile of await groupStore.listRaw()) {
-          for (const member of groupFile.group.members) {
-            if (bots.some((bot) => bot.id === member.botId)) {
-              botByCurrentAgent.set(member.agentId, member.botId);
-            }
-          }
+        for (const [agentId, botId] of await groupStore.botIdsByAgent()) {
+          if (bots.some((bot) => bot.id === botId)) botByCurrentAgent.set(agentId, botId);
         }
         const includeArchived = Boolean(input.includeArchived);
         const listed = await listKnownAgents(paseo, true);
