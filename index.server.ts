@@ -35,6 +35,11 @@ import { withLocalPaseo } from "./server/rollover-startup.ts";
 import { COMPACT_MESSAGE_PREFIX, createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createChatController, createChatStore } from "./server/chats.ts";
+import { createClaudeCliRouter, type GroupRouter } from "./server/group-router.ts";
+import { createGroupController, createGroupStore } from "./server/groups.ts";
+import { applyProfileToCanonical, createLocalLiveConfigApplier, type LiveConfigApplier } from "./server/live-config.ts";
+import { createProjectStore } from "./server/projects.ts";
+import { projectsRpc } from "./shared/projects.ts";
 import { createBotStore, createSerialQueue, writeJsonAtomic, resolveBotsDir, type BotLockOptions, type StoredBot } from "./server/store.ts";
 import { createTodoStore, resolveTodoFilePath, type TodoLockOptions } from "./server/todos.ts";
 import { BRIEFINGS_SCREEN_ID, briefingChanges, briefingsRpc } from "./shared/briefings.ts";
@@ -46,6 +51,9 @@ import {
   nativeTurnPushBody,
   notifyRpc,
   botChanges,
+  chatChanges,
+  type BotLiveConfigResult,
+  type ChatChange,
   botRpc,
   workerOutcomesRpc,
   botWorkersRpc,
@@ -63,6 +71,8 @@ import { refreshUsage, readUsageHistory, resolveUsageFilePath } from "./server/u
 import { usageRpc } from "./shared/usage.ts";
 import { coreFilesRpc } from "./shared/core-files.ts";
 import { coreFileKinds, coreFilePaths, readCoreFile, type CoreFileKind } from "./server/core-files.ts";
+import { groupChanges, groupsRpc, type GroupChange } from "./shared/groups.ts";
+import { withLocalDaemon } from "./server/rollover-startup.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
@@ -74,6 +84,13 @@ const readableErrors = new Set([
   "CHAT_ID_IN_USE",
   "CHAT_AGENT_UNAVAILABLE",
   "CHAT_AGENT_CONFLICT",
+  "CHAT_ARCHIVED",
+  "CHAT_BUSY",
+  "CHAT_TITLE_INVALID",
+  "PROJECT_NOT_FOUND",
+  "PROJECT_INVALID",
+  "PROJECT_ARCHIVED",
+  "PROJECT_ASSIGNMENT_CHANGED",
   "DECISION_NOT_FOUND",
   "DECISION_CLOSED",
   "DECISION_PENDING",
@@ -106,6 +123,18 @@ const readableErrors = new Set([
   "INVALID_TODO_STORE",
   "INVALID_TODO_INPUT",
   "TODO_LOCK_TIMEOUT",
+  "GROUP_NOT_FOUND",
+  "GROUP_ARCHIVED",
+  "GROUP_NAME_INVALID",
+  "GROUP_INVALID_MEMBERS",
+  "GROUP_MIN_MEMBERS",
+  "GROUP_MAX_MEMBERS",
+  "GROUP_MEMBER_EXISTS",
+  "GROUP_MEMBER_NOT_FOUND",
+  "GROUP_NO_ACTIVE_MEMBERS",
+  "GROUP_AGENT_UNAVAILABLE",
+  "GROUP_AGENT_CONFLICT",
+  "GROUP_EVENT_ID_IN_USE",
 ]);
 
 // Note: includeBackground: true is required so non-background native bot agents inside
@@ -177,6 +206,12 @@ export type BotServiceOptions = {
   todoWatchPollMs?: number;
   photoUploadsDir?: string;
   photoAttachmentsDir?: string;
+  /** Applies profile model/thinking to a live canonical agent; absent reports "unsupported". */
+  liveConfig?: LiveConfigApplier;
+  /** Routes unaddressed group messages; defaults to isolated local Claude Haiku CLI. */
+  groupRouter?: GroupRouter;
+  /** Best-effort cancel for active group member turns on stop/archive/remove. */
+  cancelAgent?: (agentId: string) => Promise<void>;
 };
 
 export function createBotService(dataPath: Promise<string>, options?: BotServiceOptions) {
@@ -196,6 +231,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   const briefingListeners = new Set<() => Promise<void>>();
   const todoListeners = new Set<() => Promise<void>>();
   const scheduleListeners = new Set<() => Promise<void>>();
+  const chatListeners = new Set<(change: ChatChange) => Promise<void>>();
+  const groupListeners = new Set<(change: GroupChange) => Promise<void>>();
   let stopTodoWatch: (() => void) | null = null;
   let selfServerId: Promise<string> | undefined;
   const now = options?.now ?? Date.now;
@@ -211,6 +248,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   }, async () => new Set((await (await storeReady).list()).map(bot => bot.id)));
   const workerOwnership = createWorkerOwnershipStore(dataPath);
   const chatStore = createChatStore(dataPath);
+  const groupStore = createGroupStore(dataPath);
+  const projectStore = createProjectStore(dataPath, now);
   const workerOutcomePath = dataPath.then((path) => join(path, "worker-outcomes.json"));
   const serializeOutcomes = createSerialQueue();
   type WorkerOutcome = PluginHookEvents["agent.turn.after"]["outcome"]["kind"];
@@ -273,6 +312,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     for (const listener of scheduleListeners) void listener().catch(() => undefined);
   }
 
+  function notifyChatChange(change: ChatChange) {
+    for (const listener of chatListeners) void listener(change).catch(() => undefined);
+  }
+
+  function notifyGroupChange(change: GroupChange) {
+    for (const listener of groupListeners) void listener(change).catch(() => undefined);
+  }
+
   function currentHostId(paseo: Paseo): Promise<string> {
     return selfServerId ??= paseo.hosts.list().then((dir) => dir.self.serverId)
       .catch((error) => { selfServerId = undefined; throw error; });
@@ -287,9 +334,10 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     notify,
     readyChatOwner: async (agentId) => {
       const chat = await chatStore.findByAgentId(agentId);
-      return chat?.state === "ready" ? chat.botId : undefined;
+      return chat?.state === "ready" && !chat.archivedAt ? chat.botId : undefined;
     },
-    isChatAgent: async (agentId) => Boolean(await chatStore.findByAgentId(agentId)),
+    isChatAgent: async (agentId) =>
+      Boolean(await chatStore.findByAgentId(agentId)) || Boolean(await groupStore.findMemberByAgentId(agentId)),
     options: {
       now: options?.now,
       workspaceMode: options?.workspaceMode,
@@ -303,16 +351,41 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     dataPath,
     currentHostId,
     notify,
+    chatChanged: notifyChatChange,
     now,
     workspaceMode: options?.workspaceMode,
   });
 
-  /** The bot that owns a canonical or personal chat agent, or a worker recorded under one. */
+  const groupRouter = options?.groupRouter ?? createClaudeCliRouter({
+    cwd: dataPath.then((dir) => join(dir, "group-router")),
+  });
+
+  const groups = createGroupController({
+    groups: groupStore,
+    getBot: async (id) => (await storeReady).get(id),
+    dataPath,
+    currentHostId,
+    now,
+    workspaceMode: options?.workspaceMode,
+    router: groupRouter,
+    cancelAgent: options?.cancelAgent,
+    serializeForBot: chats.serializeForBot,
+    groupChanged: notifyGroupChange,
+  });
+
+  /** The bot that owns a canonical, personal chat, or group member agent, or a worker recorded under one. */
   async function ownerBotIdForAgent(agentId: string): Promise<string | undefined> {
     const store = await storeReady;
-    return (await store.findByAgentId(agentId))?.id
-      ?? (await chatStore.findByAgentId(agentId))?.botId
-      ?? (await workerOwnership.get(agentId))?.botId;
+    const canonical = await store.findByAgentId(agentId);
+    if (canonical) return canonical.id;
+    const chat = await chatStore.findByAgentId(agentId);
+    if (chat) return chat.botId;
+    const member = await groupStore.findMemberByAgentId(agentId);
+    if (member && member.removedAt === null) {
+      const botExists = await store.get(member.botId).then(() => true).catch(() => false);
+      if (botExists) return member.botId;
+    }
+    return (await workerOwnership.get(agentId))?.botId;
   }
 
   function errorCode(error: unknown): string {
@@ -394,12 +467,21 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           const patch = { ...input.profile };
           const cwd = await validateWorkingDirectory(patch.cwd ?? existing.cwd, root);
           if (patch.cwd !== undefined) patch.cwd = cwd;
-          if (patch.agentConfig) {
-            await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, patch.agentConfig);
+          const agentConfig = patch.agentConfig;
+          if (!agentConfig) {
+            const bot = await store.update(input.id, patch);
+            notify();
+            return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
           }
-          const bot = await store.update(input.id, patch);
-          notify();
-          return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null } };
+          await resolveBotConfig(paseo.providers as ProviderCatalog, cwd, agentConfig);
+          // Serialized with chat creation and deletion of the same bot.
+          return await chats.serializeForBot(input.id, async () => {
+            // Saved first: the profile is the default for new chats and agents whatever happens live.
+            const bot = await store.update(input.id, patch);
+            notify();
+            const liveConfig = await applyProfileLive(paseo, bot, agentConfig, cwd);
+            return { bot: { ...bot, resolvedAgentId: bot.agentId ?? null }, liveConfig };
+          });
         }
         case "set-look": {
           const bot = await store.setLook(input.id, input.look);
@@ -410,9 +492,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           return await chats.serializeForBot(input.id, async () => {
             const bot = await store.get(input.id);
             await chats.archiveForBot(paseo, bot);
+            await groups.handleBotDeleted(paseo, bot);
             await archiveNativeBotResources(paseo, bot, options?.workspaceMode);
             await store.remove(input.id);
             notify();
+            if (await projectStore.removeForBot(bot.id).catch(() => 0)) {
+              notifyChatChange({ reason: "projects", botId: bot.id, chatId: null });
+            }
             return {};
           });
         case "reorder": {
@@ -428,6 +514,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           return await chats.createChat(paseo, input.id, input.chatId, input.title);
         case "openChat":
           return await chats.openChat(paseo, input.id, input.chatId);
+        case "renameChat":
+          return await chats.renameChat(input.id, input.chatId, input.title);
+        case "archiveChat":
+          return await chats.archiveChat(paseo, input.id, input.chatId);
+        case "restoreChat":
+          return await chats.restoreChat(input.id, input.chatId);
+        case "listArchivedChats":
+          return { chats: await chats.listArchivedChats(input.id) };
         case "reloadIdleBots":
           return await rollover.reloadIdleBots(paseo, { slugs: input.slugs });
         case "agent-options": {
@@ -436,6 +530,85 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
             agentOptions: await listBotAgentOptions(paseo.providers as ProviderCatalog, cwd, input.config),
           };
         }
+      }
+    } catch (error) {
+      return { error: errorCode(error) };
+    }
+  }
+
+  /** Never throws: the profile is already saved, so a live failure is a result, not an error. */
+  async function applyProfileLive(
+    paseo: Paseo,
+    bot: StoredBot,
+    saved: NonNullable<StoredBot["agentConfig"]>,
+    cwd: string,
+  ): Promise<BotLiveConfigResult> {
+    try {
+      return await applyProfileToCanonical(paseo, bot, saved, cwd, options?.liveConfig);
+    } catch (error) {
+      console.error("Bots live config:", error instanceof Error ? error.message : error);
+      return { status: "failed", ...(bot.agentId ? { agentId: bot.agentId } : {}), error: "LIVE_CONFIG_REJECTED" };
+    }
+  }
+
+  /** The bot and, for a personal chat, its ready, unarchived record; throws readable errors. */
+  async function projectTarget(botId: string, chatId: string | undefined, forAssign: boolean) {
+    const bot = await (await storeReady).get(botId);
+    if (!chatId) return { botId: bot.id, chatId: null };
+    const record = await chatStore.get(chatId);
+    if (!record || record.botId !== bot.id || record.agentId === bot.agentId) throw new Error("CHAT_NOT_FOUND");
+    if (forAssign && record.state !== "ready") throw new Error("CHAT_NOT_FOUND");
+    if (forAssign && record.archivedAt) throw new Error("CHAT_ARCHIVED");
+    return { botId: bot.id, chatId: record.chatId };
+  }
+
+  async function handleProjects(input: typeof projectsRpc.input._output) {
+    try {
+      switch (input.op) {
+        case "list":
+          return await projectStore.list(input.includeArchived);
+        case "create": {
+          const { op: _op, ...fields } = input;
+          const result = await projectStore.create(fields);
+          if (result.created) notifyChatChange({ reason: "projects", botId: null, chatId: null });
+          return result;
+        }
+        case "update": {
+          const { op: _op, projectId, ...patch } = input;
+          const before = await projectStore.get(projectId);
+          const project = await projectStore.update(projectId, patch);
+          if (project.updatedAt !== before.updatedAt) notifyChatChange({ reason: "projects", botId: null, chatId: null });
+          return { project };
+        }
+        case "archive":
+        case "restore": {
+          const before = await projectStore.get(input.projectId);
+          const project = await projectStore.setArchived(input.projectId, input.op === "archive");
+          if (project.isArchived !== before.isArchived) notifyChatChange({ reason: "projects", botId: null, chatId: null });
+          return { project };
+        }
+        case "delete": {
+          const result = await projectStore.remove(input.projectId);
+          notifyChatChange({ reason: "projects", botId: null, chatId: null });
+          return result;
+        }
+        case "assignChat":
+          // Serialized with the bot's chat archive/restore so an archived chat is never assigned.
+          return await chats.serializeForBot(input.botId, async () => {
+            const target = await projectTarget(input.botId, input.chatId, true);
+            const result = await projectStore.assign(target, input.projectId, input.expectedProjectId);
+            if (result.previousProjectId !== input.projectId) {
+              notifyChatChange({ reason: "projects", botId: target.botId, chatId: target.chatId });
+            }
+            return result;
+          });
+        case "removeChat":
+          return await chats.serializeForBot(input.botId, async () => {
+            const target = await projectTarget(input.botId, input.chatId, false);
+            const { previousProjectId, changed } = await projectStore.unassign(target, input.expectedProjectId);
+            if (changed) notifyChatChange({ reason: "projects", botId: target.botId, chatId: target.chatId });
+            return { previousProjectId };
+          });
       }
     } catch (error) {
       return { error: errorCode(error) };
@@ -718,20 +891,27 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           await recordWorkerOutcome(agent.id, event.outcome.kind);
         }
       }
-      if (notifications && event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
+      if (await groups.handleAgentTurnAfter(event, paseo, notifications)) {
+        return;
+      }
+      if (event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
           !agent.internal && !agent.parentAgentId && !labels["paseo.parent-agent-id"] &&
           !labels["nexus-job"] && !labels["paseo.schedule-id"] &&
           !String(turnId).startsWith("system:rollover:")) {
         const store = await storeReady;
         let bot = await store.findByAgentId(agent.id);
+        let chatId: string | null = null;
         if (!bot) {
           const chat = await chatStore.findByAgentId(agent.id);
-          if (chat?.state === "ready") {
+          if (chat?.state === "ready" && !chat.archivedAt) {
             await chats.touch(agent.id).catch(() => undefined);
             bot = await store.get(chat.botId).catch(() => undefined);
+            chatId = chat.chatId;
           }
         }
-        if (bot) {
+        // Lets chat lists re-sort without polling; independent of push delivery.
+        if (bot) notifyChatChange({ reason: "recency", botId: bot.id, chatId });
+        if (bot && notifications) {
           const ref = paseo.agents.ref(agent.id);
           const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
           const entries = (page?.entries ?? []) as Array<{ turnId?: string; item?: { type?: string; text?: string; messageId?: string; clientMessageId?: string } }>;
@@ -787,6 +967,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
         for (const chat of await chatStore.list()) {
           if (chat.state === "ready" && bots.some((bot) => bot.id === chat.botId)) botByCurrentAgent.set(chat.agentId, chat.botId);
+        }
+        for (const groupFile of await groupStore.listRaw()) {
+          for (const member of groupFile.group.members) {
+            if (bots.some((bot) => bot.id === member.botId)) {
+              botByCurrentAgent.set(member.agentId, member.botId);
+            }
+          }
         }
         const includeArchived = Boolean(input.includeArchived);
         const listed = await listKnownAgents(paseo, true);
@@ -935,12 +1122,13 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
-    async handlePhotoOriginal({ id, messageId, workerId, upload, file }: typeof photoOriginalRpc.input._output,
+    async handlePhotoOriginal({ id, messageId, workerId, chatId, upload, file }: typeof photoOriginalRpc.input._output,
                               paseo: Paseo) {
       try {
         const store = await storeReady;
         const belongs = await photoBelongs({
           bot: (botId) => store.get(botId).catch(() => undefined),
+          chatAgent: (botId, chat) => chats.chatAgentId(botId, chat),
           workerOwner: async (worker) => (await workerOwnership.get(worker))?.botId,
           parentAgent: async (agentId) => {
             const ref = paseo.agents.ref?.(agentId);
@@ -954,7 +1142,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
             return (page?.entries ?? []) as readonly ScopedTimelineEntry[];
           },
           sentUpload: photoPreviews.sentUpload,
-        }, { botId: id, messageId, workerId, upload, file });
+        }, { botId: id, messageId, workerId, chatId, upload, file });
         if (!belongs) return { error: "PHOTO_UNAVAILABLE" };
         const photo = await photoPreviews.original(upload, file);
         return photo ? { photo } : { error: "PHOTO_UNAVAILABLE" };
@@ -979,6 +1167,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     handleReloadIdleBots,
     handleBriefings,
+    async handleGroups(input: typeof groupsRpc.input._output, paseo: Paseo, notifications?: PluginNotifications) {
+      try {
+        return await groups.handleRpc(paseo, input, notifications);
+      } catch (error) {
+        return { error: errorCode(error) };
+      }
+    },
+    handleProjects,
     handleTodos,
     migrateTodos: () => todoStore.migrateLegacyDone(),
     handleNotify,
@@ -991,6 +1187,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     rolloverState: rollover._state,
     recoverRollover: rollover.recover,
     hasRolloverWork: rollover.hasRecoveryWork,
+    hasGroupWork: groups.hasRecoveryWork,
+    recoverGroups: groups.recover,
     subscribe(listener: () => Promise<void>) {
       listeners.add(listener);
       if (listeners.size === 1) {
@@ -1017,6 +1215,14 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       scheduleListeners.add(listener);
       return () => { scheduleListeners.delete(listener); };
     },
+    subscribeChats(listener: (change: ChatChange) => Promise<void>) {
+      chatListeners.add(listener);
+      return () => { chatListeners.delete(listener); };
+    },
+    subscribeGroups(listener: (change: GroupChange) => Promise<void>) {
+      groupListeners.add(listener);
+      return () => { groupListeners.delete(listener); };
+    },
     subscribeTodos(listener: () => Promise<void>) {
       todoListeners.add(listener);
       if (!stopTodoWatch) {
@@ -1032,12 +1238,15 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     dispose() {
       rollover.dispose();
+      groups.dispose();
       listeners.clear();
       stopBotWatch?.();
       stopBotWatch = undefined;
       briefingListeners.clear();
       todoListeners.clear();
       scheduleListeners.clear();
+      chatListeners.clear();
+      groupListeners.clear();
       if (stopTodoWatch) {
         stopTodoWatch();
         stopTodoWatch = null;
@@ -1055,6 +1264,8 @@ export default function contribute(server: PluginServerContext) {
     legacyPetsFile: join(root, "pets.json"),
     photoUploadsDir: join(home, "uploads"),
     photoAttachmentsDir: join(home, "paseo-attachments"),
+    liveConfig: createLocalLiveConfigApplier(home),
+    cancelAgent: (agentId) => withLocalDaemon(home, "nexus-bots-group-stop", (client) => client.cancelAgent(agentId)),
   });
 
   // Completed to-dos used to stay in a Completed list; they now live in Trash.
@@ -1079,6 +1290,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
   server.handle(todosRpc, (input) => service.handleTodos(input));
+  server.handle(projectsRpc, (input) => service.handleProjects(input));
+  server.handle(groupsRpc, (input, { paseo }) => service.handleGroups(input, paseo, server.notifications));
   const usageFile = resolveUsageFilePath();
   server.handle(usageRpc, ({ refresh }) => refresh ? refreshUsage(usageFile) : readUsageHistory(usageFile));
   server.handle(notifyRpc, (input, { paseo }) => service.handleNotify(input, paseo, server.notifications));
@@ -1096,6 +1309,14 @@ export default function contribute(server: PluginServerContext) {
     const unsubscribe = service.subscribeTodos(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
   });
+  server.handle(chatChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeChats((change) => push({ changed: true, ...change }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
+  server.handle(groupChanges, (_, { push, signal }) => {
+    const unsubscribe = service.subscribeGroups((change) => push({ changed: true, ...change }));
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  });
   server.handle(scheduleChanges, (_, { push, signal }) => {
     const unsubscribe = service.subscribeSchedules(() => push({ changed: true }));
     signal.addEventListener("abort", unsubscribe, { once: true });
@@ -1111,10 +1332,16 @@ export default function contribute(server: PluginServerContext) {
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
   async function recoverRollover() {
     try {
-      const pending = await service.hasRolloverWork();
+      const [pendingRollover, pendingGroups] = await Promise.all([
+        service.hasRolloverWork(),
+        service.hasGroupWork(),
+      ]);
       if (recoveryTimer === undefined) console.log("Bots rollover state loaded");
-      if (pending && !stopped) {
-        await withLocalPaseo(home, (paseo) => service.recoverRollover(paseo));
+      if ((pendingRollover || pendingGroups) && !stopped) {
+        await withLocalPaseo(home, async (paseo) => {
+          if (pendingRollover) await service.recoverRollover(paseo);
+          if (pendingGroups) await service.recoverGroups(paseo, server.notifications);
+        });
       }
     } catch (error) {
       console.error("Bots rollover recovery:", error instanceof Error ? error.message : error);

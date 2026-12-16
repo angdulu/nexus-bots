@@ -13,7 +13,7 @@ import {
   archiveNativeBotAgent,
   createNativeBotAgent,
   extractAgentConfigFromSnapshot,
-  isChatAgent,
+  isSecondaryAgent,
   isOwnedNativeAgent,
   openOrCreateNativeAgent,
   type NativeWorkspaceMode,
@@ -95,8 +95,8 @@ function isDisallowedAgent(snap: AgentSnapshot, bot: Pick<StoredBot, "id">): boo
   const extra = snap as AgentSnapshot & { internal?: boolean; parentAgentId?: string | null };
   if (snap.archivedAt || snap.background || extra.internal || extra.parentAgentId) return true;
   if (!isOwnedNativeAgent(snap, bot)) return true;
-  // Personal chats share the bot identity but are never part of the canonical lifecycle.
-  if (isChatAgent(snap)) return true;
+  // Personal chats and group members share the bot identity but never the canonical lifecycle.
+  if (isSecondaryAgent(snap)) return true;
   const labels = snap.labels ?? {};
   if (labels["paseo.parent-agent-id"]) return true;
   // Keep historical linked chats out of the bot lifecycle even if their bot ID matches.
@@ -352,6 +352,16 @@ export async function restoreArchivedAgent(ref: Pick<ReturnType<PaseoClient["age
   return Boolean(restored && !restored.archivedAt);
 }
 
+/** Sends a group turn prompt to a member's own Paseo agent using idempotent messageId delivery. */
+export async function sendGroupMemberPrompt(
+  paseo: PaseoClient,
+  agentId: string,
+  text: string,
+  messageId: string,
+): Promise<void> {
+  await paseo.agents.ref(agentId).send(text, { messageId, activeTurnBehavior: "queue" });
+}
+
 export function createRolloverController(deps: {
   storeReady: Promise<BotStoreHandle>;
   dataPath: Promise<string>;
@@ -360,8 +370,9 @@ export function createRolloverController(deps: {
   currentHostId: (paseo: PaseoClient) => Promise<string>;
   notify: () => void;
   options?: RolloverControllerOptions;
-  /** Durable personal chat binding lookup; such agents are never redirected or archived as stale. */
+  /** Bot that owns a ready personal chat; group members have none. */
   readyChatOwner?: (agentId: string) => Promise<string | undefined>;
+  /** Durable personal chat or group member lookup; such agents are never redirected or archived as stale. */
   isChatAgent?: (agentId: string) => Promise<boolean>;
 }) {
   const debounceMs = deps.options?.debounceMs ?? DEFAULT_ROLLOVER_DEBOUNCE_MS;
@@ -1395,7 +1406,7 @@ export function createRolloverController(deps: {
       const snap = (await ref.refresh())?.agent;
       if (!snap || snap.id !== agent.id || snap.provider !== "antigravity" ||
           !/^gemini-/i.test(snap.model ?? "") || !isOwnedNativeAgent(snap, bot) ||
-          isChatAgent(snap) !== (primary == null) || snap.archivedAt || snap.background ||
+          isSecondaryAgent(snap) !== (primary == null) || snap.archivedAt || snap.background ||
           agentParentId(snap) || snap.labels?.["nexus-job"] || snap.labels?.["paseo.schedule-id"] ||
           snap.status !== "idle" || snap.activeTurn || isBusy(snap)) return;
       const used = snap.lastUsage?.contextWindowUsedTokens;

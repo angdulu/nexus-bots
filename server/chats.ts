@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { DEFAULT_CHAT_TITLE, type BotChat } from "../shared/bots.ts";
+import { DEFAULT_CHAT_TITLE, cleanChatTitle, type BotChat, type ChatChange } from "../shared/bots.ts";
 import {
   archiveNativeBotAgent,
   createNativeBotAgent,
@@ -28,14 +28,15 @@ const chatRecordSchema = z.object({
   state: z.enum(["pending", "ready"]),
   createdAt: z.number(),
   updatedAt: z.number(),
+  // Archived chats leave the chat list and never resume until restored. Never deleted.
+  archivedAt: z.number().nullable().default(null),
 });
 export type ChatRecord = z.infer<typeof chatRecordSchema>;
 
 const chatFileSchema = z.object({ version: z.literal(1), chats: z.array(chatRecordSchema) });
 
 export function normalizeChatTitle(raw: string | undefined): string {
-  const title = (raw ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
-  return title || DEFAULT_CHAT_TITLE;
+  return cleanChatTitle(raw) || DEFAULT_CHAT_TITLE;
 }
 
 /** Stable agent ID for a chat so creation retries always target the same Paseo agent. */
@@ -49,6 +50,21 @@ export function plannedChatAgentId(botId: string, chatId: string): string {
 
 export function toBotChat(record: ChatRecord): BotChat {
   return { chatId: record.chatId, agentId: record.agentId, title: record.title, updatedAt: record.updatedAt };
+}
+
+function toArchivedBotChat(record: ChatRecord): BotChat {
+  return record.archivedAt ? { ...toBotChat(record), archivedAt: record.archivedAt } : toBotChat(record);
+}
+
+type ChatAgentSnapshot = {
+  status?: string;
+  archivedAt?: string | null;
+  pendingPermissions?: readonly unknown[] | null;
+};
+
+/** Same rule as rollover: a running or starting turn, or a pending permission, is busy. */
+function isBusyAgent(agent: ChatAgentSnapshot): boolean {
+  return agent.status === "running" || agent.status === "initializing" || Boolean(agent.pendingPermissions?.length);
 }
 
 export function createChatStore(dataPath: Promise<string>) {
@@ -90,7 +106,7 @@ export function createChatStore(dataPath: Promise<string>) {
       await save([...current, record]);
       return { ...record };
     }),
-    update: (chatId: string, patch: Partial<Pick<ChatRecord, "state" | "workspaceId" | "updatedAt" | "title">>) =>
+    update: (chatId: string, patch: Partial<Pick<ChatRecord, "state" | "workspaceId" | "updatedAt" | "title" | "archivedAt">>) =>
       serialized(async () => {
         const current = await load();
         const index = current.findIndex((chat) => chat.chatId === chatId);
@@ -119,6 +135,8 @@ export function createChatController(deps: {
   dataPath: Promise<string>;
   currentHostId: (paseo: PaseoClient) => Promise<string>;
   notify: () => void;
+  /** Chat list and recency changes for the chat-changes subscription. */
+  chatChanged?: (change: ChatChange) => void;
   now: () => number;
   workspaceMode?: NativeWorkspaceMode;
 }) {
@@ -181,16 +199,95 @@ export function createChatController(deps: {
     }
     const ready = await deps.chats.update(record.chatId, { state: "ready", workspaceId });
     if (!ready) throw new Error("CHAT_NOT_FOUND");
-    deps.notify();
+    notifyChats(bot.id, ready.chatId);
     return ready;
+  }
+
+  function notifyChats(botId: string, chatId: string) {
+    deps.notify();
+    deps.chatChanged?.({ reason: "chats", botId, chatId });
   }
 
   async function listChats(botId: string): Promise<BotChat[]> {
     const bot = await deps.getBot(botId);
     return (await deps.chats.list(bot.id))
-      .filter((chat) => chat.state === "ready" && chat.agentId !== bot.agentId)
+      .filter((chat) => chat.state === "ready" && !chat.archivedAt && chat.agentId !== bot.agentId)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(toBotChat);
+  }
+
+  /** Archived chats of the bot, most recently archived first. */
+  async function listArchivedChats(botId: string): Promise<BotChat[]> {
+    const bot = await deps.getBot(botId);
+    return (await deps.chats.list(bot.id))
+      .filter((chat) => chat.state === "ready" && chat.archivedAt && chat.agentId !== bot.agentId)
+      .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0) || b.updatedAt - a.updatedAt)
+      .map(toArchivedBotChat);
+  }
+
+  /** The bot's own chat record, never one bound to its canonical agent. */
+  async function managedRecord(bot: StoredBot, chatId: string): Promise<ChatRecord> {
+    const record = await ownedRecord(bot.id, chatId);
+    if (record.agentId === bot.agentId) throw new Error("CHAT_AGENT_CONFLICT");
+    return record;
+  }
+
+  function renameChat(botId: string, chatId: string, rawTitle: string) {
+    return serializeForBot(botId, async () => {
+      const bot = await deps.getBot(botId);
+      const record = await managedRecord(bot, chatId);
+      const title = cleanChatTitle(rawTitle);
+      if (!title) throw new Error("CHAT_TITLE_INVALID");
+      if (title === record.title) return { chat: toArchivedBotChat(record) };
+      // A rename is not activity, so the chat keeps its place in the recency order.
+      const renamed = await deps.chats.update(record.chatId, { title });
+      if (!renamed) throw new Error("CHAT_NOT_FOUND");
+      notifyChats(bot.id, renamed.chatId);
+      return { chat: toArchivedBotChat(renamed) };
+    });
+  }
+
+  /**
+   * Archives the chat's agent (history kept) and hides the chat until restored. A chat with a
+   * running turn or a pending permission is refused instead of interrupted.
+   */
+  function archiveChat(paseo: PaseoClient, botId: string, chatId: string) {
+    return serializeForBot(botId, async () => {
+      const bot = await deps.getBot(botId);
+      const record = await managedRecord(bot, chatId);
+      if (record.archivedAt) return { chat: toArchivedBotChat(record) };
+      let refreshed: Awaited<ReturnType<ReturnType<PaseoClient["agents"]["ref"]>["refresh"]>>;
+      try {
+        refreshed = await paseo.agents.ref(record.agentId).refresh();
+      } catch {
+        // Unknown agent state: never archive the record over an agent that may still be running.
+        throw new Error("CHAT_AGENT_UNAVAILABLE");
+      }
+      const snap = refreshed?.agent;
+      // A missing agent (never created, or gone) leaves only the record to archive; a tampered
+      // binding is never archived on the chat's behalf.
+      if (snap && isBoundAgent(snap, bot, record.chatId) && !snap.archivedAt) {
+        if (isBusyAgent(snap as ChatAgentSnapshot)) throw new Error("CHAT_BUSY");
+        await archiveNativeBotAgent(paseo, bot, record.agentId, refreshed);
+      }
+      const archived = await deps.chats.update(record.chatId, { archivedAt: deps.now() });
+      if (!archived) throw new Error("CHAT_NOT_FOUND");
+      notifyChats(bot.id, archived.chatId);
+      return { chat: toArchivedBotChat(archived) };
+    });
+  }
+
+  /** Returns the chat to the list. Its agent is restored, history intact, on the next openChat. */
+  function restoreChat(botId: string, chatId: string) {
+    return serializeForBot(botId, async () => {
+      const bot = await deps.getBot(botId);
+      const record = await managedRecord(bot, chatId);
+      if (!record.archivedAt) return { chat: toBotChat(record) };
+      const restored = await deps.chats.update(record.chatId, { archivedAt: null });
+      if (!restored) throw new Error("CHAT_NOT_FOUND");
+      notifyChats(bot.id, restored.chatId);
+      return { chat: toBotChat(restored) };
+    });
   }
 
   function createChat(paseo: PaseoClient, botId: string, chatId: string, title?: string) {
@@ -206,8 +303,10 @@ export function createChatController(deps: {
         state: "pending",
         createdAt: at,
         updatedAt: at,
+        archivedAt: null,
       });
       if (record.botId !== bot.id) throw new Error("CHAT_ID_IN_USE");
+      if (record.archivedAt) throw new Error("CHAT_ARCHIVED");
       // A repeated create with the same client chat ID is idempotent: it resumes or reopens.
       const ready = record.state === "ready" ? await resume(paseo, bot, record) : await materialize(paseo, bot, record, hostId);
       return { agent: agentRef(hostId, ready.agentId), chat: toBotChat(ready) };
@@ -227,14 +326,26 @@ export function createChatController(deps: {
     return serializeForBot(botId, async () => {
       const [bot, hostId] = await Promise.all([deps.getBot(botId), deps.currentHostId(paseo)]);
       const record = await ownedRecord(bot.id, chatId);
+      // An archived chat is never resumed by opening it; restoreChat comes first.
+      if (record.archivedAt) throw new Error("CHAT_ARCHIVED");
       const ready = record.state === "ready" ? await resume(paseo, bot, record) : await materialize(paseo, bot, record, hostId);
       return { agent: agentRef(hostId, ready.agentId), chat: toBotChat(ready) };
     });
   }
 
-  async function touch(agentId: string): Promise<void> {
+  /** Bumps a ready chat's recency; returns the chat when it was bumped. */
+  async function touch(agentId: string): Promise<ChatRecord | undefined> {
     const record = await deps.chats.findByAgentId(agentId);
-    if (record?.state === "ready") await deps.chats.update(record.chatId, { updatedAt: deps.now() });
+    if (record?.state !== "ready" || record.archivedAt) return undefined;
+    return deps.chats.update(record.chatId, { updatedAt: deps.now() });
+  }
+
+  /** The agent of the bot's own ready personal chat (archived included), never the canonical one. */
+  async function chatAgentId(botId: string, chatId: string): Promise<string | undefined> {
+    const bot = await deps.getBot(botId).catch(() => undefined);
+    const record = await deps.chats.get(chatId);
+    if (!bot || !record || record.botId !== bot.id || record.state !== "ready" || record.agentId === bot.agentId) return undefined;
+    return record.agentId;
   }
 
   async function archiveForBot(paseo: PaseoClient, bot: StoredBot): Promise<void> {
@@ -247,5 +358,17 @@ export function createChatController(deps: {
     await deps.chats.removeForBot(bot.id);
   }
 
-  return { listChats, createChat, openChat, touch, archiveForBot, serializeForBot };
+  return {
+    listChats,
+    listArchivedChats,
+    createChat,
+    openChat,
+    renameChat,
+    archiveChat,
+    restoreChat,
+    touch,
+    chatAgentId,
+    archiveForBot,
+    serializeForBot,
+  };
 }

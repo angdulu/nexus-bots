@@ -180,8 +180,37 @@ export const botChatSchema = z.object({
   agentId: z.string(),
   title: z.string(),
   updatedAt: z.number(),
+  // Only on archived chats (listArchivedChats, archiveChat).
+  archivedAt: z.number().optional(),
 });
 export type BotChat = z.infer<typeof botChatSchema>;
+export const CHAT_TITLE_MAX = 120;
+const chatTitleInput = z.string().max(200);
+
+/** A chat title as stored: whitespace collapsed, trimmed and cut to CHAT_TITLE_MAX; "" when blank. */
+export function cleanChatTitle(raw: string | null | undefined): string {
+  return String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, CHAT_TITLE_MAX).trim();
+}
+
+/**
+ * What a profile model or thinking change did to the bot's running canonical agent. The profile
+ * itself is always saved first and is the default for new chats and new canonical agents.
+ * - applied: the canonical agent runs the new model/thinking from its next turn.
+ * - unchanged: it already did.
+ * - no_agent: there is no canonical agent yet; the next one is created with the profile.
+ * - archived: the canonical agent is archived and keeps its own config when restored.
+ * - provider_mismatch: the profile names another provider; never switched live.
+ * - unsupported: the daemon cannot change model/thinking on a live agent.
+ * - partial / failed: what `applied` lists took effect, what `failed` lists did not.
+ */
+export const botLiveConfigResultSchema = z.object({
+  status: z.enum(["applied", "unchanged", "no_agent", "archived", "provider_mismatch", "unsupported", "partial", "failed"]),
+  agentId: z.string().optional(),
+  applied: z.array(z.enum(["model", "thinking"])).optional(),
+  failed: z.array(z.enum(["model", "thinking"])).optional(),
+  error: z.string().optional(),
+});
+export type BotLiveConfigResult = z.infer<typeof botLiveConfigResultSchema>;
 
 const labeledOption = z.object({
   id: z.string(),
@@ -323,6 +352,9 @@ export const photoOriginalRpc = defineRpc({
     messageId: shortId.optional(),
     // A worker chat of this bot: the photo is looked up in that worker's own timeline.
     workerId: shortId.optional(),
+    // A personal chat of this bot: the photo is looked up in that chat's own timeline (with
+    // workerId, a worker that chat started). Absent means the bot's canonical chat.
+    chatId: chatIdSchema.optional(),
     upload: photoUploadSchema.optional(),
     file: z.string().regex(/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/).optional(),
   }).refine((input) => Boolean(input.upload) !== Boolean(input.file), "Pass exactly one of upload or file"),
@@ -339,8 +371,12 @@ export const botRpc = defineRpc({
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
     z.object({ op: z.literal("listChats"), id: botId }),
-    z.object({ op: z.literal("createChat"), id: botId, chatId: chatIdSchema, title: z.string().max(200).optional() }),
+    z.object({ op: z.literal("createChat"), id: botId, chatId: chatIdSchema, title: chatTitleInput.optional() }),
     z.object({ op: z.literal("openChat"), id: botId, chatId: chatIdSchema }),
+    z.object({ op: z.literal("renameChat"), id: botId, chatId: chatIdSchema, title: chatTitleInput }),
+    z.object({ op: z.literal("archiveChat"), id: botId, chatId: chatIdSchema }),
+    z.object({ op: z.literal("restoreChat"), id: botId, chatId: chatIdSchema }),
+    z.object({ op: z.literal("listArchivedChats"), id: botId }),
     z.object({ op: z.literal("reorder"), ids: z.array(botId).max(500) }),
     z.object({
       op: z.literal("reloadIdleBots"),
@@ -358,6 +394,8 @@ export const botRpc = defineRpc({
     agent: agentRef.optional(),
     chats: z.array(botChatSchema).optional(),
     chat: botChatSchema.optional(),
+    // Only on an update that sets agentConfig.
+    liveConfig: botLiveConfigResultSchema.optional(),
     agentOptions: agentOptions.optional(),
     reloaded: z.array(z.string()).optional(),
     skipped: z.array(z.string()).optional(),
@@ -371,6 +409,24 @@ export const botChanges = defineSubscription({
   input: z.object({}),
   event: z.object({ changed: z.literal(true) }),
 });
+
+/**
+ * Pushed after a change is persisted, so clients refetch only what `reason` names (no polling).
+ * - chats: a personal chat was created, renamed, archived or restored (bot-changes fires too).
+ * - recency: a canonical or personal chat finished a turn (`chatId` null for the canonical chat).
+ * - projects: a project or a chat's project assignment changed (`botId` null unless one chat moved).
+ */
+export const chatChanges = defineSubscription({
+  name: "chat-changes",
+  input: z.object({}),
+  event: z.object({
+    changed: z.literal(true),
+    reason: z.enum(["chats", "recency", "projects"]),
+    botId: z.string().nullable(),
+    chatId: z.string().nullable(),
+  }),
+});
+export type ChatChange = { reason: "chats" | "recency" | "projects"; botId: string | null; chatId: string | null };
 
 // Push to every Paseo client (phone via Expo). Called by VPS scripts (briefings, alerts)
 // through the daemon client: invokePluginRpc("nexus-bots", "notify", input).
