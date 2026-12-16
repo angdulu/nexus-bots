@@ -10,7 +10,6 @@ import {
   mergeBotOrder,
   portraitChoices,
   slugifyBotName,
-  type BotRollover,
   type BotLook,
   type Bot,
   type BotAgentConfig,
@@ -18,7 +17,10 @@ import {
   type BotProfileUpdate,
 } from "../shared/bots.ts";
 
-export type StoredBot = Omit<Bot, "resolvedAgentId">;
+export type StoredBot = Omit<Bot, "resolvedAgentId"> & {
+  /** Settings of the removed automatic rollover: never used, kept so a save does not erase them. */
+  rollover?: unknown;
+};
 
 export type BotLockOptions = {
   staleMs?: number;
@@ -65,17 +67,6 @@ function sanitizeAgentConfig(raw: unknown): BotAgentConfig | null {
   if (typeof obj.modeId === "string" && obj.modeId.trim()) config.modeId = obj.modeId.trim();
   if (obj.useForRollover === true) config.useForRollover = true;
   return config;
-}
-
-function sanitizeRollover(raw: unknown): BotRollover {
-  if (raw && typeof raw === "object") {
-    const obj = raw as Record<string, unknown>;
-    return {
-      enabled: typeof obj.enabled === "boolean" ? obj.enabled : false,
-      lastRolledOverAt: typeof obj.lastRolledOverAt === "string" ? obj.lastRolledOverAt : null,
-    };
-  }
-  return { enabled: false, lastRolledOverAt: null };
 }
 
 function allocateUniqueSlug(baseRaw: string, id: string, used: Set<string>): string {
@@ -238,7 +229,7 @@ function parseStoredEntries(
       ...(agentConfig ? { agentConfig } : {}),
       memoryFile: sanitizeMemoryFile(entry.memoryFile, slug),
       ...(rolePrompt ? { rolePrompt } : {}),
-      rollover: sanitizeRollover(entry.rollover),
+      ...(entry.rollover === undefined ? {} : { rollover: entry.rollover }),
     });
   }
 
@@ -389,7 +380,6 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
         ...(agentConfig ? { agentConfig } : {}),
         memoryFile: `${slug}.md`,
         ...(rolePrompt ? { rolePrompt } : {}),
-        rollover: sanitizeRollover(profile.rollover),
       };
       bots.push(bot);
       await saveLocked(bots);
@@ -424,12 +414,6 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
         if (clean) bot.rolePrompt = clean;
         else delete bot.rolePrompt;
       }
-      if (profile.rollover !== undefined) {
-        bot.rollover = sanitizeRollover({
-          ...bot.rollover,
-          ...profile.rollover,
-        });
-      }
       await saveLocked(bots);
       return bot;
     }),
@@ -444,18 +428,12 @@ export function createBotStore(root: string, options: BotStoreOptions = {}) {
 
     bind: (
       id: string,
-      binding: { workspaceId?: string | null; agentId?: string | null; lastRolledOverAt?: string | null },
+      binding: { workspaceId?: string | null; agentId?: string | null },
     ) => withStoreLock(async () => {
       const bots = await readLocked();
       const bot = find(bots, id);
       if (binding.workspaceId !== undefined) bot.workspaceId = binding.workspaceId;
       if (binding.agentId !== undefined) bot.agentId = binding.agentId;
-      if (binding.lastRolledOverAt !== undefined) {
-        bot.rollover = sanitizeRollover({
-          enabled: bot.rollover?.enabled ?? false,
-          lastRolledOverAt: binding.lastRolledOverAt,
-        });
-      }
       await saveLocked(bots);
       return bot;
     }),

@@ -22,12 +22,7 @@ export const errorMessages: Record<string, string> = {
   BOT_MODEL_UNAVAILABLE: "Selected model is unavailable.",
   BOT_THINKING_UNAVAILABLE: "Selected thinking effort is unavailable for this model.",
   BOT_MODE_UNAVAILABLE: "Selected permission mode is unavailable.",
-  ROLLOVER_BUSY: "Wait for the current turn or queued messages to finish before rolling over.",
-  ROLLOVER_IN_PROGRESS: "A rollover is already running for this bot.",
-  ROLLOVER_PERMISSION_PENDING: "Resolve the pending permission request before rolling over.",
-  ROLLOVER_QUOTA_ERROR: "Provider quota or auth error during wrap-up. Current session was kept intact.",
-  ROLLOVER_SUBAGENTS_ACTIVE: "Wait for active subagents to finish before rolling over.",
-  ROLLOVER_WRAPUP_FAILED: "Wrap-up failed. Current session was kept intact.",
+  ROLLOVER_IN_PROGRESS: "This bot is opening a new session. Try again in a moment.",
 };
 
 const settingRow = { ...row, minHeight: 44, paddingHorizontal: 14, gap: 12 };

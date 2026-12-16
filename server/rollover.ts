@@ -7,10 +7,7 @@ import { normalizeBotTarget, type BotActiveTurnBehavior, type BotQueuedItem, typ
 import { appendRolloverItem, buildRolloverCardData, readHandoffTimeline, saveSessionHandoff } from "./handoff.ts";
 import {
   HANDOFF_MAX_TURNS,
-  MEMORY_SOFT_CAP_BYTES,
-  clearHandoffFile,
   matchNativeBotForOpen,
-  resolveBotMemoryPath,
 } from "./memory.ts";
 import {
   archiveNativeBotAgent,
@@ -35,9 +32,6 @@ import {
 
 export const COMPACT_MESSAGE_PREFIX = "system:gemini-compact:";
 export const STANDARD_WINDOW_MAX_TOKENS = 200_000;
-export const STANDARD_WINDOW_RATIO = 0.78;
-export const LARGE_WINDOW_RATIO = 0.80;
-export const LARGE_WINDOW_CAP_TOKENS = 200_000;
 export const ROLLOVER_HARD_CEILING_RATIO = 0.90;
 export const LARGE_WINDOW_HARD_CEILING_TOKENS = 230_000;
 export const RECENT_CHILD_ACTIVITY_MS = 30 * 60 * 1000;
@@ -45,8 +39,7 @@ const HANDOVER_MESSAGE_LIMIT = 4_000;
 type FinishedTurn = PluginHookEvents["agent.turn.after"];
 
 export const DEFAULT_ROLLOVER_DEBOUNCE_MS = 5_000;
-export const DEFAULT_ROLLOVER_COOLDOWN_MS = 30 * 60 * 1000;
-export const DEFAULT_WRAPUP_TIMEOUT_MS = 180_000;
+// Wrap-up prompts are no longer sent. Old ones can still sit in a queue or timeline.
 export const ROLLOVER_WRAPUP_PREFIX = "system:rollover:wrapup:";
 // Export skips system:* turns entirely. The unanswered original has no exportable reply.
 export const ROLLOVER_RESUME_PREFIX = "rollover:resume:";
@@ -55,29 +48,9 @@ export { buildRolloverCardData, ROLLOVER_CARD_MAX_BYTES } from "./handoff.ts";
 // Matches the provider errors that signal context overflow.
 export const OVERFLOW_PATTERN = /prompt is too long|context[_ ]length[_ ]exceeded|exceeds? the (model'?s? )?(maximum )?context|context window|maximum context length|input token count|too many (input )?tokens|ran out of room/i;
 
-export const QUOTA_OR_AUTH_PATTERN = /quota|rate[_ -]?limit|\b429\b|too many requests|usage limit|credit|billing|exhausted|overloaded|capacity|unauthenticated|unauthorized|\b401\b|\b403\b|auth(?:entication)?\s+(?:failed|expired|error)|token expired|login required/i;
-
 export function isContextOverflowError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   return OVERFLOW_PATTERN.test(message);
-}
-
-export function isQuotaOrAuthError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return QUOTA_OR_AUTH_PATTERN.test(message);
-}
-
-/**
- * Context thresholds:
- * - <= 200K context window: 78% of max tokens
- * - > 200K context window (e.g. 1M): whichever comes first, 80% of max tokens or 200,000 tokens
- */
-export function computeRolloverThreshold(maxTokens: number): number | null {
-  if (!Number.isFinite(maxTokens) || maxTokens <= 0) return null;
-  if (maxTokens <= STANDARD_WINDOW_MAX_TOKENS) {
-    return Math.floor(maxTokens * STANDARD_WINDOW_RATIO);
-  }
-  return Math.min(Math.floor(maxTokens * LARGE_WINDOW_RATIO), LARGE_WINDOW_CAP_TOKENS);
 }
 
 export function computeRolloverHardCeiling(maxTokens: number): number | null {
@@ -86,51 +59,6 @@ export function computeRolloverHardCeiling(maxTokens: number): number | null {
   return maxTokens <= STANDARD_WINDOW_MAX_TOKENS
     ? ceiling
     : Math.min(ceiling, LARGE_WINDOW_HARD_CEILING_TOKENS);
-}
-
-export type RolloverUsageEvaluation = {
-  shouldRollover: boolean;
-  thresholdTokens: number | null;
-  usedTokens: number | null;
-  maxTokens: number | null;
-  usageRatio: number | null;
-};
-
-export function evaluateRolloverUsage(
-  usedTokens: number | null | undefined,
-  maxTokens: number | null | undefined,
-): RolloverUsageEvaluation {
-  const validMax = typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : null;
-  const thresholdTokens = validMax !== null ? computeRolloverThreshold(validMax) : null;
-  const validUsed = typeof usedTokens === "number" && Number.isFinite(usedTokens) && usedTokens > 0 ? usedTokens : null;
-  if (validUsed === null || validMax === null || thresholdTokens === null) {
-    return {
-      shouldRollover: false,
-      thresholdTokens,
-      usedTokens: validUsed,
-      maxTokens: validMax,
-      usageRatio: null,
-    };
-  }
-  return {
-    shouldRollover: validUsed >= thresholdTokens,
-    thresholdTokens,
-    usedTokens: validUsed,
-    maxTokens: validMax,
-    usageRatio: validUsed / validMax,
-  };
-}
-
-export function buildWrapUpPrompt(bot: Pick<StoredBot, "name" | "slug">, memoryPath: string): string {
-  return [
-    `[Session Rollover Wrap-up for ${bot.name}]`,
-    "Your context window is ready to roll over to a fresh session.",
-    "Save ONLY the minimum needed before the new session starts:",
-    `1. Using the \`bot_memory\` tool, update your private bot memory (\`${memoryPath}\`) with active/unfinished threads and continuity context for this conversation (preserve any \`## Role & Tone\` section; stay under ${MEMORY_SOFT_CAP_BYTES} bytes).`,
-    "2. If this conversation produced a confirmed durable decision, fact, or status change that belongs in shared long-term memory, save it to the right `nexus/` page per `AGENTS.md` and `nexus/schema.md` §4.6 step 8 (do not delete/rename pages or edit admissions prose without approval).",
-    "3. For each delegated worker, record its Paseo agent ID, task, status, and any verification, reporting, or follow-up still owed in private bot memory.",
-    "4. Reply in one short line stating what was saved (or 'Nothing new to save.').",
-  ].join("\n");
 }
 
 function findFailedPrompt(entries: readonly RawTimelineEntry[], turnId: string | null) {
@@ -151,14 +79,12 @@ type BotStoreHandle = {
   findByAgentId(agentId: string): Promise<StoredBot | undefined>;
   bind(
     id: string,
-    binding: { workspaceId?: string | null; agentId?: string | null; lastRolledOverAt?: string | null },
+    binding: { workspaceId?: string | null; agentId?: string | null },
   ): Promise<StoredBot>;
 };
 
 export type RolloverControllerOptions = {
   debounceMs?: number;
-  cooldownMs?: number;
-  wrapUpTimeoutMs?: number;
   now?: () => number;
   workspaceMode?: NativeWorkspaceMode;
 };
@@ -183,8 +109,6 @@ function isBusy(agent: AgentSnapshot): boolean {
   return agent.status === "running" || agent.status === "initializing" || Boolean(agent.pendingPermissions?.length);
 }
 
-type RolloverReason = "threshold" | "manual" | "overflow";
-
 function agentParentId(agent: { parentAgentId?: string | null; labels?: Record<string, unknown> }): string | null {
   if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) return agent.parentAgentId.trim();
   const label = agent.labels?.["paseo.parent-agent-id"];
@@ -195,7 +119,6 @@ async function hasBlockingChild(
   paseo: PaseoClient,
   parentAgentId: string,
   nowMs: number,
-  reason: RolloverReason,
   ownedDetachedIds?: ReadonlySet<string>,
 ): Promise<boolean> {
   let cursor: string | undefined;
@@ -209,7 +132,7 @@ async function hasBlockingChild(
       const isDetachedOwned = !parent && Boolean(ownedDetachedIds?.has(agent.id));
       if (!isDirectChild && !isDetachedOwned) continue;
       if (isBusy(agent)) return true;
-      if (reason === "manual" || isDetachedOwned) continue;
+      if (isDetachedOwned) continue;
       // Paseo updates updatedAt for terminal turn events and exposes it in the agent list.
       const ageMs = nowMs - Date.parse(agent.updatedAt);
       if (ageMs >= 0 && ageMs < RECENT_CHILD_ACTIVITY_MS) return true;
@@ -410,7 +333,7 @@ async function resolveContextUsage(
         max = matched.contextWindowMaxTokens;
       }
     } catch {
-      // Missing model window metadata: skip rollover and rely on CLI auto-compact.
+      // Missing model window metadata: the usage stays unknown.
     }
   }
 
@@ -442,15 +365,11 @@ export function createRolloverController(deps: {
   isChatAgent?: (agentId: string) => Promise<boolean>;
 }) {
   const debounceMs = deps.options?.debounceMs ?? DEFAULT_ROLLOVER_DEBOUNCE_MS;
-  const cooldownMs = deps.options?.cooldownMs ?? DEFAULT_ROLLOVER_COOLDOWN_MS;
-  const wrapUpTimeoutMs = deps.options?.wrapUpTimeoutMs ?? DEFAULT_WRAPUP_TIMEOUT_MS;
   const now = deps.options?.now ?? (() => Date.now());
   const workspaceMode = deps.options?.workspaceMode;
 
   const rollingOver = new Set<string>();
   const openingBots = new Map<string, ReturnType<typeof openNativeBot>>();
-  const deferredRollover = new Set<string>();
-  const cooldownUntil = new Map<string, number>();
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const recovery = createRolloverStore(deps.dataPath);
   const workerOwnership = deps.workerOwnership ?? createWorkerOwnershipStore(deps.dataPath);
@@ -1028,20 +947,6 @@ export function createRolloverController(deps: {
     }
   }
 
-  function setCooldown(botId: string): void {
-    cooldownUntil.set(botId, now() + cooldownMs);
-  }
-
-  function isInCooldown(botId: string): boolean {
-    const until = cooldownUntil.get(botId);
-    if (until === undefined) return false;
-    if (now() >= until) {
-      cooldownUntil.delete(botId);
-      return false;
-    }
-    return true;
-  }
-
   async function handOverChildren(paseo: PaseoClient, bot: StoredBot, parentAgentId: string): Promise<void> {
     type ListedAgent = Awaited<ReturnType<PaseoClient["agents"]["list"]>>["entries"][number]["agent"];
     const activeAgents: ListedAgent[] = [];
@@ -1287,46 +1192,23 @@ export function createRolloverController(deps: {
     }
   }
 
-  async function checkReadiness(
-    paseo: PaseoClient,
-    bot: StoredBot,
-    agentId: string,
-    { reason, allowOverflowStatus }: { reason: RolloverReason; allowOverflowStatus: boolean },
-  ): Promise<
-    | { ready: true; snap: AgentSnapshot; usage: Awaited<ReturnType<typeof resolveContextUsage>>; atHardCeiling: boolean }
-    | { ready: false; code: string; deferrable: boolean }
-  > {
+  /** Throws unless the overflowed session can be replaced now. The next overflow tries again. */
+  async function checkReadiness(paseo: PaseoClient, bot: StoredBot, agentId: string) {
     const ref = paseo.agents.ref(agentId);
     const snap = (await ref.refresh().catch(() => null))?.agent;
-    if (!snap || isDisallowedAgent(snap, bot)) {
-      return { ready: false, code: "AGENT_UNAVAILABLE", deferrable: false };
-    }
-
-    if (snap.status === "running" || snap.status === "initializing") {
-      return { ready: false, code: "ROLLOVER_BUSY", deferrable: true };
-    }
-    if (snap.status !== "idle" && !(allowOverflowStatus && snap.status === "error")) {
-      return { ready: false, code: "ROLLOVER_BUSY", deferrable: false };
-    }
-
-    if ((snap.pendingPermissions?.length ?? 0) > 0) {
-      return { ready: false, code: "ROLLOVER_PERMISSION_PENDING", deferrable: true };
-    }
+    if (!snap || isDisallowedAgent(snap, bot)) throw new Error("AGENT_UNAVAILABLE");
+    if (snap.status !== "idle" && snap.status !== "error") throw new Error("ROLLOVER_BUSY");
+    if ((snap.pendingPermissions?.length ?? 0) > 0) throw new Error("ROLLOVER_PERMISSION_PENDING");
 
     const usage = await resolveContextUsage(paseo, snap);
     const ceiling = computeRolloverHardCeiling(usage.maxTokens ?? 0);
     const atHardCeiling = ceiling !== null && usage.usedTokens !== null && usage.usedTokens >= ceiling;
-    if (atHardCeiling) return { ready: true, snap, usage, atHardCeiling };
+    if (atHardCeiling) return { snap, usage, atHardCeiling };
 
-    const bgCount = snap.backgroundWork?.count ?? 0;
-    const bgRunning = snap.backgroundWork?.runningCount ?? 0;
-    if (bgCount > 0 || bgRunning > 0) {
-      return { ready: false, code: "ROLLOVER_SUBAGENTS_ACTIVE", deferrable: true };
+    if ((snap.backgroundWork?.count ?? 0) > 0 || (snap.backgroundWork?.runningCount ?? 0) > 0) {
+      throw new Error("ROLLOVER_SUBAGENTS_ACTIVE");
     }
-
-    if (await hasQueuedMessages(ref)) {
-      return { ready: false, code: "ROLLOVER_BUSY", deferrable: true };
-    }
+    if (await hasQueuedMessages(ref)) throw new Error("ROLLOVER_BUSY");
 
     const ownedDetached = new Set(
       (await workerOwnership.list(bot.id)).filter((item) => item.detachedAt !== null).map((item) => item.workerId),
@@ -1334,11 +1216,9 @@ export function createRolloverController(deps: {
     for (const [workerId, rec] of await recovery.list()) {
       if (rec.kind === "child" && rec.botId === bot.id) ownedDetached.add(workerId);
     }
-    if (await hasBlockingChild(paseo, agentId, now(), reason, ownedDetached)) {
-      return { ready: false, code: "ROLLOVER_SUBAGENTS_ACTIVE", deferrable: true };
-    }
+    if (await hasBlockingChild(paseo, agentId, now(), ownedDetached)) throw new Error("ROLLOVER_SUBAGENTS_ACTIVE");
 
-    return { ready: true, snap, usage, atHardCeiling };
+    return { snap, usage, atHardCeiling };
   }
 
   async function openNativeBot(
@@ -1382,32 +1262,16 @@ export function createRolloverController(deps: {
     return opening;
   }
 
-  function executeRollover(
-    paseo: PaseoClient,
-    botId: string,
-    params: Parameters<typeof rollOverBot>[2],
-  ) {
-    return serializeBot(botId, () => rollOverBot(paseo, botId, params));
-  }
-
-  async function rollOverBot(
+  /** Replaces a session whose context overflowed with a fresh one that carries over its recent turns. */
+  async function recoverOverflow(
     paseo: PaseoClient,
     botId: string,
     params: {
-      expectedAgentId?: string;
-      reason: RolloverReason;
-      skipWrapUp?: boolean;
-      failedTurnId?: string | null;
-      usage?: { usedTokens: number | null; maxTokens: number | null };
+      expectedAgentId: string;
+      failedTurnId: string | null;
+      usage: { usedTokens: number | null; maxTokens: number | null };
     },
-  ): Promise<{
-    workspaceId: string;
-    agentId: string;
-    archivedAgentId: string | null;
-    bot: StoredBot;
-    handoffTurns: number;
-    wrapUpSummary: string | null;
-  }> {
+  ): Promise<void> {
     if (rollingOver.has(botId)) {
       throw new Error("ROLLOVER_IN_PROGRESS");
     }
@@ -1418,119 +1282,29 @@ export function createRolloverController(deps: {
       const store = await deps.storeReady;
       const bot = await store.get(botId);
 
-      const oldAgentId = bot.agentId;
-      if (params.expectedAgentId && oldAgentId !== params.expectedAgentId) {
-        throw new Error("AGENT_UNAVAILABLE");
-      }
+      const oldAgentId = params.expectedAgentId;
+      if (bot.agentId !== oldAgentId) throw new Error("AGENT_UNAVAILABLE");
 
       const hostId = await deps.currentHostId(paseo);
       const dataRoot = await deps.dataPath;
-
-      // Manual rollover when no active agent exists yet: simply create a clean native agent.
-      if (!oldAgentId) {
-        if (params.reason !== "manual") throw new Error("AGENT_UNAVAILABLE");
-        await clearHandoffFile(store.paths.handoffsDir, bot.slug);
-        const created = await createNativeBotAgent(paseo, bot, { hostId, dataRoot, workspaceMode });
-        const updated = await store.bind(bot.id, {
-          workspaceId: created.workspaceId,
-          agentId: created.agentId,
-        });
-        deps.notify();
-        return {
-          workspaceId: created.workspaceId,
-          agentId: created.agentId,
-          archivedAgentId: null,
-          bot: updated,
-          handoffTurns: 0,
-          wrapUpSummary: null,
-        };
-      }
-
-      const readiness = await checkReadiness(paseo, bot, oldAgentId, {
-        reason: params.reason,
-        allowOverflowStatus: params.reason === "overflow" || Boolean(params.skipWrapUp),
-      });
-      if (!readiness.ready) {
-        if (params.reason !== "manual" && readiness.deferrable) {
-          deferredRollover.add(bot.id);
-        }
-        throw new Error(readiness.code);
-      }
-
+      const readiness = await checkReadiness(paseo, bot, oldAgentId);
       const oldRef = paseo.agents.ref(oldAgentId);
-      let latestSnap = readiness.snap;
-      let effectiveReason: RolloverReason = params.reason;
-      let wrapUpSummary: string | null = null;
-      const usage = readiness.usage.usedTokens === null ? params.usage ?? readiness.usage : readiness.usage;
-
-      if (!params.skipWrapUp) {
-        const memoryPath = resolveBotMemoryPath(store.paths.memoryDir, bot);
-        const wrapUpPrompt = buildWrapUpPrompt(bot, memoryPath);
-        let runResult: Awaited<ReturnType<typeof oldRef.run>>;
-        try {
-          runResult = await oldRef.run(wrapUpPrompt, {
-            messageId: `${ROLLOVER_WRAPUP_PREFIX}${randomUUID()}`,
-            activeTurnBehavior: "queue",
-            timeoutMs: wrapUpTimeoutMs,
-          });
-        } catch (err) {
-          if (isContextOverflowError(err)) {
-            effectiveReason = "overflow";
-            runResult = { status: "idle", final: latestSnap, error: null, lastMessage: null };
-          } else {
-            setCooldown(bot.id);
-            const code = isQuotaOrAuthError(err) ? "ROLLOVER_QUOTA_ERROR" : "ROLLOVER_WRAPUP_FAILED";
-            console.error(`Bots rollover wrap-up (${bot.slug}):`, err instanceof Error ? err.message : err);
-            throw new Error(code);
-          }
-        }
-
-        if (runResult.status === "permission") {
-          setCooldown(bot.id);
-          throw new Error("ROLLOVER_PERMISSION_PENDING");
-        }
-        if (runResult.status === "error" || runResult.status === "timeout") {
-          const errText = runResult.error || runResult.final?.lastError || runResult.status;
-          if (isContextOverflowError(errText)) {
-            // Old session is wedged on context overflow: skip wrap-up and recover via handoff.
-            effectiveReason = "overflow";
-          } else {
-            setCooldown(bot.id);
-            const code = isQuotaOrAuthError(errText) ? "ROLLOVER_QUOTA_ERROR" : "ROLLOVER_WRAPUP_FAILED";
-            console.error(`Bots rollover wrap-up (${bot.slug}):`, errText);
-            throw new Error(code);
-          }
-        } else {
-          wrapUpSummary = runResult.lastMessage?.trim() || null;
-          if (runResult.final) latestSnap = runResult.final;
-        }
-
-        // Older clients may have queued on this agent during wrap-up. Recovery
-        // withdraws those prompts after binding the replacement. If the daemon
-        // cannot withdraw, preserve the original deferral behavior.
-        if (!readiness.atHardCeiling && !oldRef.queue?.withdraw && await hasQueuedMessages(oldRef)) {
-          if (params.reason !== "manual") deferredRollover.add(bot.id);
-          throw new Error("ROLLOVER_BUSY");
-        }
-      }
+      const usage = readiness.usage.usedTokens === null ? params.usage : readiness.usage;
 
       const entries = await readHandoffTimeline(oldRef, bot.slug);
 
       let resumeText = "";
-      if (params.reason === "overflow" && params.failedTurnId !== undefined) {
-        const failed = findFailedPrompt(entries, params.failedTurnId);
-        const item = failed?.item;
-        if (hasMessageIdPrefix(item, ROLLOVER_RESUME_PREFIX)) throw new Error("ROLLOVER_RESUME_OVERFLOW");
+      const failed = findFailedPrompt(entries, params.failedTurnId)?.item;
+      if (hasMessageIdPrefix(failed, ROLLOVER_RESUME_PREFIX)) throw new Error("ROLLOVER_RESUME_OVERFLOW");
 
-        // Replay a confirmed unanswered user turn only. The exporter ignores the original
-        // because there is no assistant reply, and keeps the recovered prompt/reply pair.
-        const hasReply = entries.some((entry) =>
-          entry.turnId === params.failedTurnId && entry.item?.type === "assistant_message" && entry.item.text?.trim(),
-        );
-        if (params.failedTurnId && item?.type === "user_message" && !hasReply &&
-            !item.images?.length && !isSyntheticRolloverMessage(item)) {
-          resumeText = item.text ?? "";
-        }
+      // Replay a confirmed unanswered user turn only. The exporter ignores the original
+      // because there is no assistant reply, and keeps the recovered prompt/reply pair.
+      const hasReply = entries.some((entry) =>
+        entry.turnId === params.failedTurnId && entry.item?.type === "assistant_message" && entry.item.text?.trim(),
+      );
+      if (params.failedTurnId && failed?.type === "user_message" && !hasReply &&
+          !failed.images?.length && !isSyntheticRolloverMessage(failed)) {
+        resumeText = failed.text ?? "";
       }
 
       const turns = extractCompletedTurnsFromTimeline(entries, HANDOFF_MAX_TURNS);
@@ -1547,14 +1321,14 @@ export function createRolloverController(deps: {
         hostId,
         dataRoot,
         agentId: newAgentId,
-        inheritedConfig: extractAgentConfigFromSnapshot(latestSnap),
+        inheritedConfig: extractAgentConfigFromSnapshot(readiness.snap),
         workspaceMode,
       });
 
       const baseItem = {
         botId: bot.id,
         botName: bot.name,
-        reason: effectiveReason,
+        reason: "overflow" as const,
         previousAgentId: oldAgentId,
         nextAgentId: created.agentId,
         hostId,
@@ -1580,19 +1354,10 @@ export function createRolloverController(deps: {
       await recovery.set(oldAgentId, {
         kind: "archive", botId: bot.id, createdAt: now(), waitForQueue: readiness.atHardCeiling,
       });
-      const updated = await store.bind(bot.id, {
-        workspaceId: created.workspaceId,
-        agentId: created.agentId,
-        lastRolledOverAt: rolledOverAt,
-      });
-      deferredRollover.delete(bot.id);
-      cooldownUntil.delete(bot.id);
+      await store.bind(bot.id, { workspaceId: created.workspaceId, agentId: created.agentId });
       deps.notify();
 
-      const archivedAgentId = await processRecovery(paseo, oldAgentId).catch((error) => {
-        logRecoveryError("archive", oldAgentId, error);
-        return null;
-      });
+      await processRecovery(paseo, oldAgentId).catch((error) => logRecoveryError("archive", oldAgentId, error));
 
       if (card.resumed) {
         try {
@@ -1605,15 +1370,6 @@ export function createRolloverController(deps: {
           await appendRolloverItem(paseo, created.agentId, { ...card, resumed: false });
         }
       }
-
-      return {
-        workspaceId: created.workspaceId,
-        agentId: created.agentId,
-        archivedAgentId,
-        bot: updated,
-        handoffTurns,
-        wrapUpSummary,
-      };
     } finally {
       rollingOver.delete(botId);
     }
@@ -1633,7 +1389,7 @@ export function createRolloverController(deps: {
     await serializeBot(botId, async () => {
       if (rollingOver.has(botId) || await recovery.get(agent.id)) return;
       const bot = await store.get(botId);
-      if (primary ? bot.agentId !== agent.id || bot.rollover?.enabled :
+      if (primary ? bot.agentId !== agent.id :
           await deps.readyChatOwner?.(agent.id) !== botId) return;
       const ref = paseo.agents.ref(agent.id);
       const snap = (await ref.refresh())?.agent;
@@ -1698,45 +1454,23 @@ export function createRolloverController(deps: {
     const store = await deps.storeReady;
     const bot = await store.findByAgentId(event.agent.id);
     if (!bot) return;
-    // Only threshold-based rotation is optional. Failed turns still need overflow recovery.
-    if (event.outcome.kind === "completed" && !bot.rollover?.enabled) return;
     if (rollingOver.has(bot.id)) return;
-    if (isInCooldown(bot.id)) return;
-
-    const isOverflowOutcome = event.outcome.kind === "failed" && isContextOverflowError(event.outcome.error?.message);
-    if (event.outcome.kind !== "completed" && !isOverflowOutcome) return;
+    if (event.outcome.kind !== "failed" || !isContextOverflowError(event.outcome.error?.message)) return;
 
     const ref = paseo.agents.ref(event.agent.id);
     const snap = (await ref.refresh().catch(() => null))?.agent;
     if (!snap || isDisallowedAgent(snap, bot)) return;
 
     const usage = await resolveContextUsage(paseo, snap);
-    const evaluation = evaluateRolloverUsage(usage.usedTokens, usage.maxTokens);
-
-    if (!isOverflowOutcome && !evaluation.shouldRollover) {
-      if (deferredRollover.has(bot.id)) {
-        // If usage is known and back below threshold (e.g. compaction occurred), clear deferred flag.
-        if (evaluation.usedTokens !== null && evaluation.thresholdTokens !== null) {
-          deferredRollover.delete(bot.id);
-          return;
-        }
-      } else {
-        return;
-      }
-    }
-
-    const triggerReason: "threshold" | "overflow" = isOverflowOutcome ? "overflow" : "threshold";
     clearDebounceTimer(bot.id);
 
     const timer = setTimeout(() => {
       pendingTimers.delete(bot.id);
-      void executeRollover(paseo, bot.id, {
+      void serializeBot(bot.id, () => recoverOverflow(paseo, bot.id, {
         expectedAgentId: event.agent.id,
-        reason: triggerReason,
-        skipWrapUp: isOverflowOutcome,
-        failedTurnId: isOverflowOutcome ? event.turnId : undefined,
+        failedTurnId: event.turnId,
         usage,
-      }).catch((error) => {
+      })).catch((error) => {
         const code = error instanceof Error ? error.message : String(error);
         const quietCodes = new Set([
           "ROLLOVER_BUSY",
@@ -1747,16 +1481,12 @@ export function createRolloverController(deps: {
           "AGENT_UNAVAILABLE",
         ]);
         if (!quietCodes.has(code)) {
-          console.error(`Bots auto-rollover (${bot.slug}):`, code);
+          console.error(`Bots overflow recovery (${bot.slug}):`, code);
         }
       });
     }, debounceMs);
     timer.unref?.();
     pendingTimers.set(bot.id, timer);
-  }
-
-  async function manualRollover(paseo: PaseoClient, botId: string) {
-    return executeRollover(paseo, botId, { reason: "manual", skipWrapUp: false });
   }
 
   async function reloadIdleBots(
@@ -1823,8 +1553,6 @@ export function createRolloverController(deps: {
     }
     pendingTimers.clear();
     rollingOver.clear();
-    deferredRollover.clear();
-    cooldownUntil.clear();
   }
 
   async function listPendingChildHandovers() {
@@ -1855,14 +1583,11 @@ export function createRolloverController(deps: {
     recover,
     compactGeminiAfterTurn,
     handleAgentTurnAfter,
-    manualRollover,
     reloadIdleBots,
     dispose,
-    // Exposed for tests to inspect internal deferral/cooldown state cleanly.
+    // Exposed for tests to wait for a recovery to settle.
     _state: {
       isRollingOver: (botId: string) => rollingOver.has(botId),
-      isDeferred: (botId: string) => deferredRollover.has(botId),
-      isInCooldown,
       pendingCount: () => pendingTimers.size,
     },
   };

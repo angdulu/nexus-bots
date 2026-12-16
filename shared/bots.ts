@@ -34,7 +34,6 @@ export const CHAT_ID_METADATA_KEY = "nexus-bots.chat-id";
 export const CHAT_ID_LABEL_KEY = "nexus-bots.chat-id";
 export const DEFAULT_CHAT_TITLE = "New Chat";
 // Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
-export const MANUAL_ROLLOVER_ENABLED = false;
 export const ROLLOVER_TIMELINE_KIND = "rollover";
 export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
@@ -90,16 +89,12 @@ export const botAgentConfig = z.object({
   model: shortId.optional(),
   thinkingOptionId: shortId.optional(),
   modeId: shortId.optional(),
+  // Written and read by the iOS app to mark a saved default model.
   useForRollover: z.literal(true).optional(),
 });
 export type BotAgentConfig = z.infer<typeof botAgentConfig>;
 
-export const botRolloverSchema = z.object({
-  enabled: z.boolean(),
-  lastRolledOverAt: z.string().nullable().optional(),
-});
-export type BotRollover = z.infer<typeof botRolloverSchema>;
-
+// Cards already in timelines must keep parsing, so every old reason and field stays. New cards are "overflow".
 export const rolloverTimelineDataSchema = z.object({
   direction: z.enum(["continued", "archived"]),
   botId: z.string(),
@@ -145,7 +140,6 @@ export const botProfile = z.object({
   cwd: workingDirectory.optional(),
   agentConfig: botAgentConfig.nullable().optional(),
   rolePrompt: rolePromptInput.nullable().optional(),
-  rollover: botRolloverSchema.optional(),
 });
 export type BotProfileInput = z.infer<typeof botProfile>;
 
@@ -167,7 +161,6 @@ export const botSchema = z.object({
   agentConfig: botAgentConfig.nullable().optional(),
   memoryFile: z.string().min(1).max(120),
   rolePrompt: z.string().max(4000).optional(),
-  rollover: botRolloverSchema.optional(),
   resolvedAgentId: shortId.nullable().optional(),
 });
 export type Bot = z.infer<typeof botSchema>;
@@ -349,12 +342,6 @@ export const botRpc = defineRpc({
     z.object({ op: z.literal("createChat"), id: botId, chatId: chatIdSchema, title: z.string().max(200).optional() }),
     z.object({ op: z.literal("openChat"), id: botId, chatId: chatIdSchema }),
     z.object({ op: z.literal("reorder"), ids: z.array(botId).max(500) }),
-    z.object({
-      op: z.literal("newSession"),
-      id: botId.optional(),
-      agentId: shortId.optional(),
-      wrapUp: z.literal(true).refine(() => MANUAL_ROLLOVER_ENABLED, "Manual rollover is disabled."),
-    }),
     z.object({
       op: z.literal("reloadIdleBots"),
       slugs: z.array(slug).optional(),

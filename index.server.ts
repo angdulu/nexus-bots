@@ -99,12 +99,7 @@ const readableErrors = new Set([
   "BOT_MODEL_UNAVAILABLE",
   "BOT_THINKING_UNAVAILABLE",
   "BOT_MODE_UNAVAILABLE",
-  "ROLLOVER_BUSY",
   "ROLLOVER_IN_PROGRESS",
-  "ROLLOVER_PERMISSION_PENDING",
-  "ROLLOVER_QUOTA_ERROR",
-  "ROLLOVER_SUBAGENTS_ACTIVE",
-  "ROLLOVER_WRAPUP_FAILED",
   "TODO_NOT_DONE",
   "TODO_NOT_FOUND",
   "UNSUPPORTED_TODO_VERSION",
@@ -367,27 +362,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     };
   }
 
-  async function rollOverBot(paseo: Paseo, input: { id?: string; agentId?: string }) {
-    const store = await storeReady;
-    let bot: StoredBot | undefined;
-    if (input.id) {
-      bot = await store.get(input.id);
-    } else if (input.agentId) {
-      bot = await store.findByAgentId(input.agentId);
-    } else {
-      throw new Error("BOT_NOT_FOUND");
-    }
-
-    if (!bot) throw new Error("BOT_NOT_FOUND");
-    const hostId = await currentHostId(paseo);
-
-    const rolled = await rollover.manualRollover(paseo, bot.id);
-    return {
-      agent: { kind: "agent" as const, id: rolled.agentId, hostId, key: JSON.stringify([hostId, rolled.agentId]) },
-      bot: { ...rolled.bot, resolvedAgentId: rolled.agentId },
-    };
-  }
-
   async function handleReloadIdleBots(
     input: { slugs?: readonly string[] } | undefined,
     paseo: Paseo,
@@ -454,8 +428,6 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           return await chats.createChat(paseo, input.id, input.chatId, input.title);
         case "openChat":
           return await chats.openChat(paseo, input.id, input.chatId);
-        case "newSession":
-          return await rollOverBot(paseo, input);
         case "reloadIdleBots":
           return await rollover.reloadIdleBots(paseo, { slugs: input.slugs });
         case "agent-options": {

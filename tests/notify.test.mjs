@@ -196,7 +196,7 @@ test("completed native bot turns push the bot name and cleaned final reply witho
     await writeFile(join(dir, "bots.json"), JSON.stringify([{
       id: botId, slug: "atlas", name: "Atlas Current", portrait: "bean", color: "#83CBAC",
       cwd: dir, workspaceId: "wks_native",
-      agentId, memoryFile: "atlas.md", rollover: { enabled: false },
+      agentId, memoryFile: "atlas.md",
     }]));
     const r = recorder();
     const paseo = {

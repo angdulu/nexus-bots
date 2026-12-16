@@ -12,7 +12,7 @@ import {
 import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Animated, Easing, PanResponder, Pressable, Text, View, type ViewStyle } from "react-native";
 import { browserLiveViewRpc } from "../shared/browser";
-import { MANUAL_ROLLOVER_ENABLED, mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
+import { mergeBotOrder, botChanges, botRpc, type Bot } from "../shared/bots";
 import { BotSchedules } from "./schedules";
 import { BotSettings, errorMessages } from "./settings";
 import { Label, Portrait, StatusBanner, row, type Theme } from "./ui";
@@ -135,7 +135,6 @@ type BotRowViewProps = {
   dragging: boolean;
   dragActive: boolean;
   running: boolean;
-  busy: boolean;
   statusColor: string | null;
   onOpen(bot: Bot): void;
   onMenu(bot: Bot): void;
@@ -168,14 +167,14 @@ const BotAnchorProxy = memo(function BotAnchorProxy({ botId, label, registerAnch
 });
 
 // Pure view: re-renders only when one of its primitive props changes.
-const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, running, busy, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
+const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, active, dragging, dragActive, running, statusColor, onOpen, onMenu, registerAnchor }: BotRowViewProps) {
   const [hovered, setHovered] = useState(false);
   useEffect(() => {
     if (dragActive) setHovered(false);
   }, [dragActive]);
   const m = rowMetrics(compact);
   const showHover = hovered && !dragActive;
-  const showActions = hoverMenu && showHover && !busy;
+  const showActions = hoverMenu && showHover;
   const bg = dragging ? theme.colors.surface2 : active || showHover ? theme.colors.surface1 : "transparent";
   const backdrop = bg === "transparent" ? theme.colors.surface0 : bg;
   return (
@@ -214,7 +213,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
         >
           {bot.name}
         </Text>
-        {(busy || (running && !showActions)) && (
+        {running && !showActions && (
           <View
             pointerEvents="none"
             style={{
@@ -223,7 +222,7 @@ const BotRowView = memo(function BotRowView({ bot, theme, compact, hoverMenu, ac
               ...(hoverMenu ? { position: "absolute" as const, right: 0, top: 0, bottom: 0, justifyContent: "center" as const } : {}),
             }}
           >
-            <ActivityIndicator accessible={false} size={busy ? "small" : 16} color={busy ? theme.colors.foregroundMuted : theme.colors.accent} />
+            <ActivityIndicator accessible={false} size={16} color={theme.colors.accent} />
           </View>
         )}
       </Pressable>
@@ -270,7 +269,6 @@ function BotRow(props: Omit<BotRowViewProps, "active" | "running" | "statusColor
       hoverMenu={props.hoverMenu}
       dragging={props.dragging}
       dragActive={props.dragActive}
-      busy={props.busy}
       onOpen={props.onOpen}
       onMenu={props.onMenu}
       registerAnchor={props.registerAnchor}
@@ -502,7 +500,7 @@ function MenuItem({ theme, compact, icon, label, onPress, busy = false }: {
   );
 }
 
-type BotAction = "settings" | "schedules" | "rollover";
+type BotAction = "settings" | "schedules";
 
 function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) {
   return function BotMenu({ theme, layout, close }: PluginPopoverProps) {
@@ -566,9 +564,6 @@ function makeBotMenu(bot: Bot, onAction: (bot: Bot, action: BotAction) => void) 
         )}
         <MenuItem theme={theme} compact={layout.compact} icon="Settings2" label="Settings" onPress={() => run("settings")} />
         <MenuItem theme={theme} compact={layout.compact} icon="CalendarClock" label="Schedules" onPress={() => run("schedules")} />
-        {MANUAL_ROLLOVER_ENABLED && (
-          <MenuItem theme={theme} compact={layout.compact} icon="ArrowRight" label="Wrap up & roll over" onPress={() => run("rollover")} />
-        )}
       </View>
     );
   };
@@ -623,7 +618,6 @@ export function BotsSidebar({ theme, host, layout, openScreen, openPopover }: Pl
   const queryClient = useQueryClient();
   const [modal, setModal] = useState<{ kind: "settings"; bot?: Bot } | { kind: "schedules"; bot: Bot } | null>(null);
   const [error, setError] = useState("");
-  const [busyBotId, setBusyBotId] = useState<string | null>(null);
   const latestOpen = useRef(0);
 
   const listQuery = useQuery({
@@ -675,29 +669,10 @@ export function BotsSidebar({ theme, host, layout, openScreen, openPopover }: Pl
     }
   };
 
-  async function rollOver(bot: Bot) {
-    setError("");
-    setBusyBotId(bot.id);
-    try {
-      const res = await call({ op: "newSession", id: bot.id, wrapUp: true });
-      if (res.error || !res.agent) {
-        setError(formatBotError(res.error, bot));
-        return;
-      }
-      void queryClient.invalidateQueries({ queryKey: botsListQueryKey(host.id) }, NO_CANCEL);
-      openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start a new session.");
-    } finally {
-      setBusyBotId((current) => (current === bot.id ? null : current));
-    }
-  }
-
   const actionRef = useRef<(bot: Bot, action: BotAction) => void>(() => {});
   actionRef.current = (bot, action) => {
     if (action === "settings") setModal({ kind: "settings", bot });
-    else if (action === "schedules") setModal({ kind: "schedules", bot });
-    else if (MANUAL_ROLLOVER_ENABLED) void rollOver(bot);
+    else setModal({ kind: "schedules", bot });
   };
 
   // Wide web layouts anchor the menu to the bot's row; compact layouts open a bottom sheet.
@@ -936,7 +911,6 @@ export function BotsSidebar({ theme, host, layout, openScreen, openPopover }: Pl
                 hoverMenu={hoverMenu}
                 dragging={drag?.id === bot.id}
                 dragActive={drag !== null}
-                busy={busyBotId === bot.id}
                 onOpen={onOpen}
                 onMenu={onMenu}
                 registerAnchor={registerAnchor}

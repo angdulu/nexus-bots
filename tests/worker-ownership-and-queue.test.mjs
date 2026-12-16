@@ -277,7 +277,7 @@ test("persistent bot worker ownership survives rollover for both active and fini
   let service = makeService();
   t.after(() => service.dispose());
 
-  const botA = (await service.handleRpc({ op: "create", profile: { rollover: { enabled: true }, name: "Sol", cwd: cwdDir, agentConfig: { provider: "codex" } } }, paseo)).bot;
+  const botA = (await service.handleRpc({ op: "create", profile: { name: "Sol", cwd: cwdDir, agentConfig: { provider: "codex" } } }, paseo)).bot;
   const botB = (await service.handleRpc({ op: "create", profile: { name: "Opus", cwd: cwdDir, agentConfig: { provider: "claude" } } }, paseo)).bot;
   const openA = await service.handleRpc({ op: "open", id: botA.id }, paseo);
   const openB = await service.handleRpc({ op: "open", id: botB.id }, paseo);
@@ -313,14 +313,17 @@ test("persistent bot worker ownership survives rollover for both active and fini
     labels: { "paseo.parent-agent-id": oldAgentA }, metadata: {}, tools: [], env: {}, mcpServers: {},
   });
 
-  // Trigger hard-ceiling rollover on Bot A while activeWorker is still running and finishedWorker is idle.
+  // Overflow Bot A past the hard ceiling while activeWorker is still running and finishedWorker is idle.
   const oldSnapA = state.agents.find((a) => a.id === oldAgentA);
   oldSnapA.lastUsage = { contextWindowUsedTokens: 190_000, contextWindowMaxTokens: 200_000 };
-  await service.handleAgentTurnAfter({
-    agent: { id: oldAgentA, title: "Sol", background: false, metadata: oldSnapA.metadata, labels: oldSnapA.labels },
-    turnId: "turn-ceiling", outcome: { kind: "completed" },
-  }, paseo);
-  await new Promise((r) => setTimeout(r, 40));
+  const overflow = async ({ id, title, metadata, labels }) => {
+    await service.handleAgentTurnAfter({
+      agent: { id, title, background: false, metadata, labels }, turnId: "turn-overflow",
+      outcome: { kind: "failed", error: { message: "prompt is too long" } },
+    }, paseo);
+    await new Promise((r) => setTimeout(r, 40));
+  };
+  await overflow(oldSnapA);
 
   // Both active and finished direct children were detached BEFORE archiving oldAgentA -> NO accidental cascade archive!
   assert.equal(state.archivedAgents.includes(oldAgentA), true);
@@ -351,9 +354,14 @@ test("persistent bot worker ownership survives rollover for both active and fini
   const attempted = await ownershipStore.record({ workerId: "wrk-active", botId: botB.id, originParentAgentId: openB.agent.id });
   assert.equal(attempted.botId, botA.id);
 
-  // Second manual rollover on Bot A is blocked while detached wrk-active is still running.
-  const secondRoll = await service.handleRpc({ op: "newSession", id: botA.id, wrapUp: true }, paseo);
-  assert.equal(secondRoll.error, "ROLLOVER_SUBAGENTS_ACTIVE");
+  // Below the ceiling, a second overflow on Bot A waits while detached wrk-active is still running.
+  const boundAgentId = async () =>
+    (await service.handleRpc({ op: "list" }, paseo)).bots.find(({ id }) => id === botA.id).agentId;
+  const currentAgentA = await boundAgentId();
+  assert.notEqual(currentAgentA, oldAgentA);
+  await overflow(state.agents.find(({ id }) => id === currentAgentA));
+  assert.equal(await boundAgentId(), currentAgentA);
+  assert.equal(state.archivedAgents.includes(currentAgentA), false);
 
   // Active detached worker finishes: completion relay delivered EXACTLY ONCE and workerOutcome is recorded despite no parentAgentId!
   const activeRef = state.agents.find((a) => a.id === "wrk-active");
@@ -508,8 +516,6 @@ test("send-to-bot steer safeguards, retry idempotency, and bot-queue edit/delete
   state.failQueueList = true;
   const errList = await service.handleBotQueue({ op: "list", id: claudeBot.id }, paseo);
   assert.equal(errList.error, "QUEUE_UNAVAILABLE");
-  const rollOnErr = await service.handleRpc({ op: "newSession", id: claudeBot.id, wrapUp: true }, paseo);
-  assert.equal(rollOnErr.error, "ROLLOVER_BUSY");
 });
 
 

@@ -46,7 +46,6 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     assert.equal(initial[0].agentId, null);
     assert.equal(initial[0].workspaceId, null);
     assert.equal(initial[0].memoryFile, "opus.md");
-    assert.deepEqual(initial[0].rollover, { enabled: false, lastRolledOverAt: null });
 
     assert.equal(initial[1].id, "aba45d25-6cbe-4b61-8f30-57656f065b5d");
     assert.equal(initial[1].slug, "neon");
@@ -100,15 +99,13 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     const reset = await reloaded.update(nativeBot.id, { avatarColor: null });
     assert.equal("avatarColor" in reset, false);
 
-    // bind + findByAgentId + lastRolledOverAt persistence
+    // bind + findByAgentId
     await reloaded.bind(nativeBot.id, {
       workspaceId: "wks_1",
       agentId: "agt_1",
-      lastRolledOverAt: "2026-12-07T18:00:00.000Z",
     });
     const found = await reloaded.findByAgentId("agt_1");
     assert.equal(found?.id, nativeBot.id);
-    assert.equal(found?.rollover?.lastRolledOverAt, "2026-12-07T18:00:00.000Z");
 
     await reloaded.remove(duplicate.id);
     assert.equal((await reloaded.list()).length, 3);
@@ -116,6 +113,34 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     await rm(dir, { recursive: true, force: true });
     await rm(legacyDir, { recursive: true, force: true });
   }
+});
+
+test("settings of the removed rollover load in any shape and survive a save", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "nexus-old-rollover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const settings = [
+    { enabled: true, lastRolledOverAt: "2026-12-07T18:00:00.000Z", thresholdTokens: 150_000 },
+    { enabled: false, lastRolledOverAt: null },
+    "unexpected",
+    undefined,
+  ];
+  const file = join(dir, "bots.json");
+  await writeFile(file, JSON.stringify(settings.map((rollover, index) => ({
+    id: `7de67147-bb4c-4c28-abac-b44333078ab${index}`, slug: `bot-${index}`, name: `Bot ${index}`,
+    cwd: "/tmp", agentId: `agent-${index}`, workspaceId: `workspace-${index}`,
+    memoryFile: `bot-${index}.md`, rollover,
+  }))));
+
+  const store = createBotStore(dir, { legacyFile: null });
+  const bots = await store.list();
+  assert.deepEqual(bots.map(({ agentId }) => agentId), ["agent-0", "agent-1", "agent-2", "agent-3"]);
+  await store.update(bots[0].id, { name: "Renamed" });
+  await store.bind(bots[1].id, { agentId: "agent-new" });
+  await store.create({ name: "Fresh", cwd: "/tmp" });
+
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(saved.slice(0, 4).map(({ rollover }) => rollover), settings);
+  assert.equal("rollover" in saved[4], false);
 });
 
 test("legacy bots.json fields are ignored on read and stripped on write without losing bindings", async () => {
