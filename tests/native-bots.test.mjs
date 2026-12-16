@@ -346,7 +346,11 @@ test("a continued chat keeps its live model and new agents use the profile", asy
     const fresh = await resolveNativeAgentConfig(paseo, { agentConfig }, tmpdir());
     assert.deepEqual([fresh.provider, fresh.thinkingOptionId], ["antigravity/gemini-4-neon", "high"]);
   }
-  // A live model that left the catalog falls back to the profile.
-  const gone = await resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), { provider: "claude", model: "retired" });
-  assert.equal(gone.provider, "antigravity/gemini-4-neon");
+  // Missing continuation information does not authorize using a new model.
+  await assert.rejects(
+    resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), { provider: "claude", model: "retired" }),
+    { message: "CHAT_MODEL_UNAVAILABLE" },
+  );
+  await assert.rejects(resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), null),
+    { message: "CHAT_MODEL_UNAVAILABLE" });
 });

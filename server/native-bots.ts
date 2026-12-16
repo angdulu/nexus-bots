@@ -197,9 +197,15 @@ export async function ensureNativeWorkspace(
   });
 }
 
+export class ContinuedAgentConfigError extends Error {
+  constructor(cause?: unknown) {
+    super("CHAT_MODEL_UNAVAILABLE", { cause });
+  }
+}
+
 /**
- * The bot profile is the default for every new agent. Only a session that continues an existing
- * chat passes `continuedConfig`, the model that chat was running, and keeps it.
+ * The bot profile is used only for new chats. A continuation must resolve its exact saved
+ * model or stop so that the user can choose a replacement in the existing chat.
  */
 export async function resolveNativeAgentConfig(
   paseo: PaseoClient,
@@ -208,11 +214,12 @@ export async function resolveNativeAgentConfig(
   continuedConfig?: BotAgentConfig | null,
 ): Promise<ResolvedBotConfig> {
   const providers = paseo.providers as ProviderCatalog;
-  if (continuedConfig) {
+  if (continuedConfig !== undefined) {
+    if (!continuedConfig?.model) throw new ContinuedAgentConfigError();
     try {
       return await resolveBotConfig(providers, cwd, continuedConfig);
-    } catch {
-      // The chat's model may have left the provider's catalog; fall back to the profile.
+    } catch (error) {
+      throw new ContinuedAgentConfigError(error);
     }
   }
   return bot.agentConfig
@@ -229,6 +236,8 @@ export async function createNativeBotAgent(
     agentId?: string;
     /** Live config of the chat this agent continues; new chats omit it and use the profile. */
     continuedConfig?: BotAgentConfig | null;
+    /** Prepares the handoff after the continued model is verified, before the provider opens. */
+    beforeCreate?: () => Promise<void>;
     workspaceMode?: NativeWorkspaceMode;
     /** Creates an additional personal chat agent instead of the canonical bot agent. */
     chat?: { chatId: string; title: string };
@@ -247,6 +256,7 @@ export async function createNativeBotAgent(
   const title = options.chat ? `${bot.name} · ${options.chat.title}`
     : options.group ? `${bot.name} · ${options.group.name}`
     : bot.name;
+  await options.beforeCreate?.();
   const handle = await workspace.agents.create({
     ...(options.agentId ? { agentId: options.agentId } : {}),
     config,

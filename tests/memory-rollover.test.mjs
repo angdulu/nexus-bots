@@ -1003,6 +1003,33 @@ test("overflow recovery keeps the live session config; legacy linked chats stay 
   }
 });
 
+test("overflow recovery leaves the existing chat intact when its model is no longer available", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-retired-model-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "plugin");
+  const botsDir = join(root, "bots");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  const { paseo, state } = createRolloverMockPaseo();
+  const service = createBotService(Promise.resolve(dataDir), {
+    botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 },
+  });
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({
+    op: "create", profile: { name: "Fixture", cwd, agentConfig: { provider: "antigravity" } },
+  }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  const live = state.agents.find(({ id }) => id === first.id);
+  Object.assign(live, { provider: "claude", model: "fixture-retired-model", currentModeId: "bypassPermissions" });
+  await service.handleAgentTurnAfter({ agent: structuredClone(live), turnId: "overflow", outcome: OVERFLOW }, paseo);
+  await delay(70);
+  assert.equal(state.createdAgents.length, 1);
+  assert.deepEqual(state.archivedAgents, []);
+  assert.equal((await createBotStore(botsDir).get(bot.id)).agentId, first.id);
+  const warning = state.appendedTimeline.find(({ agentId, item }) => agentId === first.id && item.kind === "bighelp-card");
+  assert.match(warning?.item.data.spoken_summary ?? "", /choose an available model/i);
+});
+
 test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permission/closed bots, and supports slugs filter", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-reload-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-reload-bots-"));

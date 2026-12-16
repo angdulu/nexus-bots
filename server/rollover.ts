@@ -13,6 +13,7 @@ import {
   inspectQueue,
   type AgentSnapshot,
 } from "./bot-queue.ts";
+import { appendRecoveryModelWarning } from "./cards.ts";
 import { appendRolloverItem, buildRolloverCardData, readHandoffTimeline, saveSessionHandoff } from "./handoff.ts";
 import {
   HANDOFF_MAX_TURNS,
@@ -20,6 +21,7 @@ import {
 } from "./memory.ts";
 import {
   archiveNativeBotAgent,
+  ContinuedAgentConfigError,
   createNativeBotAgent,
   extractAgentConfigFromSnapshot,
   isSecondaryAgent,
@@ -784,19 +786,29 @@ export function createRolloverController(deps: {
       const turns = extractCompletedTurnsFromTimeline(entries, HANDOFF_MAX_TURNS);
       const rolledOverAt = new Date(now()).toISOString();
       const newAgentId = randomUUID();
-      const handoffTurns = await saveSessionHandoff(store.paths.handoffsDir, bot.slug, {
-        targetAgentId: newAgentId,
-        previousAgentId: oldAgentId,
-        rolledOverAt,
-        turns,
-      });
-
+      let handoffTurns = 0;
       const created = await createNativeBotAgent(paseo, bot, {
         hostId,
         dataRoot,
         agentId: newAgentId,
         continuedConfig: extractAgentConfigFromSnapshot(readiness.snap),
+        beforeCreate: async () => {
+          handoffTurns = await saveSessionHandoff(store.paths.handoffsDir, bot.slug, {
+            targetAgentId: newAgentId,
+            previousAgentId: oldAgentId,
+            rolledOverAt,
+            turns,
+          });
+        },
         workspaceMode,
+      }).catch(async (error: unknown) => {
+        if (error instanceof ContinuedAgentConfigError) {
+          const warningId = "system:rollover:model-unavailable:" +
+            createHash("sha256").update(JSON.stringify([oldAgentId, params.failedTurnId])).digest("hex");
+          await appendRecoveryModelWarning(paseo, oldAgentId, warningId, new Date(now()))
+            .catch((displayError: unknown) => logRecoveryError("archive", oldAgentId, displayError));
+        }
+        throw error;
       });
 
       const baseItem = {
