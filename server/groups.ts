@@ -34,8 +34,8 @@ import {
   groupReplyText,
   groupTimelineTurns,
   isTurnStampedComplete,
+  isUnverifiedResumePrompt,
   turnsOfPrompt,
-  turnsResumedBy,
   type GroupTimelineEntry,
   type GroupTimelineTurn,
 } from "./group-turns.ts";
@@ -55,6 +55,7 @@ export const GROUP_UNSEEN_MAX_MESSAGES = 20;
 export const GROUP_UNSEEN_ENTRY_MAX_CHARS = 1500;
 export const GROUP_UNSEEN_MAX_CHARS = 12_000;
 const INVALIDATED_MESSAGE_IDS_MAX = 200;
+const PROCESSED_TURNS_MAX = 1024;
 const DEFAULT_READ_LIMIT = 200;
 
 function clipText(text: string, maxChars: number): string {
@@ -151,8 +152,15 @@ export function createGroupController(deps: {
   const activeRouters = new Map<string, { generation: number; controller: AbortController }>();
   /** Sent turns that look finished without a completion event, by prompt ID. */
   const quietTurns = new Map<string, { since: number; resent: boolean }>();
-  /** Turns whose text recovery already recorded (agent and turn ID), so a late event adds nothing. */
-  const reconciledTurns = new Set<string>();
+  function turnKey(agentId: string, turnId: string): string {
+    return JSON.stringify([agentId, turnId]);
+  }
+
+  function rememberProcessedTurns(record: GroupFileState, agentId: string, turnIds: readonly (string | null)[]) {
+    const keys = turnIds.flatMap((id) => id ? [turnKey(agentId, id)] : []);
+    if (!keys.length) return;
+    record.processedTurnKeys = dedupe([...record.processedTurnKeys, ...keys]).slice(-PROCESSED_TURNS_MAX);
+  }
   /** Order dispatch, retry and stop I/O for each member without holding the group record lock. */
   const memberWork = new Map<string, Promise<unknown>>();
   let disposed = false;
@@ -950,6 +958,7 @@ export function createGroupController(deps: {
           deferredSourceByMember: {},
           unseenByMember: Object.fromEntries(members.map((m) => [m.memberId, []])),
           invalidatedMessageIds: [],
+          processedTurnKeys: [],
         };
         await deps.groups.save(record);
       }
@@ -1441,22 +1450,19 @@ export function createGroupController(deps: {
 
     const groupId = indexed?.groupId ?? metaGroupId!;
     const turns = event.turnId ? await readTurns(paseo, agentId, 24) : null;
-    const index = turns ? turns.findIndex((turn) => turn.turnId === event.turnId) : -1;
-    const turn = turns?.[index];
-    const isGroupTurn = turn?.promptIds.some((id) => id.startsWith(GROUP_PROMPT_ID_PREFIX)) ?? false;
-    // A turn that resumes an interrupted one answers the interrupted turn's prompt.
-    const chain = !turns || !turn ? []
-      : isGroupTurn || !turn.promptTexts.length ? [turn]
-      : turnsResumedBy(turns, index, await resumePromptOf(paseo));
-    const promptIds = chain.flatMap((item) => item.promptIds);
+    const turn = turns?.find((item) => item.turnId === event.turnId);
+    const promptIds = turn?.promptIds ?? [];
+    const isGroupTurn = promptIds.some((id) => id.startsWith(GROUP_PROMPT_ID_PREFIX));
+    const unverifiedResume = Boolean(turn && !isGroupTurn && turn.promptTexts.length === 1 &&
+      isUnverifiedResumePrompt(turn, await resumePromptOf(paseo)));
     const outcome: TurnOutcome = event.outcome.kind === "failed"
       ? { kind: "failed", reason: event.outcome.error?.message || "FAILED" }
       : event.outcome.kind === "canceled"
         ? { kind: "canceled", reason: event.outcome.reason || "canceled" }
-        : { kind: "completed", text: groupReplyText(chain) };
+        : { kind: "completed", text: groupReplyText(turn ? [turn] : []) };
     // A closing agent also cancels its turn, and Paseo resumes that turn after a daemon restart.
     const mayResume = outcome.kind === "canceled" && isGroupTurn &&
-      (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent?.status !== "idle";
+      (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent?.status === "closed";
 
     let followUpTurns: InFlightTurn[] = [];
     const deactivatedCleanup: DeactivatedCleanup[] = [];
@@ -1483,7 +1489,7 @@ export function createGroupController(deps: {
 
       // Without the turn's own rows nothing proves whose prompt it answered. Reconciliation settles
       // the in-flight turn, if any, once the timeline can be read.
-      if (!turn) return;
+      if (!turn || !event.turnId || record.processedTurnKeys.includes(turnKey(agentId, event.turnId))) return;
 
       const inFlight = record.inFlight[member.memberId];
       if (inFlight && promptIds.includes(inFlight.messageId)) {
@@ -1493,6 +1499,7 @@ export function createGroupController(deps: {
           return;
         }
         const settled = settleTurnLocked(record, member, inFlight, outcome);
+        rememberProcessedTurns(record, agentId, [event.turnId]);
         followUpTurns = settled.followUpTurns;
         notifyPayload = settled.notify;
         await deps.groups.save(record);
@@ -1501,8 +1508,7 @@ export function createGroupController(deps: {
       }
 
       // A group prompt that is no longer in flight was stopped, superseded, or already settled.
-      if (isGroupTurn || reconciledTurns.has(`${agentId}:${event.turnId}`) ||
-          promptIds.some((id) => record.invalidatedMessageIds.includes(id))) return;
+      if (isGroupTurn || unverifiedResume || promptIds.some((id) => record.invalidatedMessageIds.includes(id))) return;
 
       // Unsolicited turn (e.g. a worker finished and woke the member agent on its own).
       const text = groupReplyText([turn]);
@@ -1517,6 +1523,7 @@ export function createGroupController(deps: {
         });
         record.lastCompletedMemberId = member.memberId;
         appendUnseen(record, new Set([member.memberId]), replyEvent, formatMemberAuthor(member));
+        rememberProcessedTurns(record, agentId, [event.turnId]);
         await deps.groups.save(record);
         emitChange("events", record);
         notifyPayload = { group: structuredClone(record.group), member: { ...member }, event: replyEvent, text };
@@ -1567,14 +1574,17 @@ export function createGroupController(deps: {
     const turns = agent ? await readTurns(paseo, agentId, RECONCILE_TIMELINE_LIMIT) : [];
     if (!turns) return wait();
 
-    const chain = turns.length ? turnsOfPrompt(turns, messageId, await resumePromptOf(paseo)) : [];
+    const chain = turnsOfPrompt(turns, messageId);
     const quiet = quietTurns.get(messageId) ?? { since: deps.now(), resent: false };
     quietTurns.set(messageId, quiet);
     // Unless Paseo marked the turn complete, leave time for its completion event or a resumed turn.
     if (!isTurnStampedComplete(chain.at(-1)) && deps.now() - quiet.since < RECONCILE_GRACE_MS) return null;
 
     if (chain.length) {
-      if (inFlight.cancelReason && chain.length === 1) return { kind: "canceled", reason: inFlight.cancelReason };
+      if (!isTurnStampedComplete(chain.at(-1))) {
+        if (inFlight.cancelReason) return { kind: "canceled", reason: inFlight.cancelReason };
+        if (chain.at(-1) !== turns.at(-1)) return { kind: "failed", reason: "GROUP_COMPLETION_UNCONFIRMED" };
+      }
       if (agent?.status === "error" && chain.at(-1) === turns.at(-1)) {
         return { kind: "failed", reason: agent.lastError || "FAILED" };
       }
@@ -1610,9 +1620,7 @@ export function createGroupController(deps: {
       const current = record?.inFlight[inFlight.memberId];
       if (!record || !member || record.group.archivedAt !== null || current?.messageId !== inFlight.messageId) return null;
       const result = settleTurnLocked(record, member, current, outcome);
-      if (outcome.kind === "completed") {
-        for (const turnId of outcome.turnIds ?? []) reconciledTurns.add(`${inFlight.agentId}:${turnId}`);
-      }
+      if (outcome.kind === "completed") rememberProcessedTurns(record, inFlight.agentId, outcome.turnIds ?? []);
       await deps.groups.save(record);
       emitChange("events", record);
       return result;

@@ -47,6 +47,7 @@ const groupFileSchema = z.object({
   deferredSourceByMember: z.record(z.string(), z.string()).default({}),
   unseenByMember: z.record(z.string(), z.array(unseenMessageSchema)).default({}),
   invalidatedMessageIds: z.array(z.string()).default([]),
+  processedTurnKeys: z.array(z.string()).default([]),
 });
 export type GroupFileState = z.infer<typeof groupFileSchema>;
 

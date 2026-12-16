@@ -57,33 +57,15 @@ export function groupTimelineTurns(entries: readonly GroupTimelineEntry[] | unde
   return turns;
 }
 
-function isResumeTurn(turn: GroupTimelineTurn | undefined, resumePrompt: string): boolean {
-  return turn?.promptTexts.length === 1 && turn.promptTexts[0] === resumePrompt.trim()
+/** The installed Paseo protocol has no resume-from pointer. Text can only rule a turn out. */
+export function isUnverifiedResumePrompt(turn: GroupTimelineTurn, resumePrompt: string): boolean {
+  return turn.promptTexts.length === 1 && turn.promptTexts[0] === resumePrompt.trim()
     && !turn.promptIds.some((id) => id.startsWith(GROUP_PROMPT_ID_PREFIX));
 }
 
-/** The turn at `index`, preceded by the interrupted turns it resumes. */
-export function turnsResumedBy(
-  turns: readonly GroupTimelineTurn[],
-  index: number,
-  resumePrompt: string,
-): GroupTimelineTurn[] {
-  let start = index;
-  while (start > 0 && isResumeTurn(turns[start], resumePrompt)) start -= 1;
-  return turns.slice(start, index + 1);
-}
-
-/** The turn that holds `messageId`, followed by the turns that resumed it. Empty if it is not there. */
-export function turnsOfPrompt(
-  turns: readonly GroupTimelineTurn[],
-  messageId: string,
-  resumePrompt: string,
-): GroupTimelineTurn[] {
-  const start = turns.findIndex((turn) => turn.promptIds.includes(messageId));
-  if (start < 0) return [];
-  let end = start;
-  while (isResumeTurn(turns[end + 1], resumePrompt)) end += 1;
-  return turns.slice(start, end + 1);
+/** Every matching turn must independently carry the original group message ID. */
+export function turnsOfPrompt(turns: readonly GroupTimelineTurn[], messageId: string): GroupTimelineTurn[] {
+  return turns.filter((turn) => turn.promptIds.includes(messageId));
 }
 
 /** Final assistant text of the given turns; text before a tool call is progress, not the reply. */

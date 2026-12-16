@@ -32,6 +32,7 @@ function createGroupMockPaseo() {
     failSendAgents: new Set(),
     loseNextSendAck: new Set(),
     beforeSendAck: null,
+    beforeTimelineRead: null,
     failTimelines: new Set(),
     queues: new Map(),
     resumePrompt: undefined,
@@ -161,6 +162,7 @@ function createGroupMockPaseo() {
           },
           timeline: {
             async refetch() {
+              await state.beforeTimelineRead?.(id);
               if (state.failTimelines.has(id)) throw new Error("TIMELINE_UNAVAILABLE");
               return { entries: structuredClone(state.timelines.get(id) ?? []) };
             },
@@ -1071,7 +1073,7 @@ test("a turn that failed while the plugin was down is recorded as failed", async
 });
 
 for (const resumePrompt of [undefined, "Carry on."]) {
-  test(`a turn resumed after a daemon restart answers the group (${resumePrompt ?? "default"} resume prompt)`, async (t) => {
+  test(`an ID-linked continuation answers the group after a daemon restart (${resumePrompt ?? "default"} settings)`, async (t) => {
     const { mock, agent, restart, recover, turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
     mock.state.resumePrompt = resumePrompt;
     rows("t-1", prompt(promptId), says("Let me look"), { type: "tool_call" });
@@ -1084,7 +1086,7 @@ for (const resumePrompt of [undefined, "Carry on."]) {
     assert.deepEqual((await read(svc)).ended, []);
 
     agent.status = "running";
-    rows("t-2", prompt("provider-uuid", resumePrompt ?? "Resume working."), says("Here is the answer"));
+    rows("t-2", prompt(promptId), says("Here is the answer"));
     await recover(svc, 60_000);
     assert.equal((await read(svc)).run.status, "running");
     agent.status = "idle";
@@ -1092,14 +1094,17 @@ for (const resumePrompt of [undefined, "Carry on."]) {
     const after = await read(svc);
     assert.deepEqual([after.replies, after.ended], [[["Here is the answer", false]], []]);
     assert.equal(after.run.status, "idle");
+    const replayed = restart();
+    await turnAfter("t-2", undefined, replayed);
+    assert.deepEqual((await read(replayed)).replies, [["Here is the answer", false]]);
   });
 }
 
-test("a resumed turn whose own event was missed is settled from the timeline", async (t) => {
+test("an ID-linked continuation whose event was missed is settled from the timeline", async (t) => {
   const { agent, restart, recover, turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
   const svc = restart();
   rows("t-1", prompt(promptId), says("Half"));
-  rows("t-2", prompt("provider-uuid", "Resume working."), says("And the rest"));
+  rows("t-2", prompt(promptId), says("And the rest")).at(-1).turnMetrics = [{ id: "duration" }];
   agent.status = "idle";
   await recover(svc);
   await recover(svc, 60_000);
@@ -1132,19 +1137,28 @@ test("a turn replaced while recovery reads the timeline is not settled with the 
   rows("t-1", prompt(promptId), says("Old reply")).at(-1).turnMetrics = [{ id: "duration" }];
   agent.status = "idle";
   let replaced = false;
-  mock.paseo.config.get = async () => {
+  mock.state.beforeTimelineRead = async () => {
     if (!replaced) {
       replaced = true;
       await groupRpc({ op: "stop", groupId: "g" }, svc);
       await groupRpc({ op: "send", groupId: "g", eventId: "u-2", text: "@atlas new question" }, svc);
     }
-    return { requestId: "r", config: {} };
   };
   await recover(svc);
   const after = await read(svc);
   assert.equal(replaced, true);
   assert.deepEqual(after.replies, []);
   assert.equal(after.run.status, "running");
+});
+
+test("a completed worker turn is recorded only once across plugin restart", async (t) => {
+  const { turnAfter, read, rows, says, restart, notificationsSent } = await inFlightGroup(t);
+  rows("worker-finished", says("The scheduled check finished."));
+  await turnAfter("worker-finished");
+  const svc = restart();
+  await turnAfter("worker-finished", undefined, svc);
+  assert.deepEqual((await read(svc)).replies, [["The scheduled check finished.", true]]);
+  assert.equal(notificationsSent.length, 1);
 });
 
 // ---------- Model defaults ----------
