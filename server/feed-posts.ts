@@ -1,6 +1,9 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { BOT_ID_METADATA_KEY } from "../shared/bots.ts";
+import { readParentAgentId } from "./agents.ts";
+import type { ChatRecord } from "./chats.ts";
+import { readGroupId } from "./native-bots.ts";
 
 export const feedPostInput = z.object({
   title: z.string().trim().min(1).max(120),
@@ -11,28 +14,41 @@ export type FeedPostInput = z.infer<typeof feedPostInput>;
 export type FeedPostAgent = {
   id: string;
   metadata?: Record<string, unknown>;
+  labels?: Record<string, string>;
   background?: boolean;
+  internal?: boolean;
+  archivedAt?: string | null;
   parentAgentId?: string | null;
 };
 
 export type FeedPostDeps = {
   bot(id: string): Promise<{ id: string; slug: string; name: string; agentId?: string | null } | undefined>;
+  chatByAgentId(id: string): Promise<Pick<ChatRecord, "botId" | "agentId" | "state" | "archivedAt"> | undefined>;
+  isGroupAgent(id: string): Promise<boolean>;
   append(input: { title: string; body: string; author: string }): Promise<{ id: string }>;
   changed(): void;
 };
 
 /**
- * A Feed post signed by the bot whose own chat calls it. Who signs comes from the session the
- * plugin opened for that bot, never from the input; workers, background runs and older sessions
- * can't post. The post only goes to Feed: no notification is sent.
+ * The bot's current main chat and its ready additional chats can sign a Feed post. Stored
+ * bindings authorize the session, not its claimed bot identity or the post input. The post
+ * only goes to Feed: no notification is sent.
  */
 export async function publishFeedPost(deps: FeedPostDeps, agent: FeedPostAgent, input: FeedPostInput) {
   const botId = agent.metadata?.[BOT_ID_METADATA_KEY];
-  if (typeof botId !== "string" || agent.background || agent.parentAgentId) {
+  if (typeof botId !== "string" || agent.background || agent.internal || agent.archivedAt != null ||
+      readParentAgentId(agent) || readGroupId(agent)) {
     return { error: "NOT_A_BOT_CHAT" as const };
   }
   const bot = await deps.bot(botId).catch(() => undefined);
-  if (!bot || bot.id !== botId || !bot.agentId || bot.agentId !== agent.id) return { error: "NOT_A_BOT_CHAT" as const };
+  if (!bot || bot.id !== botId) return { error: "NOT_A_BOT_CHAT" as const };
+  if (bot.agentId !== agent.id) {
+    const chat = await deps.chatByAgentId(agent.id).catch(() => undefined);
+    if (!chat || chat.botId !== bot.id || chat.agentId !== agent.id || chat.state !== "ready" || chat.archivedAt !== null) {
+      return { error: "NOT_A_BOT_CHAT" as const };
+    }
+  }
+  if (await deps.isGroupAgent(agent.id).catch(() => true)) return { error: "NOT_A_BOT_CHAT" as const };
   const parsed = feedPostInput.safeParse(input);
   if (!parsed.success) return { error: "INVALID_POST" as const };
   const item = await deps.append({ title: parsed.data.title, body: parsed.data.body, author: bot.slug });

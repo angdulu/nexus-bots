@@ -243,6 +243,8 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
   const cardTool = createCardTool();
   const feedPostTool = createFeedPostTool({
     bot: async (id) => (await storeReady).get(id).catch(() => undefined),
+    chatByAgentId: (id) => chatStore.findByAgentId(id),
+    isGroupAgent: async (id) => Boolean(await groupStore.findMemberByAgentId(id)),
     append: async (input) => (await inboxReady).append(input),
     changed: () => notifyBriefings(),
   });
