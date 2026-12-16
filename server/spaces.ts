@@ -6,7 +6,7 @@ import { z } from "zod";
 import { BOT_ID_METADATA_KEY } from "../shared/bots.ts";
 import { size, spaceID, spacesRpc, title } from "../shared/spaces.ts";
 import { cardInput, renderCard, sealCard, type CardInput } from "./cards.ts";
-import { renderSpaceDetailPage, spaceAppId, spaceDetailSchema, type SpaceDetail } from "./space-pages.ts";
+import { renderSpaceDetailPage, spaceAppId, spaceDetailSchema } from "./space-pages.ts";
 import type { SpaceSourceKey, SpaceSourceResult } from "./space-sources.ts";
 import { createSerialQueue, writeJsonAtomic } from "./store.ts";
 

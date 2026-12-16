@@ -31,7 +31,7 @@ import {
 import { createPhotoPreviewStore } from "./server/photo-previews.ts";
 import { photoBelongs, type ScopedTimelineEntry } from "./server/photo-scope.ts";
 import { createFeedPostTool } from "./server/feed-posts.ts";
-import { withLocalPaseo } from "./server/rollover-startup.ts";
+import { withLocalDaemon, withLocalPaseo } from "./server/rollover-startup.ts";
 import { COMPACT_MESSAGE_PREFIX, createRolloverController, type RolloverControllerOptions } from "./server/rollover.ts";
 import { createWorkerOwnershipStore } from "./server/worker-ownership.ts";
 import { createChatController, createChatStore } from "./server/chats.ts";
@@ -70,7 +70,6 @@ import { usageRpc } from "./shared/usage.ts";
 import { coreFilesRpc } from "./shared/core-files.ts";
 import { coreFileKinds, coreFilePaths, readCoreFile, type CoreFileKind } from "./server/core-files.ts";
 import { groupChanges, groupsRpc, type GroupChange } from "./shared/groups.ts";
-import { withLocalDaemon } from "./server/rollover-startup.ts";
 
 type Paseo = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 type ListedAgent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];

@@ -948,7 +948,7 @@ export function createGroupController(deps: {
     }
   }
 
-  async function stopRunLocked(paseo: PaseoClient, record: GroupFileState, reason: "stopped" | "superseded"): Promise<InFlightTurn[]> {
+  async function stopRunLocked(record: GroupFileState, reason: "stopped" | "superseded"): Promise<InFlightTurn[]> {
     abortActiveRouter(record.group.groupId);
     if (record.group.run.status === "idle" && Object.keys(record.inFlight).length === 0) {
       return [];
@@ -1128,7 +1128,7 @@ export function createGroupController(deps: {
       if (!record || record.state !== "ready") throw new Error("GROUP_NOT_FOUND");
       if (record.group.archivedAt !== null) return { group: record.group };
       if (record.group.run.status !== "idle" || Object.keys(record.inFlight).length > 0) {
-        toCancel = await stopRunLocked(paseo, record, "stopped");
+        toCancel = await stopRunLocked(record, "stopped");
       }
       record.group.archivedAt = deps.now();
       membersToArchive = activeMembersOf(record).map((m) => ({ ...m }));
@@ -1236,7 +1236,6 @@ export function createGroupController(deps: {
       await dispatchPreparedTurns(paseo, input.groupId, nextTurns);
     }
     return { group: result.group };
-    return result;
   }
 
   async function sendGroup(
@@ -1277,7 +1276,7 @@ export function createGroupController(deps: {
       }
 
       if (record.group.run.status !== "idle" || Object.keys(record.inFlight).length > 0) {
-        cancelled = await stopRunLocked(paseo, record, "superseded");
+        cancelled = await stopRunLocked(record, "superseded");
       }
 
       const threadId = input.threadId || GROUP_MAIN_THREAD;
@@ -1384,7 +1383,7 @@ export function createGroupController(deps: {
       if (record.group.archivedAt !== null || (record.group.run.status === "idle" && Object.keys(record.inFlight).length === 0)) {
         return { group: record.group };
       }
-      toCancel = await stopRunLocked(paseo, record, "stopped");
+      toCancel = await stopRunLocked(record, "stopped");
       await deps.groups.save(record);
       emitChange("events", record);
       return { group: record.group };

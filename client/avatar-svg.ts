@@ -22,10 +22,6 @@ function capsule(x: number, y: number, h: number, tilt: number): string {
   return `<path d="M${f(x - r)} ${f(y - h / 2 + r)}a${f(r)} ${f(r)} 0 0 1 ${f(w)} 0v${f(h - w)}a${f(r)} ${f(r)} 0 0 1 ${f(-w)} 0Z" fill="${INK}" transform="rotate(${tilt} ${x} ${y})"/>`;
 }
 
-export function defaultAvatarColor(id: AvatarId): string {
-  return avatarBodies[id].main;
-}
-
 /** Self-contained SVG for a character. `color` replaces the body's main color; accents keep theirs. */
 export function avatarSvg(id: AvatarId, color?: string): string {
   const key = `${id}|${color ?? ""}`;

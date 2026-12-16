@@ -37,11 +37,9 @@ export const botSchedule = scheduleFields.extend({
 export type BotSchedule = z.infer<typeof botSchedule>;
 
 export const botScheduleRunTrigger = z.enum(["scheduled", "manual"]);
-export type BotScheduleRunTrigger = z.infer<typeof botScheduleRunTrigger>;
 
 // "delivered" confirms prompt acceptance into the bot chat, not bot turn completion.
 export const botScheduleRunStatus = z.enum(["pending", "delivered", "unconfirmed"]);
-export type BotScheduleRunStatus = z.infer<typeof botScheduleRunStatus>;
 
 export const botScheduleRun = z.object({
   id,

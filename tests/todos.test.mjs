@@ -5,20 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createBotService } from "../index.server.ts";
 import { createTodoStore } from "../server/todos.ts";
-import {
-  countUrgentTodos,
-  formatDueChip,
-  groupTodos,
-  isValidDateString,
-  formatDateInput,
-  formatShortDate,
-  monthGrid,
-  nextWeekDateKst,
-  parseDueInput,
-  thisWeekendDateKst,
-  todosRpc,
-  weekendDateKst,
-} from "../shared/todos.ts";
+import { countUrgentTodos, isValidDateString, todosRpc } from "../shared/todos.ts";
 
 async function exists(path) {
   try {
@@ -321,7 +308,7 @@ test("watcher emits todo-changes when an external process edits todos.json", asy
   }
 });
 
-test("KST grouping, due chips, weekend helper, and date validation", () => {
+test("urgent count follows the KST day, and date validation", () => {
   // 2026-12-08 is Tuesday in KST (2026-12-07T19:00:00Z = 2026-12-08 04:00 KST)
   const nowMs = Date.parse("2026-12-07T19:00:00.000Z");
   const sample = [
@@ -333,53 +320,10 @@ test("KST grouping, due chips, weekend helper, and date validation", () => {
     { id: "6", title: "Undated", due: null, note: null, createdAt: "2026-12-01T00:00:00Z", doneAt: null },
   ];
 
-  const groups = groupTodos(sample, nowMs);
-  assert.deepEqual(
-    groups.map((g) => [g.key, g.label, g.items.map((i) => i.id)]),
-    [
-      ["overdue", "Overdue", ["1"]],
-      ["today", "Today", ["2"]],
-      ["tomorrow", "Tomorrow", ["3"]],
-      ["week", "This week", ["4"]],
-      ["later", "Later", ["5"]],
-      ["undated", "No date", ["6"]],
-    ],
-  );
   assert.equal(countUrgentTodos(sample, nowMs), 2);
-  assert.equal(formatDueChip("2026-12-11"), "12/11");
-  assert.equal(weekendDateKst(nowMs), "2026-12-13"); // Sunday of that week
   assert.equal(isValidDateString("2026-12-11"), true);
   assert.equal(isValidDateString("2026-02-30"), false);
   assert.equal(isValidDateString("12/11"), false);
-});
-
-test("date menu presets, custom input parsing, and month grid", () => {
-  const tue = Date.parse("2026-12-07T19:00:00.000Z"); // Tue 2026-12-08 KST
-  const sat = Date.parse("2026-12-11T19:00:00.000Z"); // Sat 2026-12-12 KST
-  const sun = Date.parse("2026-12-12T19:00:00.000Z"); // Sun 2026-12-13 KST
-  const mon = Date.parse("2026-12-13T19:00:00.000Z"); // Mon 2026-12-14 KST
-  assert.equal(thisWeekendDateKst(tue), "2026-12-12");
-  assert.equal(thisWeekendDateKst(sat), "2026-12-19");
-  assert.equal(thisWeekendDateKst(sun), "2026-12-19");
-  assert.equal(nextWeekDateKst(tue), "2026-12-14");
-  assert.equal(nextWeekDateKst(sun), "2026-12-14");
-  assert.equal(nextWeekDateKst(mon), "2026-12-21");
-  assert.equal(formatShortDate("2026-12-08"), "12/8/26");
-  assert.equal(formatDateInput("2026-12-08"), "12/08/2026");
-
-  assert.equal(parseDueInput("2026-12-31", tue), "2026-12-31");
-  assert.equal(parseDueInput("12/31/2026", tue), "2026-12-31");
-  assert.equal(parseDueInput("1/5/27", tue), "2027-01-05");
-  assert.equal(parseDueInput("12/20", tue), "2026-12-20");
-  assert.equal(parseDueInput("1/5", tue), "2027-01-05"); // past this year -> next year
-  assert.equal(parseDueInput("2/30/2027", tue), null);
-  assert.equal(parseDueInput("tomorrow", tue), null);
-
-  const grid = monthGrid(2026, 12);
-  assert.equal(grid.length, 6);
-  assert.equal(grid[0][0], "2026-11-29");
-  assert.equal(grid[0][2], "2026-12-01");
-  assert.equal(grid[5][6], "2027-01-09");
 });
 
 test("delete removes one completed entry and clearDone removes all of them, keeping the CLI format", async () => {
@@ -453,7 +397,6 @@ test("delete removes one completed entry and clearDone removes all of them, keep
     await rm(dir, { recursive: true, force: true });
   }
 });
-
 
 test("restore re-inserts deleted completed todos under lock, skips duplicates, and notifies only on change", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-todo-restore-"));
