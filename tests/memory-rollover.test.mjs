@@ -1293,6 +1293,40 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
   }
 });
 
+test("archive withdraws queued legacy wrap-ups but waits for a dispatching wrap-up", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-legacy-wrapup-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "plugin");
+  const botsDir = join(root, "bots");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  const { paseo, state } = createRolloverMockPaseo({
+    withdrawLegacyQueue: true,
+    async onAgentCreate() {
+      if (state.createdAgents.length !== 2) return;
+      const oldId = state.createdAgents[0].agent.id;
+      state.queues[oldId] = [
+        { id: ROLLOVER_WRAPUP_PREFIX + "waiting", state: "queued", text: "Old cleanup", sender: { kind: "user" } },
+        { id: ROLLOVER_WRAPUP_PREFIX + "busy", state: "dispatching", text: "Old work", sender: { kind: "user" } },
+      ];
+    },
+  });
+  const service = createBotService(Promise.resolve(dataDir), {
+    botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 },
+  });
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Fixture", cwd } }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  await overflowSession(service, paseo, state, first.id);
+  assert.deepEqual(state.queues[first.id].map((item) => item.id), [ROLLOVER_WRAPUP_PREFIX + "busy"]);
+  assert.deepEqual(state.archivedAgents, []);
+  assert.deepEqual(state.sendCalls, []);
+  state.queues[first.id] = [];
+  await service.recoverRollover(paseo);
+  assert.deepEqual(state.archivedAgents, [first.id]);
+  assert.deepEqual(state.sendCalls, []);
+});
+
 test("overflow recovery past the hard ceiling (90% or 230K for large windows) moves a busy queue and workers but preserves running and permission guards", async () => {
   assert.equal(computeRolloverHardCeiling(128_000), 115_200);
   assert.equal(computeRolloverHardCeiling(200_000), 180_000);

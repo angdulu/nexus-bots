@@ -543,8 +543,14 @@ export function createRolloverController(deps: {
           if (entry.relay) await forward(entry.relay);
           const queue = await ref.queue.list();
           for (const item of queue.items) {
-            if (item.state !== "queued" || item.providerSwitch ||
-                item.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) continue;
+            if (item.state !== "queued") continue;
+            if (item.id.startsWith(ROLLOVER_WRAPUP_PREFIX)) {
+              // A legacy housekeeping request belongs to this old session only.
+              // The final queue check still waits if it started before withdrawal.
+              await ref.queue.withdraw(item.id);
+              continue;
+            }
+            if (item.providerSwitch) continue;
             if (item.sender.kind !== "user" && item.sender.kind !== "agent_message") continue;
             const result = await ref.queue.withdraw(item.id);
             if (!result.withdrawn) continue;
