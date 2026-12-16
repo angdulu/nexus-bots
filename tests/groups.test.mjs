@@ -30,6 +30,7 @@ function createGroupMockPaseo() {
     timelines: new Map(),
     failCreateCount: 0,
     failSendAgents: new Set(),
+    loseNextSendAck: new Set(),
     failTimelines: new Set(),
     queues: new Map(),
     resumePrompt: undefined,
@@ -141,6 +142,9 @@ function createGroupMockPaseo() {
           async send(text, opts) {
             if (state.failSendAgents.has(id)) throw new Error("AGENT_UNAVAILABLE");
             state.sent.push({ agentId: id, text, opts: structuredClone(opts ?? {}) });
+            if (state.loseNextSendAck.delete(id)) {
+              throw Object.assign(new Error("Timed out waiting for send acknowledgement"), { code: "DAEMON_REQUEST_TIMEOUT" });
+            }
           },
           queue: {
             async list() { return { items: structuredClone(state.queues.get(id) ?? []) }; },
@@ -886,6 +890,50 @@ test("prompts released as one turn settle the group prompt wherever it sits, by 
 });
 
 // ---------- Restart reconciliation ----------
+
+test("a lost initial send acknowledgement keeps the original group turn pending", async (t) => {
+  const { createBot, groupRpc, mock, completeLatestSent } = await setupGroups(t);
+  const atlas = await createBot("Atlas");
+  const nova = await createBot("Nova");
+  const { group } = await groupRpc({ op: "create", groupId: "g", name: "Group", botIds: [atlas.id, nova.id] });
+  const [member] = group.members;
+  mock.state.loseNextSendAck.add(member.agentId);
+  await groupRpc({ op: "send", groupId: "g", eventId: "ask", text: "@atlas What's ready?" });
+  const pending = await groupRpc({ op: "read", groupId: "g" });
+  assert.equal(pending.group.run.status, "running");
+  assert.equal(pending.events.some((event) => event.kind === "turn.failed"), false);
+  await completeLatestSent(member.agentId, "The report is ready.");
+  const finished = await groupRpc({ op: "read", groupId: "g" });
+  assert.equal(finished.group.run.status, "idle");
+  assert.deepEqual(finished.events.filter((event) => event.kind === "message.member").map((event) => event.text),
+    ["The report is ready."]);
+});
+
+test("a lost resend acknowledgement keeps the same ID until its reply arrives", async (t) => {
+  const { mock, mAtlas, agent, restart, recover, turnAfter, read, rows, prompt, says, promptId } = await inFlightGroup(t);
+  const svc = restart();
+  agent.status = "idle";
+  mock.state.loseNextSendAck.add(mAtlas.agentId);
+  await recover(svc);
+  await recover(svc, 60_000);
+  assert.deepEqual(mock.state.sent.map((send) => send.opts.messageId), [promptId, promptId]);
+  assert.deepEqual((await read(svc)).ended, []);
+  rows("t-retry", prompt(promptId), says("Still the same question."));
+  await turnAfter("t-retry", undefined, svc);
+  assert.deepEqual((await read(svc)).replies, [["Still the same question.", false]]);
+});
+
+test("a definitive rejection fails the group turn immediately", async (t) => {
+  const { createBot, groupRpc, mock } = await setupGroups(t);
+  const atlas = await createBot("Atlas");
+  const nova = await createBot("Nova");
+  const { group } = await groupRpc({ op: "create", groupId: "g", name: "Group", botIds: [atlas.id, nova.id] });
+  mock.state.failSendAgents.add(group.members[0].agentId);
+  await groupRpc({ op: "send", groupId: "g", eventId: "ask", text: "@atlas What's ready?" });
+  const finished = await groupRpc({ op: "read", groupId: "g" });
+  assert.equal(finished.group.run.status, "idle");
+  assert.equal(finished.events.find((event) => event.kind === "turn.failed")?.reason, "AGENT_UNAVAILABLE");
+});
 
 test("a reply finished while the plugin was down is recorded once, even if its event arrives late", async (t) => {
   const { mock, mNova, agent, restart, recover, turnAfter, read, rows, prompt, says, promptId, notificationsSent } = await inFlightGroup(t);

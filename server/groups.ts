@@ -105,6 +105,25 @@ type TurnOutcome =
 
 type MemberNotification = { group: Group; member: GroupMember; event: GroupEvent; text: string };
 
+function sendErrorReason(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : "GROUP_SEND_FAILED";
+}
+
+/** Only a known rejection can settle a send without checking the queue and timeline. */
+function definiteGroupSendRejection(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  if ("outcome" in error && error.outcome === "unknown") return null;
+  const code = "code" in error ? error.code : null;
+  if (code === "agent_not_found" || code === "invalid_request" || code === "permission_denied") {
+    return sendErrorReason(error);
+  }
+  return error.message === "AGENT_UNAVAILABLE" ||
+      error.message === "sendAgentMessage rejected" ||
+      /^agent not found(?:[.: ]|$)/i.test(error.message)
+    ? error.message
+    : null;
+}
+
 function dedupe(items: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -587,6 +606,8 @@ export function createGroupController(deps: {
       if (!preCheck) continue;
 
       let sendError: string | null = null;
+      let sendConfirmed = false;
+      let sending = false;
       try {
         await ensureMemberAgent(paseo, preCheck.bot, groupId, preCheck.groupName, preCheck.member, hostId);
         // Re-check generation after async agent creation/restore so stop/remove never leaks a prompt.
@@ -596,13 +617,19 @@ export function createGroupController(deps: {
           const current = record.inFlight[turn.memberId];
           if (!current || current.messageId !== turn.messageId) return false;
           const member = record.group.members.find((m) => m.memberId === turn.memberId && m.removedAt === null);
-          return Boolean(member);
+          if (!member) return false;
+          // Persist before I/O so a lost acknowledgement or restart goes through reconciliation.
+          current.sent = true;
+          await deps.groups.save(record);
+          return true;
         });
         if (!stillValid) continue;
 
+        sending = true;
         await sendGroupMemberPrompt(paseo, turn.agentId, turn.prompt, turn.messageId);
+        sendConfirmed = true;
       } catch (error) {
-        sendError = error instanceof Error && error.message ? error.message : "GROUP_SEND_FAILED";
+        sendError = sending ? definiteGroupSendRejection(error) : sendErrorReason(error);
       }
 
       const followUpTurns = await deps.groups.serialize(groupId, async () => {
@@ -612,11 +639,9 @@ export function createGroupController(deps: {
         const current = record.inFlight[turn.memberId];
 
         if (!sendError) {
+          if (!sendConfirmed) return []; // Delivery is unknown; the durable in-flight turn stays pending.
           // Even if handleAgentTurnAfter settled synchronously during ref.send, trim included unseen.
           trimUnseenUpTo(record, turn.memberId, turn.includedUnseenSeq);
-          if (current && current.messageId === turn.messageId && record.generation === turn.generation) {
-            current.sent = true;
-          }
           await deps.groups.save(record);
           return [];
         }
@@ -1531,11 +1556,12 @@ export function createGroupController(deps: {
     try {
       // Paseo ignores a message ID it already delivered, so this can only deliver a lost prompt.
       await sendGroupMemberPrompt(paseo, agentId, inFlight.prompt, messageId);
-      quietTurns.set(messageId, { since: deps.now(), resent: true });
-      return null;
     } catch (error) {
-      return { kind: "failed", reason: error instanceof Error && error.message ? error.message : "GROUP_SEND_FAILED" };
+      const reason = definiteGroupSendRejection(error);
+      if (reason) return { kind: "failed", reason };
     }
+    quietTurns.set(messageId, { since: deps.now(), resent: true });
+    return null;
   }
 
   async function reconcileSentTurn(
