@@ -778,7 +778,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         if (request.provider === "claude" && request.purpose === "interactive") {
           return {
             ...request,
-            env: { ...request.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000" },
+            env: { ...request.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "545000" },
           };
         }
         if (request.provider === "codex" && request.purpose === "interactive" && !request.wrap) {
