@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
-  PluginAgentCommandContext,
   PluginClientContext,
   PluginScreenProps,
   PluginSidebarItemProps,
@@ -12,12 +11,8 @@ import { RolloverTimelineCard } from "./client/rollover-timeline";
 import { BotsSidebar } from "./client/sidebar";
 import { BRIEFINGS_SCREEN_ID } from "./shared/briefings";
 import {
-  MANUAL_ROLLOVER_ENABLED,
-  BOT_ID_LABEL_KEY,
-  BOT_ID_METADATA_KEY,
   ROLLOVER_TIMELINE_KIND,
   ROLLOVER_TIMELINE_VERSION,
-  botRpc,
   rolloverTimelineDataSchema,
   type RolloverTimelineData,
 } from "./shared/bots";
@@ -30,14 +25,6 @@ function OpenChat({ navigation, params }: PluginScreenProps) {
     else if (workspaceId) navigation.openWorkspace({ workspaceId, serverId });
   }, [navigation, agentId, workspaceId, serverId]);
   return null;
-}
-
-function resolveAgentBotId(agent: PluginAgentCommandContext["agent"]): string | undefined {
-  const fromLabel = agent.labels?.[BOT_ID_LABEL_KEY];
-  if (typeof fromLabel === "string" && fromLabel) return fromLabel;
-  const fromMeta = agent.metadata?.[BOT_ID_METADATA_KEY];
-  if (typeof fromMeta === "string" && fromMeta) return fromMeta;
-  return undefined;
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -85,20 +72,6 @@ export default function contribute(client: PluginClientContext) {
     return <RolloverTimelineCard {...props} onOpenAgent={(id, serverId) => void openRolloverChat(id, serverId)} />;
   }
 
-  async function triggerBotRollover({ agent, rpc, openScreen }: PluginAgentCommandContext) {
-    const botId = resolveAgentBotId(agent);
-    const res = await rpc(botRpc, {
-      op: "newSession",
-      ...(botId ? { id: botId } : {}),
-      agentId: agent.id,
-      wrapUp: true,
-    });
-    if (res.agent) {
-      void queryClient.invalidateQueries({ queryKey: ["nexus-bots", "list"] });
-      openScreen({ screenId: "open-chat", params: { agentId: res.agent.id, serverId: res.agent.hostId } });
-    }
-  }
-
   const removeSidebar = client.addSidebarHeaderItem({ id: "bots", title: "Bots", Component: Sidebar });
   const removeOpenChatScreen = client.addScreen({ id: "open-chat", title: "Bots", Component: OpenChat });
   const removeBriefingNotification = client.addScreen({ id: BRIEFINGS_SCREEN_ID, title: "Briefing", Component: NotificationDetail });
@@ -108,29 +81,11 @@ export default function contribute(client: PluginClientContext) {
     schema: rolloverTimelineDataSchema,
     Component: RolloverItem,
   });
-  const removeRolloverCommand = MANUAL_ROLLOVER_ENABLED ? client.addCommandCenterItem({
-    id: "wrap-up-rollover-bot-session",
-    title: "Wrap up & roll over bot session",
-    icon: "ArrowRight",
-    keywords: ["wrap", "rollover", "memory", "bot", "session"],
-    context: "agent",
-    onSelect: triggerBotRollover,
-  }) : () => {};
-  const removeRolloverSlash = MANUAL_ROLLOVER_ENABLED ? client.addSlashCommand({
-    name: "rollover",
-    description: "Save memory and roll over this native bot to a fresh session",
-    argumentHint: "",
-    context: "agent",
-    onSubmit: triggerBotRollover,
-  }) : () => {};
-
   return () => {
     removeSidebar();
     removeOpenChatScreen();
     removeBriefingNotification();
     removeRolloverRenderer();
-    removeRolloverCommand();
-    removeRolloverSlash();
     queryClient.clear();
   };
 }

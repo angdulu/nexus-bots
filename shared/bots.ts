@@ -34,7 +34,6 @@ export const CHAT_ID_METADATA_KEY = "nexus-bots.chat-id";
 export const CHAT_ID_LABEL_KEY = "nexus-bots.chat-id";
 export const DEFAULT_CHAT_TITLE = "New Chat";
 // Paseo namespaces plugin timeline items by pluginId and enforces /^[a-z][a-z0-9-]*$/ on kind.
-export const MANUAL_ROLLOVER_ENABLED = false;
 export const ROLLOVER_TIMELINE_KIND = "rollover";
 export const ROLLOVER_TIMELINE_VERSION = 1;
 export const DEFAULT_BOT_CWD = "/home/ubuntu/vault";
@@ -90,16 +89,12 @@ export const botAgentConfig = z.object({
   model: shortId.optional(),
   thinkingOptionId: shortId.optional(),
   modeId: shortId.optional(),
+  // Written and read by the iOS app to mark a saved default model.
   useForRollover: z.literal(true).optional(),
 });
 export type BotAgentConfig = z.infer<typeof botAgentConfig>;
 
-export const botRolloverSchema = z.object({
-  enabled: z.boolean(),
-  lastRolledOverAt: z.string().nullable().optional(),
-});
-export type BotRollover = z.infer<typeof botRolloverSchema>;
-
+// Cards already in timelines must keep parsing, so every old reason and field stays. New cards are "overflow".
 export const rolloverTimelineDataSchema = z.object({
   direction: z.enum(["continued", "archived"]),
   botId: z.string(),
@@ -145,7 +140,6 @@ export const botProfile = z.object({
   cwd: workingDirectory.optional(),
   agentConfig: botAgentConfig.nullable().optional(),
   rolePrompt: rolePromptInput.nullable().optional(),
-  rollover: botRolloverSchema.optional(),
 });
 export type BotProfileInput = z.infer<typeof botProfile>;
 
@@ -167,7 +161,6 @@ export const botSchema = z.object({
   agentConfig: botAgentConfig.nullable().optional(),
   memoryFile: z.string().min(1).max(120),
   rolePrompt: z.string().max(4000).optional(),
-  rollover: botRolloverSchema.optional(),
   resolvedAgentId: shortId.nullable().optional(),
 });
 export type Bot = z.infer<typeof botSchema>;
@@ -187,8 +180,17 @@ export const botChatSchema = z.object({
   agentId: z.string(),
   title: z.string(),
   updatedAt: z.number(),
+  // Only on archived chats (listArchivedChats, archiveChat).
+  archivedAt: z.number().optional(),
 });
 export type BotChat = z.infer<typeof botChatSchema>;
+export const CHAT_TITLE_MAX = 120;
+const chatTitleInput = z.string().max(200);
+
+/** A chat title as stored: whitespace collapsed, trimmed and cut to CHAT_TITLE_MAX; "" when blank. */
+export function cleanChatTitle(raw: string | null | undefined): string {
+  return String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, CHAT_TITLE_MAX).trim();
+}
 
 const labeledOption = z.object({
   id: z.string(),
@@ -330,6 +332,9 @@ export const photoOriginalRpc = defineRpc({
     messageId: shortId.optional(),
     // A worker chat of this bot: the photo is looked up in that worker's own timeline.
     workerId: shortId.optional(),
+    // A personal chat of this bot: the photo is looked up in that chat's own timeline (with
+    // workerId, a worker that chat started). Absent means the bot's canonical chat.
+    chatId: chatIdSchema.optional(),
     upload: photoUploadSchema.optional(),
     file: z.string().regex(/^[0-9a-f]{64}\.(?:png|jpg|jpeg|gif|webp)$/).optional(),
   }).refine((input) => Boolean(input.upload) !== Boolean(input.file), "Pass exactly one of upload or file"),
@@ -346,15 +351,13 @@ export const botRpc = defineRpc({
     z.object({ op: z.literal("delete"), id: botId }),
     z.object({ op: z.literal("open"), id: botId }),
     z.object({ op: z.literal("listChats"), id: botId }),
-    z.object({ op: z.literal("createChat"), id: botId, chatId: chatIdSchema, title: z.string().max(200).optional() }),
+    z.object({ op: z.literal("createChat"), id: botId, chatId: chatIdSchema, title: chatTitleInput.optional() }),
     z.object({ op: z.literal("openChat"), id: botId, chatId: chatIdSchema }),
+    z.object({ op: z.literal("renameChat"), id: botId, chatId: chatIdSchema, title: chatTitleInput }),
+    z.object({ op: z.literal("archiveChat"), id: botId, chatId: chatIdSchema }),
+    z.object({ op: z.literal("restoreChat"), id: botId, chatId: chatIdSchema }),
+    z.object({ op: z.literal("listArchivedChats"), id: botId }),
     z.object({ op: z.literal("reorder"), ids: z.array(botId).max(500) }),
-    z.object({
-      op: z.literal("newSession"),
-      id: botId.optional(),
-      agentId: shortId.optional(),
-      wrapUp: z.literal(true).refine(() => MANUAL_ROLLOVER_ENABLED, "Manual rollover is disabled."),
-    }),
     z.object({
       op: z.literal("reloadIdleBots"),
       slugs: z.array(slug).optional(),
@@ -384,6 +387,24 @@ export const botChanges = defineSubscription({
   input: z.object({}),
   event: z.object({ changed: z.literal(true) }),
 });
+
+/**
+ * Pushed after a change is persisted, so clients refetch only what `reason` names (no polling).
+ * - chats: a personal chat was created, renamed, archived or restored (bot-changes fires too).
+ * - recency: a canonical or personal chat finished a turn (`chatId` null for the canonical chat).
+ * - projects: a project or a chat's project assignment changed (`botId` null unless one chat moved).
+ */
+export const chatChanges = defineSubscription({
+  name: "chat-changes",
+  input: z.object({}),
+  event: z.object({
+    changed: z.literal(true),
+    reason: z.enum(["chats", "recency", "projects"]),
+    botId: z.string().nullable(),
+    chatId: z.string().nullable(),
+  }),
+});
+export type ChatChange = { reason: "chats" | "recency" | "projects"; botId: string | null; chatId: string | null };
 
 // Push to every Paseo client (phone via Expo). Called by VPS scripts (briefings, alerts)
 // through the daemon client: invokePluginRpc("nexus-bots", "notify", input).

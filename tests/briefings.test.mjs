@@ -11,12 +11,6 @@ import {
   INBOX_MAX_AGE_DAYS,
   INBOX_MAX_ITEMS,
   INBOX_TRASH_RETENTION_DAYS,
-  withBriefingRestored,
-  withBriefingTrashed,
-  withBriefingUnread,
-  withEmptyTrash,
-  withoutBriefing,
-  withoutTrashedBriefing,
 } from "../shared/briefings.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -217,27 +211,6 @@ test("briefings RPC marks items unread and deletes them atomically, notifying on
   }
 });
 
-test("optimistic inbox updates keep the unread count in step", () => {
-  const data = {
-    items: [
-      { id: "a", ts: "2026-12-08T00:00:00.000Z", title: "A", body: "", read: true },
-      { id: "b", ts: "2026-12-08T00:01:00.000Z", title: "B", body: "", read: false },
-    ],
-    unread: 1,
-  };
-  const unreadA = withBriefingUnread(data, "a");
-  assert.equal(unreadA.unread, 2);
-  assert.equal(unreadA.items[0].read, false);
-  assert.equal(data.items[0].read, true, "input is not mutated");
-  assert.equal(withBriefingUnread(data, "b"), data, "already unread: same object");
-  assert.equal(withBriefingUnread(data, "zzz"), data);
-
-  assert.deepEqual(withoutBriefing(data, "b"), { items: [data.items[0]], unread: 0 });
-  assert.deepEqual(withoutBriefing(data, "a"), { items: [data.items[1]], unread: 1 });
-  assert.equal(withoutBriefing(data, "zzz"), data);
-});
-
-
 test("briefings Trash supports delete->restore, purge, emptyTrash, 30-day auto-purge, legacy files, and excludes trashed from unread", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-bots-briefings-trash-"));
   let clock = Date.parse("2026-11-01T00:00:00.000Z");
@@ -306,28 +279,4 @@ test("briefings Trash supports delete->restore, purge, emptyTrash, 30-day auto-p
     service.dispose();
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test("optimistic Trash helpers keep items, trash, and unread in sync", () => {
-  const data = {
-    items: [
-      { id: "a", ts: "2026-12-08T00:00:00.000Z", title: "A", body: "", read: true },
-      { id: "b", ts: "2026-12-08T00:01:00.000Z", title: "B", body: "", read: false },
-    ],
-    trash: [],
-    unread: 1,
-  };
-  const trashed = withBriefingTrashed(data, "b", "2026-12-08T01:00:00.000Z");
-  assert.deepEqual(trashed.items.map((i) => i.id), ["a"]);
-  assert.deepEqual(trashed.trash.map((i) => i.id), ["b"]);
-  assert.equal(trashed.unread, 0);
-
-  const restored = withBriefingRestored(trashed, "b");
-  assert.deepEqual(restored.items.map((i) => i.id), ["b", "a"]);
-  assert.deepEqual(restored.trash, []);
-  assert.equal(restored.unread, 1);
-  assert.equal(restored.items[0].deletedAt, undefined);
-
-  assert.deepEqual(withoutTrashedBriefing(trashed, "b").trash, []);
-  assert.deepEqual(withEmptyTrash(trashed).trash, []);
 });

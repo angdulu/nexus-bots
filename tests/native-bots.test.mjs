@@ -336,17 +336,21 @@ test("agent-options lists available providers, models, thinking options, and mod
   }
 });
 
-test("explicit bot defaults override rollover inheritance while older bots still inherit", async () => {
+test("a continued chat keeps its live model and new agents use the profile", async () => {
   const { paseo } = createMockPaseo();
-  const active = { provider: "claude", model: "claude-opus-5-5", thinkingOptionId: "max" };
+  const live = { provider: "claude", model: "claude-opus-5-5", thinkingOptionId: "max" };
   const saved = { provider: "antigravity", model: "gemini-4-neon", thinkingOptionId: "high" };
-  const legacy = await resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), active);
-  assert.equal(legacy.provider, "claude/claude-opus-5-5");
-  assert.equal(legacy.thinkingOptionId, "max");
-
-  const explicit = await resolveNativeAgentConfig(paseo, {
-    agentConfig: { ...saved, useForRollover: true },
-  }, tmpdir(), active);
-  assert.equal(explicit.provider, "antigravity/gemini-4-neon");
-  assert.equal(explicit.thinkingOptionId, "high");
+  for (const agentConfig of [saved, { ...saved, useForRollover: true }]) {
+    const continued = await resolveNativeAgentConfig(paseo, { agentConfig }, tmpdir(), live);
+    assert.deepEqual([continued.provider, continued.thinkingOptionId], ["claude/claude-opus-5-5", "max"]);
+    const fresh = await resolveNativeAgentConfig(paseo, { agentConfig }, tmpdir());
+    assert.deepEqual([fresh.provider, fresh.thinkingOptionId], ["antigravity/gemini-4-neon", "high"]);
+  }
+  // Missing continuation information does not authorize using a new model.
+  await assert.rejects(
+    resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), { provider: "claude", model: "retired" }),
+    { message: "CHAT_MODEL_UNAVAILABLE" },
+  );
+  await assert.rejects(resolveNativeAgentConfig(paseo, { agentConfig: saved }, tmpdir(), null),
+    { message: "CHAT_MODEL_UNAVAILABLE" });
 });

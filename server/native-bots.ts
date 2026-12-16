@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -12,6 +11,7 @@ import {
   CHAT_ID_METADATA_KEY,
   type BotAgentConfig,
 } from "../shared/bots.ts";
+import { GROUP_ID_LABEL_KEY, GROUP_ID_METADATA_KEY, GROUP_MEMBER_METADATA_KEY } from "../shared/groups.ts";
 import { resolveBotConfig, selectDefaultConfig, type ProviderCatalog, type ResolvedBotConfig } from "./agent-config.ts";
 import type { StoredBot } from "./store.ts";
 
@@ -123,6 +123,19 @@ export function isChatAgent(snap: AgentIdentity | null | undefined): boolean {
   return readChatId(snap) !== null;
 }
 
+/** The group a member agent was created for, or null for every other agent. */
+export function readGroupId(snap: AgentIdentity | null | undefined): string | null {
+  const meta = snap?.metadata?.[GROUP_ID_METADATA_KEY];
+  if (typeof meta === "string" && meta.trim()) return meta.trim();
+  const label = snap?.labels?.[GROUP_ID_LABEL_KEY];
+  return typeof label === "string" && label.trim() ? label.trim() : null;
+}
+
+/** A personal chat or group member agent: shares the bot identity, never the canonical lifecycle. */
+export function isSecondaryAgent(snap: AgentIdentity | null | undefined): boolean {
+  return isChatAgent(snap) || readGroupId(snap) !== null;
+}
+
 export function isOwnedNativeAgent(snap: AgentIdentity | null | undefined, bot: Pick<StoredBot, "id">): boolean {
   if (!snap) return false;
   return snap.metadata?.[BOT_ID_METADATA_KEY] === bot.id || snap.labels?.[BOT_ID_LABEL_KEY] === bot.id;
@@ -184,26 +197,33 @@ export async function ensureNativeWorkspace(
   });
 }
 
+export class ContinuedAgentConfigError extends Error {
+  constructor(cause?: unknown) {
+    super("CHAT_MODEL_UNAVAILABLE", { cause });
+  }
+}
+
+/**
+ * The bot profile is used only for new chats. A continuation must resolve its exact saved
+ * model or stop so that the user can choose a replacement in the existing chat.
+ */
 export async function resolveNativeAgentConfig(
   paseo: PaseoClient,
   bot: Pick<StoredBot, "agentConfig">,
   cwd: string,
-  inheritedConfig?: BotAgentConfig | null,
+  continuedConfig?: BotAgentConfig | null,
 ): Promise<ResolvedBotConfig> {
   const providers = paseo.providers as ProviderCatalog;
-  const useSaved = bot.agentConfig?.useForRollover === true;
-  const primary = useSaved ? bot.agentConfig : inheritedConfig;
-  const fallback = useSaved ? inheritedConfig : bot.agentConfig;
-  if (primary) {
+  if (continuedConfig !== undefined) {
+    if (!continuedConfig?.model) throw new ContinuedAgentConfigError();
     try {
-      return await resolveBotConfig(providers, cwd, primary);
+      return await resolveBotConfig(providers, cwd, continuedConfig);
     } catch (error) {
-      // A previously selected model may have left the provider's catalog.
-      if (useSaved && !fallback) throw error;
+      throw new ContinuedAgentConfigError(error);
     }
   }
-  return fallback
-    ? resolveBotConfig(providers, cwd, fallback)
+  return bot.agentConfig
+    ? resolveBotConfig(providers, cwd, bot.agentConfig)
     : selectDefaultConfig(providers, cwd);
 }
 
@@ -214,10 +234,15 @@ export async function createNativeBotAgent(
     hostId: string;
     dataRoot: string;
     agentId?: string;
-    inheritedConfig?: BotAgentConfig | null;
+    /** Live config of the chat this agent continues; new chats omit it and use the profile. */
+    continuedConfig?: BotAgentConfig | null;
+    /** Prepares the handoff after the continued model is verified, before the provider opens. */
+    beforeCreate?: () => Promise<void>;
     workspaceMode?: NativeWorkspaceMode;
     /** Creates an additional personal chat agent instead of the canonical bot agent. */
     chat?: { chatId: string; title: string };
+    /** Creates the bot's own member agent for a group instead of the canonical bot agent. */
+    group?: { groupId: string; memberId: string; name: string };
   },
 ): Promise<{
   workspaceId: string;
@@ -225,19 +250,29 @@ export async function createNativeBotAgent(
 }> {
   const workspaceMode = options.workspaceMode ?? NATIVE_WORKSPACE_MODE;
   const cwd = await validateWorkingDirectory(bot.cwd || DEFAULT_BOT_CWD, options.dataRoot);
-  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.inheritedConfig);
+  if (options.chat && options.group) throw new Error("AGENT_KIND_CONFLICT");
+  const config = await resolveNativeAgentConfig(paseo, bot, cwd, options.continuedConfig);
   const workspace = await ensureNativeWorkspace(paseo, bot, cwd, workspaceMode);
+  const title = options.chat ? `${bot.name} · ${options.chat.title}`
+    : options.group ? `${bot.name} · ${options.group.name}`
+    : bot.name;
+  await options.beforeCreate?.();
   const handle = await workspace.agents.create({
     ...(options.agentId ? { agentId: options.agentId } : {}),
     config,
-    title: options.chat ? `${bot.name} · ${options.chat.title}` : bot.name,
+    title,
     metadata: {
       ...buildNativeAgentMetadata(bot.id, options.hostId),
       ...(options.chat ? { [CHAT_ID_METADATA_KEY]: options.chat.chatId } : {}),
+      ...(options.group ? {
+        [GROUP_ID_METADATA_KEY]: options.group.groupId,
+        [GROUP_MEMBER_METADATA_KEY]: options.group.memberId,
+      } : {}),
     },
     labels: {
       ...buildNativeAgentLabels(bot),
       ...(options.chat ? { [CHAT_ID_LABEL_KEY]: options.chat.chatId } : {}),
+      ...(options.group ? { [GROUP_ID_LABEL_KEY]: options.group.groupId } : {}),
     },
   });
   return {
@@ -329,7 +364,7 @@ export async function openOrCreateNativeAgent(
       snap.workspaceId === bot.workspaceId &&
       snap.cwd === cwd &&
       isOwnedNativeAgent(snap, bot) &&
-      !isChatAgent(snap) &&
+      !isSecondaryAgent(snap) &&
       ws &&
       workspaceMatchesMode(ws, bot.id, cwd, workspaceMode)
     ) {

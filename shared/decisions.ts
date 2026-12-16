@@ -17,7 +17,6 @@ export const decisionCard = z.object({
   ...options, choices, revision: id.optional(), answer: choice.optional(),
   archivedAt: z.number().optional(), createdAt: z.number(), completedAt: z.number().optional(),
 });
-export type DecisionCard = z.infer<typeof decisionCard>;
 export const decisionToolInput = z.discriminatedUnion("op", [
   z.object({ op: z.literal("post"), botId: id, title, body, choices, ...options, status: openStatus.default("review") }),
   z.object({ op: z.literal("update"), botId: id, id, title: title.optional(), body: body.optional(), choices, ...options, status: openStatus.optional() }),

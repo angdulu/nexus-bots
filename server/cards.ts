@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { BOT_ID_METADATA_KEY } from "../shared/bots.ts";
+import type { PaseoClient } from "./native-bots.ts";
 
 const text = z.string().trim().min(1).max(500);
 const label = z.string().trim().min(1).max(80);
@@ -326,6 +327,16 @@ export function sealCard(document: Record<string, JsonValue>, now: Date) {
 
 const fence = "```";
 const deliveryInstruction = "Calling the renderer does not display the card. Include display_markdown exactly once in the assistant answer.";
+
+export async function appendRecoveryModelWarning(paseo: PaseoClient, agentId: string, id: string, now: Date) {
+  const message = "This chat was not moved because its current model or settings are unavailable. Choose an available model in this chat, then try again.";
+  await paseo.agents.ref(agentId).timeline.append({
+    type: "plugin", kind: "bighelp-card", version: 1, id,
+    data: renderCard({
+      kind: "summary", title: "Chat recovery paused", spoken_summary: message, highlights: [message],
+    }, now),
+  });
+}
 
 export function createCardTool(now = () => new Date()) {
   return defineAgentTool({

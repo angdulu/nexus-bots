@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promise
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createBotStore, readBotsSnapshot, resolveBotsDir } from "../server/store.ts";
+import { createBotStore, createKeyedQueue, readBotsSnapshot, resolveBotsDir } from "../server/store.ts";
 import { DEFAULT_BOT_CWD } from "../shared/bots.ts";
 
 test("store CRUD migrates legacy pets.json and preserves a backup", async () => {
@@ -46,7 +46,6 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     assert.equal(initial[0].agentId, null);
     assert.equal(initial[0].workspaceId, null);
     assert.equal(initial[0].memoryFile, "opus.md");
-    assert.deepEqual(initial[0].rollover, { enabled: false, lastRolledOverAt: null });
 
     assert.equal(initial[1].id, "aba45d25-6cbe-4b61-8f30-57656f065b5d");
     assert.equal(initial[1].slug, "neon");
@@ -100,15 +99,13 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     const reset = await reloaded.update(nativeBot.id, { avatarColor: null });
     assert.equal("avatarColor" in reset, false);
 
-    // bind + findByAgentId + lastRolledOverAt persistence
+    // bind + findByAgentId
     await reloaded.bind(nativeBot.id, {
       workspaceId: "wks_1",
       agentId: "agt_1",
-      lastRolledOverAt: "2026-12-07T18:00:00.000Z",
     });
     const found = await reloaded.findByAgentId("agt_1");
     assert.equal(found?.id, nativeBot.id);
-    assert.equal(found?.rollover?.lastRolledOverAt, "2026-12-07T18:00:00.000Z");
 
     await reloaded.remove(duplicate.id);
     assert.equal((await reloaded.list()).length, 3);
@@ -116,6 +113,34 @@ test("store CRUD migrates legacy pets.json and preserves a backup", async () => 
     await rm(dir, { recursive: true, force: true });
     await rm(legacyDir, { recursive: true, force: true });
   }
+});
+
+test("settings of the removed rollover load in any shape and survive a save", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "nexus-old-rollover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const settings = [
+    { enabled: true, lastRolledOverAt: "2026-12-07T18:00:00.000Z", thresholdTokens: 150_000 },
+    { enabled: false, lastRolledOverAt: null },
+    "unexpected",
+    undefined,
+  ];
+  const file = join(dir, "bots.json");
+  await writeFile(file, JSON.stringify(settings.map((rollover, index) => ({
+    id: `7de67147-bb4c-4c28-abac-b44333078ab${index}`, slug: `bot-${index}`, name: `Bot ${index}`,
+    cwd: "/tmp", agentId: `agent-${index}`, workspaceId: `workspace-${index}`,
+    memoryFile: `bot-${index}.md`, rollover,
+  }))));
+
+  const store = createBotStore(dir, { legacyFile: null });
+  const bots = await store.list();
+  assert.deepEqual(bots.map(({ agentId }) => agentId), ["agent-0", "agent-1", "agent-2", "agent-3"]);
+  await store.update(bots[0].id, { name: "Renamed" });
+  await store.bind(bots[1].id, { agentId: "agent-new" });
+  await store.create({ name: "Fresh", cwd: "/tmp" });
+
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(saved.slice(0, 4).map(({ rollover }) => rollover), settings);
+  assert.equal("rollover" in saved[4], false);
 });
 
 test("legacy bots.json fields are ignored on read and stripped on write without losing bindings", async () => {
@@ -198,12 +223,14 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
     /\.archive\s*\(/,
   ];
 
-  // Only rollover may send agent prompts. Push notifications remain allowed elsewhere.
-  const rolloverOnlyCalls = [
-    /(?<!notifications)\.send\s*\(/,
-    /\.run\s*\(/,
-    /\.reload\s*\(/,
-  ];
+  // A chat's model changes only in its own composer, so nothing here may change a live agent's config.
+  const liveConfigCalls = [/\bapplyAgentConfig\s*\(/, /\bsetAgentModel\s*\(/, /\bsetAgentThinkingOption\s*\(/, /\bsetAgentMode\s*\(/];
+
+  // Only rollover and the bot queue (edit and its rollback) may send agent prompts.
+  // Push notifications remain allowed elsewhere.
+  const promptModules = new Set([rolloverModule, "server/bot-queue.ts"]);
+  const promptCall = /(?<!notifications)\.send\s*\(/;
+  const rolloverOnlyCalls = [/\.run\s*\(/, /\.reload\s*\(/];
 
   // Allowed ONLY in index.server.ts for native-bot lifecycle hooks.
   const hookRegistrationPattern = /\baddHook\s*\(/;
@@ -224,6 +251,12 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
         assert.equal(pattern.test(content), false, `${rel} must not mutate Paseo (${pattern}); only ${nativeLifecycleModule} may`);
       }
     }
+    for (const pattern of liveConfigCalls) {
+      assert.equal(pattern.test(content), false, `${rel} must not change a live agent's config (${pattern})`);
+    }
+    if (!promptModules.has(rel)) {
+      assert.equal(promptCall.test(content), false, `${rel} must not send agent prompts`);
+    }
     if (rel !== rolloverModule) {
       for (const pattern of rolloverOnlyCalls) {
         assert.equal(pattern.test(content), false, `${rel} must not call ${pattern}; only ${rolloverModule} may`);
@@ -242,4 +275,21 @@ test("static safety: server forbids destructive fs/tools/shell everywhere and co
       }
     }
   }
+});
+
+test("a keyed queue orders work per key, lets the caller continue first, and survives failures", async () => {
+  const queue = createKeyedQueue();
+  const log = [];
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const first = (async () => {
+    await queue("a", async () => { await pause(); log.push("a1"); });
+    log.push("a1 caller");
+  })();
+  const failing = queue("a", async () => { log.push("a2"); throw new Error("boom"); });
+  const third = queue("a", async () => { log.push("a3"); return 3; });
+  const other = queue("b", async () => { log.push("b1"); });
+  await assert.rejects(failing, /boom/);
+  assert.equal(await third, 3);
+  await Promise.all([first, other]);
+  assert.deepEqual(log, ["b1", "a1", "a1 caller", "a2", "a3"]);
 });

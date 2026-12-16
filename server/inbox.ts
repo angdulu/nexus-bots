@@ -8,6 +8,7 @@ import {
   type Briefing,
 } from "../shared/briefings.ts";
 import { normalizeBotTarget } from "../shared/bots.ts";
+import { createSerialQueue } from "./store.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_AGE_MS = INBOX_MAX_AGE_DAYS * DAY_MS;
@@ -19,15 +20,6 @@ export type BriefingAppendInput = {
   channel?: string;
   author?: string;
 };
-
-function createSerialQueue() {
-  let tail: Promise<unknown> = Promise.resolve();
-  return <T>(work: () => Promise<T>): Promise<T> => {
-    const next = tail.then(work, work);
-    tail = next.then(() => undefined, () => undefined);
-    return next;
-  };
-}
 
 function isTrashed(item: Briefing): boolean {
   return typeof item.deletedAt === "string" && item.deletedAt.length > 0;

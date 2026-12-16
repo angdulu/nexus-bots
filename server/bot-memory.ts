@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { MEMORY_SOFT_CAP_BYTES, resolveBotMemoryPath } from "./memory.ts";
-import { createSerialQueue, type StoredBot } from "./store.ts";
+import { createKeyedQueue, type StoredBot } from "./store.ts";
 
 export const BOT_MEMORY_NUDGE_PREFIX = "nexus-bots:memory-cap:";
 
@@ -73,12 +73,7 @@ export function createBotMemoryTool(deps: {
   memoryDir: () => Promise<string>;
   findBot: (agent: { id: string; metadata?: Record<string, unknown> }) => Promise<StoredBot | undefined>;
 }) {
-  const queues = new Map<string, ReturnType<typeof createSerialQueue>>();
-  const queueFor = (file: string) => {
-    let queue = queues.get(file);
-    if (!queue) queues.set(file, queue = createSerialQueue());
-    return queue;
-  };
+  const serialized = createKeyedQueue();
 
   return defineAgentTool({
     name: "bot_memory",
@@ -95,7 +90,7 @@ export function createBotMemoryTool(deps: {
         const bot = await deps.findBot(agent as { id: string; metadata?: Record<string, unknown> });
         if (!bot) throw new Error("This session is not a Nexus bot.");
         const file = resolveBotMemoryPath(await deps.memoryDir(), bot);
-        return await queueFor(file)(async () => {
+        return await serialized(file, async () => {
           const current = await readMemory(file);
           const result = applyBotMemoryEdit(current, edit);
           if ("error" in result) return { text: result.error, isError: true };
@@ -142,4 +137,3 @@ export function createBotMemoryWatch(deps: { memoryDir: () => Promise<string> })
     return true;
   };
 }
-

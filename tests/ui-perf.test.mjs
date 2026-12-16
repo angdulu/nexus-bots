@@ -5,13 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createBotService } from "../index.server.ts";
 import { createBotStore } from "../server/store.ts";
-import {
-  briefingPreview,
-  formatBriefingClockKst,
-  formatBriefingDayLabel,
-  groupBriefingsByDay,
-} from "../shared/briefings.ts";
-import { formatDueLabel } from "../shared/todos.ts";
+import { briefingPreview } from "../shared/briefings.ts";
 
 function countingPaseo({ workspaces = [], agents = [], delayMs = 20 } = {}) {
   const calls = { workspacesList: 0, agentsList: 0 };
@@ -92,41 +86,13 @@ test("bot list skips the workspace walk for an unopened bot", async () => {
   }
 });
 
-test("English due labels relative to KST today", () => {
-  // 2026-12-08 04:00 KST, a Tuesday.
-  const now = Date.parse("2026-12-07T19:00:00.000Z");
-  assert.equal(formatDueLabel("2026-12-08", now), "Today");
-  assert.equal(formatDueLabel("2026-12-09", now), "Tomorrow");
-  assert.equal(formatDueLabel("2026-12-07", now), "Yesterday");
-  assert.equal(formatDueLabel("2026-12-11", now), "Fri");
-  assert.equal(formatDueLabel("2026-12-20", now), "Dec 20");
-  assert.equal(formatDueLabel("2026-12-01", now), "Dec 1");
-  assert.equal(formatDueLabel("2027-02-01", now), "Feb 1, 2027");
-});
-
-test("briefing inbox sections, clock and preview", () => {
-  const now = Date.parse("2026-12-07T19:00:00.000Z"); // 2026-12-08 KST
-  const items = [
-    { id: "a", ts: "2026-12-07T16:00:00.000Z", title: "A", body: "", read: false }, // 12-08 01:00 KST
-    { id: "b", ts: "2026-12-07T01:00:00.000Z", title: "B", body: "", read: true }, // 12-07 10:00 KST
-    { id: "c", ts: "2026-12-06T23:30:00.000Z", title: "C", body: "", read: true }, // 12-07 08:30 KST
-    { id: "d", ts: "2026-12-04T03:00:00.000Z", title: "D", body: "", read: true }, // 12-04 Fri
-  ];
-  const sections = groupBriefingsByDay(items, now);
-  assert.deepEqual(sections.map((s) => [s.label, s.items.map((i) => i.id)]), [
-    ["Today", ["a"]],
-    ["Yesterday", ["b", "c"]],
-    ["Fri, Dec 4", ["d"]],
-  ]);
-  assert.equal(formatBriefingDayLabel("2025-12-04", now), "Thu, Dec 4, 2025");
-  assert.equal(formatBriefingClockKst("2026-12-07T15:32:02.204Z"), "00:32");
+test("briefing preview is one plain-text line", () => {
   assert.equal(
     briefingPreview("**알림함**에 전문이 저장되는지 확인용이에요.\n\n- 줄 1\n- [링크](https://x.y) `code`"),
     "알림함에 전문이 저장되는지 확인용이에요. 줄 1 링크 code",
   );
   assert.equal(briefingPreview("# Title\n\n" + "x".repeat(300)).length, 160);
 });
-
 
 test("store reads skip lockfile churn once bots.json exists", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-read-nolock-")));

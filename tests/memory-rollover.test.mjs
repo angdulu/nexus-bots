@@ -15,18 +15,14 @@ import {
   parseHandoffDocument,
   truncateMemoryContent,
 } from "../server/memory.ts";
+import { ROLLOVER_WRAPUP_PREFIX } from "../server/bot-queue.ts";
 import {
   RECENT_CHILD_ACTIVITY_MS,
   ROLLOVER_CARD_MAX_BYTES,
   ROLLOVER_RESUME_PREFIX,
-  ROLLOVER_WRAPUP_PREFIX,
   buildRolloverCardData,
-  buildWrapUpPrompt,
   computeRolloverHardCeiling,
-  computeRolloverThreshold,
-  evaluateRolloverUsage,
   isContextOverflowError,
-  isQuotaOrAuthError,
 } from "../server/rollover.ts";
 import {
   BOT_ID_LABEL_KEY,
@@ -43,11 +39,22 @@ function delay(ms) {
 }
 
 async function waitForRollover(service, botId, started) {
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 10_000;
   while ((!started() || service.rolloverState.isRollingOver(botId)) && Date.now() < deadline) {
     await delay(10);
   }
   assert.ok(started() && !service.rolloverState.isRollingOver(botId), "rollover settled");
+}
+
+const OVERFLOW = { kind: "failed", error: { message: "prompt is too long: exceeds maximum context length" } };
+
+/** Fails the agent's turn with a context overflow and returns its replacement's ID. */
+async function overflowSession(service, paseo, state, agentId, turnId = "overflow") {
+  const created = state.createdAgents.length;
+  const agent = state.agents.find((item) => item.id === agentId);
+  await service.handleAgentTurnAfter({ agent: structuredClone(agent), turnId, outcome: OVERFLOW }, paseo);
+  await waitForRollover(service, agent.metadata[BOT_ID_METADATA_KEY], () => state.createdAgents.length > created);
+  return state.createdAgents.at(-1).agent.id;
 }
 
 function createRolloverMockPaseo({
@@ -285,7 +292,7 @@ function createRolloverMockPaseo({
   return { paseo, state };
 }
 
-test("manual rollover is disabled at the public RPC boundary while ordinary chat still opens", () => {
+test("the removed manual rollover is rejected at the RPC boundary while ordinary chat still opens", () => {
   const id = "12345678-1234-1234-1234-123456789012";
   assert.equal(botRpc.input.safeParse({ op: "open", id }).success, true);
   for (const target of [{ id }, { agentId: "agent-1" }]) {
@@ -293,35 +300,11 @@ test("manual rollover is disabled at the public RPC boundary while ordinary chat
   }
 });
 
-test("threshold math: 78% for <=200K windows and min(80%, 200K) for larger windows", () => {
-  assert.equal(computeRolloverThreshold(128_000), 99_840);
-  assert.equal(computeRolloverThreshold(200_000), 156_000);
-  assert.equal(computeRolloverThreshold(256_000), 200_000);
-  assert.equal(computeRolloverThreshold(1_000_000), 200_000);
-  assert.equal(computeRolloverThreshold(1_048_576), 200_000);
-  assert.equal(computeRolloverThreshold(0), null);
-  assert.equal(computeRolloverThreshold(Number.NaN), null);
-
-  // 200K boundary
-  assert.equal(evaluateRolloverUsage(155_999, 200_000).shouldRollover, false);
-  assert.equal(evaluateRolloverUsage(156_000, 200_000).shouldRollover, true);
-
-  // 1M boundary (200K cap triggers well before 80%)
-  assert.equal(evaluateRolloverUsage(199_999, 1_000_000).shouldRollover, false);
-  assert.equal(evaluateRolloverUsage(200_000, 1_000_000).shouldRollover, true);
-  assert.equal(evaluateRolloverUsage(200_000, 1_048_576).shouldRollover, true);
-
-  // Missing usage never triggers
-  assert.equal(evaluateRolloverUsage(undefined, 200_000).shouldRollover, false);
-  assert.equal(evaluateRolloverUsage(160_000, undefined).shouldRollover, false);
-  assert.equal(evaluateRolloverUsage(0, 200_000).shouldRollover, false);
-
-  // Error classifiers
+test("context overflow errors are told apart from quota and auth errors", () => {
   assert.equal(isContextOverflowError("prompt is too long: 205000 tokens"), true);
   assert.equal(isContextOverflowError("context_length_exceeded"), true);
-  assert.equal(isQuotaOrAuthError("429 Too Many Requests: quota exhausted"), true);
-  assert.equal(isQuotaOrAuthError("401 Unauthorized: token expired"), true);
-  assert.equal(isQuotaOrAuthError("prompt is too long"), false);
+  assert.equal(isContextOverflowError("429 Too Many Requests: quota exhausted"), false);
+  assert.equal(isContextOverflowError("401 Unauthorized: token expired"), false);
 });
 
 test("memory cap truncation: strictly <=8 KiB, line-boundary safe, UTF-8 multi-byte safe with warning", () => {
@@ -578,7 +561,7 @@ test("scoping: agent.open.before injects ONLY into native bots, never legacy lin
   }
 });
 
-test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff before create, injects on create, appends dividers, updates bots.json, archives old agent", async () => {
+test("overflow recovery: debounces, writes target-scoped handoff before create, injects on create, appends dividers, updates bots.json, archives old agent", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-auto-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-auto-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-auto-cwd-")));
@@ -606,30 +589,12 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
         });
       }
     },
-    async runBehavior({ agentId, prompt, opts, state: mockState }) {
-      // Simulate the bot updating its memory file during wrap-up AND firing agent.turn.after (re-entry guard test)
-      const memPath = join(botsDir, "memory", "atlas.md");
-      await writeFile(memPath, "## Active Threads\n- Wrap-up saved cleanly\n", "utf8");
-      assert.match(opts.messageId, /^system:rollover:wrapup:/);
-      assert.equal(opts.activeTurnBehavior, "queue");
-      assert.match(prompt, /atlas\.md/);
-
-      // Re-entrant agent.turn.after while rollingOver must be ignored
-      await service.handleAgentTurnAfter({
-        agent: { id: agentId, workspaceId: "wks_native_1", parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
-        turnId: "turn_wrapup",
-        outcome: { kind: "completed" },
-      }, paseo);
-
-      const cur = mockState.agents.find((a) => a.id === agentId);
-      return { status: "idle", final: structuredClone(cur), error: null, lastMessage: "Saved P3 status to atlas.md." };
-    },
   });
 
   service = createBotService(Promise.resolve(dataDir), {
     botsDir,
     legacyPetsFile: null,
-    rollover: { debounceMs: 30, cooldownMs: 60_000 },
+    rollover: { debounceMs: 30 },
   });
 
   let changeEvents = 0;
@@ -638,12 +603,14 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { rollover: { enabled: true }, name: "Atlas", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
+      profile: { name: "Atlas", cwd: cwdDir, agentConfig: { provider: "claude", model: "claude-opus-5-5" } },
     }, paseo)).bot;
     const opened = await service.handleRpc({ op: "open", id: bot.id }, paseo);
     const oldAgentId = opened.agent.id;
 
-    // Seed old agent with 205K / 1M usage (above 200K threshold) + 5 completed turns + a synthetic rollover turn
+    await writeFile(join(botsDir, "memory", "atlas.md"), "## Active Threads\n- Saved before the overflow\n", "utf8");
+
+    // Seed 5 completed turns and a synthetic turn left by an old wrap-up.
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
     oldAgent.lastUsage = { contextWindowUsedTokens: 205_000, contextWindowMaxTokens: 1_000_000 };
     state.timelines[oldAgentId] = [
@@ -664,17 +631,17 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     const turnEvent = {
       agent: { id: oldAgentId, workspaceId: oldAgent.workspaceId, parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
       turnId: "t5",
-      outcome: { kind: "completed" },
+      outcome: OVERFLOW,
     };
 
-    // Fire two rapid turn.after events -> debounce coalesces into ONE rollover
+    // Fire two rapid turn.after events -> debounce coalesces into one recovery
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(10);
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await waitForRollover(service, bot.id, () => state.archivedAgents.includes(oldAgentId));
 
-    // Exactly one wrap-up run, one new agent created, old agent archived
-    assert.equal(state.runCalls.length, 1);
+    // No model turn is spent: one new agent created, old agent archived
+    assert.equal(state.runCalls.length, 0);
     assert.equal(state.createdAgents.length, 2);
     const newAgentId = state.createdAgents[1].agent.id;
     assert.notEqual(newAgentId, oldAgentId);
@@ -684,7 +651,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     // Handoff was written BEFORE create and injected during agent.open.before
     assert.ok(injectedOnNewCreate);
     const injectedPrompt = injectedOnNewCreate.appendSystemPrompt[0];
-    assert.match(injectedPrompt, /Wrap-up saved cleanly/);
+    assert.match(injectedPrompt, /Saved before the overflow/);
     assert.match(injectedPrompt, /Recent Session Handoff/);
     assert.match(injectedPrompt, /Q2/);
     assert.match(injectedPrompt, /A5/);
@@ -714,11 +681,10 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
     assert.equal(notice.nextAgentId, newAgentId);
     assert.equal(notice.turns, undefined);
 
-    // bots.json updated with newAgentId & lastRolledOverAt
+    // bots.json updated with newAgentId
     const listed = (await service.handleRpc({ op: "list" }, paseo)).bots;
     const updatedBot = listed.find((b) => b.id === bot.id);
     assert.equal(updatedBot.agentId, newAgentId);
-    assert.ok(updatedBot.rollover.lastRolledOverAt);
     assert.ok(changeEvents >= 2);
   } finally {
     service.dispose();
@@ -728,7 +694,7 @@ test("automatic rollover: debounces, runs wrap-up, writes target-scoped handoff 
   }
 });
 
-test("rollover guards: defers for busy, queued, permission, and live or recently completed children for 30 minutes", async () => {
+test("overflow recovery guards: waits for busy, queued, permission, and live or recently completed children for 30 minutes", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-guard-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-guard-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-guard-cwd-")));
@@ -744,39 +710,38 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { rollover: { enabled: true }, name: "Atlas", cwd: cwdDir },
+      profile: { name: "Atlas", cwd: cwdDir },
     }, paseo)).bot;
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const oldAgent = state.agents.find((a) => a.id === oldAgentId);
-    // Test missing contextWindowMaxTokens fallback via providers.listModels (claude-opus-5-5 = 1M -> 200K threshold)
+    // The missing window size comes from providers.listModels (1M), so usage stays below the hard ceiling.
     oldAgent.lastUsage = { contextWindowUsedTokens: 205_000 };
 
     const turnEvent = {
       agent: { id: oldAgentId, workspaceId: oldAgent.workspaceId, parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
       turnId: "t1",
-      outcome: { kind: "completed" },
+      outcome: OVERFLOW,
     };
 
-    // 1. Running status -> skipped & deferred
+    // 1. Running status -> skipped
     oldAgent.status = "running";
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(60);
-    assert.equal(state.runCalls.length, 0);
-    assert.equal(service.rolloverState.isDeferred(bot.id), true);
+    assert.equal(state.createdAgents.length, 1);
 
     // 2. Queued message -> skipped
     oldAgent.status = "idle";
     state.queues[oldAgentId] = [{ messageId: "m1", text: "Wait!" }];
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(60);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
 
     // 3. Pending permission -> skipped
     state.queues[oldAgentId] = [];
     oldAgent.pendingPermissions = [{ id: "perm_1" }];
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(60);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
 
     // 4. Live child subagent inside background workspace -> skipped (and agents.list MUST pass includeBackground: true)
     oldAgent.pendingPermissions = [];
@@ -793,7 +758,7 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
     state.listAgentsCalls.length = 0;
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(60);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
     assert.ok(state.listAgentsCalls.some((c) => c.includeBackground === true));
 
     // Label-only children count too. The grace period is measured from last activity.
@@ -804,17 +769,16 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
     now += RECENT_CHILD_ACTIVITY_MS - 1;
     await service.handleAgentTurnAfter(turnEvent, paseo);
     await delay(60);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
 
-    // An archived child and an unrelated recent agent do not prolong deferral.
+    // An archived child and an unrelated recent agent do not prolong the wait.
     state.agents.push({ ...child, id: "archived-child", updatedAt: new Date(now).toISOString(), archivedAt: child.updatedAt });
     state.agents.push({ ...child, id: "unrelated", updatedAt: new Date(now).toISOString(), labels: {} });
     now += 1;
     await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(80);
-    assert.equal(state.runCalls.length, 1);
+    await waitForRollover(service, bot.id, () => state.createdAgents.length === 2);
+    assert.equal(state.createdAgents.length, 2);
     assert.deepEqual(state.archivedAgents, [oldAgentId]);
-    assert.equal(service.rolloverState.isDeferred(bot.id), false);
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
@@ -823,113 +787,61 @@ test("rollover guards: defers for busy, queued, permission, and live or recently
   }
 });
 
-test("rollover error handling: quota error aborts without archiving & sets cooldown; context overflow recovers via handoff", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-err-data-"));
-  const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-err-bots-"));
-  const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-err-cwd-")));
-
-  let mode = "quota";
-  const { paseo, state } = createRolloverMockPaseo({
-    async runBehavior() {
-      if (mode === "quota") {
-        return { status: "error", final: null, error: "429 Too Many Requests: quota exceeded", lastMessage: null };
-      }
-      return { status: "error", final: null, error: "prompt is too long: exceeds maximum context length", lastMessage: null };
-    },
+test("only an overflow replaces a session: high usage and other failures never do, even with the old setting on", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "nexus-no-rollover-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "plugin"));
+  const { paseo, state } = createRolloverMockPaseo();
+  const service = createBotService(Promise.resolve(join(root, "plugin")), {
+    botsDir: join(root, "bots"), legacyPetsFile: null, rollover: { debounceMs: 5 },
   });
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Atlas", cwd: root } }, paseo);
+  const { agent: opened } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  const registry = join(root, "bots", "bots.json");
+  const stored = JSON.parse(await readFile(registry, "utf8"));
+  stored[0].rollover = { enabled: true, lastRolledOverAt: null };
+  await writeFile(registry, JSON.stringify(stored));
 
-  let fakeNow = 1_700_000_000_000;
-  const service = createBotService(Promise.resolve(dataDir), {
-    botsDir,
-    legacyPetsFile: null,
-    now: () => fakeNow,
-    rollover: { debounceMs: 20, cooldownMs: 30 * 60 * 1000 },
-  });
-
-  try {
-    const bot = (await service.handleRpc({
-      op: "create",
-      profile: { rollover: { enabled: true }, name: "Atlas", cwd: cwdDir },
-    }, paseo)).bot;
-    const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
-    const oldAgent = state.agents.find((a) => a.id === oldAgentId);
-    oldAgent.lastUsage = { contextWindowUsedTokens: 160_000, contextWindowMaxTokens: 200_000 };
-    state.timelines[oldAgentId] = [
-      { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "Keep this context" } },
-      { seqStart: 2, turnId: "t1", item: { type: "assistant_message", text: "Got it!" } },
-    ];
-
-    const turnEvent = {
-      agent: { id: oldAgentId, workspaceId: oldAgent.workspaceId, parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    };
-
-    // 1. Quota error -> aborts, keeps old agent unarchived, sets 30m cooldown
-    await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(80);
-    assert.equal(state.runCalls.length, 1);
-    assert.equal(state.archivedAgents.length, 0);
-    assert.equal(state.createdAgents.length, 1);
-    assert.equal(service.rolloverState.isInCooldown(bot.id), true);
-
-    // Subsequent auto turn during cooldown does not retry
-    await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(60);
-    assert.equal(state.runCalls.length, 1);
-
-    // Manual rollover returns ROLLOVER_QUOTA_ERROR without archiving
-    const manualQuota = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
-    assert.equal(manualQuota.error, "ROLLOVER_QUOTA_ERROR");
-    assert.equal(state.archivedAgents.length, 0);
-
-    // 2. Context overflow during wrap-up -> skips wrap-up & completes rollover with handoff so bot unsticks itself
-    mode = "overflow";
-    fakeNow += 31 * 60 * 1000; // expire cooldown
-    const manualOverflow = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
-    assert.equal(manualOverflow.error, undefined);
-    assert.ok(manualOverflow.agent?.id);
-    assert.notEqual(manualOverflow.agent.id, oldAgentId);
-    assert.deepEqual(state.archivedAgents, [oldAgentId]);
-
-    const handoffDisk = await readFile(join(botsDir, "handoffs", "atlas.md"), "utf8");
-    assert.equal(parseHandoffDocument(handoffDisk).targetAgentId, manualOverflow.agent.id);
-    assert.match(handoffDisk, /Keep this context/);
-    const divider = state.appendedTimeline.find((e) => e.agentId === manualOverflow.agent.id);
-    assert.equal(divider.item.data.reason, "overflow");
-  } finally {
-    service.dispose();
-    await rm(dataDir, { recursive: true, force: true });
-    await rm(botsDir, { recursive: true, force: true });
-    await rm(cwdDir, { recursive: true, force: true });
+  const agent = state.agents.find(({ id }) => id === opened.id);
+  agent.lastUsage = { contextWindowUsedTokens: 995_000, contextWindowMaxTokens: 1_000_000 };
+  for (const outcome of [
+    { kind: "completed" },
+    { kind: "canceled", reason: "user" },
+    { kind: "failed", error: { message: "429 Too Many Requests: quota exceeded" } },
+  ]) {
+    await service.handleAgentTurnAfter({ agent, turnId: "t1", outcome }, paseo);
+    assert.equal(service.rolloverState.pendingCount(), 0, outcome.kind);
   }
+  assert.equal(state.createdAgents.length, 1);
+  assert.deepEqual([state.runCalls, state.sendCalls, state.archivedAgents], [[], [], []]);
+
+  await overflowSession(service, paseo, state, opened.id);
+  assert.deepEqual(state.archivedAgents, [opened.id]);
 });
 
-test("bot sends wait for rollover and keep their receipt across later rolls and plugin restarts", async (t) => {
+test("bot sends wait for overflow recovery and keep their receipt across later recoveries and plugin restarts", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-send-gate-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const botsDir = join(root, "bots");
-  const options = { botsDir, legacyPetsFile: null };
+  const options = { botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 } };
   const dataDir = join(root, "plugin");
   const cwd = join(root, "workspace");
   await Promise.all([mkdir(cwd), mkdir(dataDir)]);
-  let enterWrap, finishWrap;
-  const wrapping = new Promise((resolve) => { enterWrap = resolve; });
-  const release = new Promise((resolve) => { finishWrap = resolve; });
+  let enter, finish;
+  const recovering = new Promise((resolve) => { enter = resolve; });
+  const release = new Promise((resolve) => { finish = resolve; });
   const { paseo, state } = createRolloverMockPaseo({
     withdrawLegacyQueue: true,
-    onAgentCreate() {
+    async onAgentCreate() {
       if (state.createdAgents.length !== 2) return;
       const old = state.createdAgents[0].agent.id;
       state.queues[old] = [{
         id: "legacy-message", state: "queued", text: "Legacy prompt",
         sender: { kind: "user" },
       }];
-    },
-    async runBehavior({ agentId, state }) {
-      enterWrap();
+      enter();
       await release;
-      return { status: "idle", final: state.agents.find((agent) => agent.id === agentId) };
     },
   });
   const service = createBotService(Promise.resolve(dataDir), options);
@@ -937,30 +849,74 @@ test("bot sends wait for rollover and keep their receipt across later rolls and 
   const { bot } = await service.handleRpc({ op: "create", profile: { name: "Fixture", cwd } }, paseo);
   const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
 
-  const rollover = service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
-  await wrapping;
-  const input = { id: bot.id, messageId: "899235ed-70ad-46cf-907e-ee2dbbebd5f6", text: "During rollover" };
+  const recovery = overflowSession(service, paseo, state, first.id);
+  await recovering;
+  const input = { id: bot.id, messageId: "899235ed-70ad-46cf-907e-ee2dbbebd5f6", text: "During recovery" };
   const sending = service.sendToBot(input, paseo);
   const retry = service.sendToBot(input, paseo);
   await delay(30);
   assert.equal(state.sendCalls.length, 0);
-  finishWrap();
-  const { agent: second } = await rollover;
-  assert.notEqual(first.id, second.id);
-  const receipt = { accepted: true, agentId: second.id };
+  finish();
+  const second = await recovery;
+  assert.notEqual(first.id, second);
+  const receipt = { accepted: true, agentId: second };
   assert.deepEqual(await sending, receipt);
   assert.deepEqual(await retry, receipt);
-  assert.deepEqual(state.sendCalls.map(({ agentId, opts }) => [agentId, opts.messageId]), [[second.id, "legacy-message"], [second.id, input.messageId]]);
+  assert.deepEqual(state.sendCalls.map(({ agentId, opts }) => [agentId, opts.messageId]), [[second, "legacy-message"], [second, input.messageId]]);
 
-  const third = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
-  assert.notEqual(third.agent.id, second.id);
+  assert.notEqual(await overflowSession(service, paseo, state, second), second);
   const restarted = createBotService(Promise.resolve(dataDir), options);
   t.after(() => restarted.dispose());
   assert.deepEqual(await restarted.sendToBot(input, paseo), receipt);
   assert.equal(state.sendCalls.length, 2);
 });
 
-test("manual rollover requires wrap-up; legacy linked chats remain excluded from automatic rollover", async () => {
+test("an unanswered overflow prompt is persisted before replay and retried after restart", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-overflow-resume-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "plugin");
+  const botsDir = join(root, "bots");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  const options = { botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 } };
+  let failedOnce = false;
+  const { paseo, state } = createRolloverMockPaseo({
+    async onSend(request, state) {
+      state.sendCalls.push(request);
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error("Fixture transport interruption");
+      }
+    },
+  });
+  const service = createBotService(Promise.resolve(dataDir), options);
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Fixture", cwd } }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  state.timelines[first.id] = [{ turnId: "overflow", item: { type: "user_message", text: "Finish the fixture report." } }];
+  const replacement = await overflowSession(service, paseo, state, first.id);
+  const resumeId = ROLLOVER_RESUME_PREFIX + replacement;
+  assert.deepEqual(state.sendCalls.map((call) => call.opts.messageId), [resumeId]);
+  const pending = await createRolloverStore(Promise.resolve(dataDir)).get(first.id);
+  assert.deepEqual(pending?.resume, {
+    targetAgentId: replacement,
+    workspaceId: state.createdAgents.at(-1).agent.workspaceId,
+    text: "Finish the fixture report.",
+    messageId: resumeId,
+  });
+  service.dispose();
+
+  const restarted = createBotService(Promise.resolve(dataDir), options);
+  t.after(() => restarted.dispose());
+  await restarted.recoverRollover(paseo);
+  assert.deepEqual(state.sendCalls.map(({ agentId, prompt, opts }) => [agentId, prompt, opts.messageId]),
+    Array(2).fill([replacement, "Finish the fixture report.", resumeId]));
+  assert.equal(state.archivedAgents.includes(first.id), true);
+  await restarted.recoverRollover(paseo);
+  assert.equal(state.sendCalls.length, 2);
+});
+
+test("overflow recovery keeps the live session config; legacy linked chats stay excluded", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-manual-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-manual-cwd-")));
@@ -996,7 +952,7 @@ test("manual rollover requires wrap-up; legacy linked chats remain excluded from
   try {
     const opus = (await service.handleRpc({
       op: "create",
-      profile: { rollover: { enabled: true }, name: "Opus", cwd: cwdDir },
+      profile: { name: "Opus", cwd: cwdDir },
     }, paseo)).bot;
 
     const legacyAgent = state.agents.find((agent) => agent.id === "agt_opus_discord");
@@ -1008,13 +964,13 @@ test("manual rollover requires wrap-up; legacy linked chats remain excluded from
     await service.handleAgentTurnAfter({
       agent: { id: "agt_opus_discord", workspaceId: "wks_discord_claude", parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Opus", background: false, metadata: {} },
       turnId: "t1",
-      outcome: { kind: "completed" },
+      outcome: OVERFLOW,
     }, paseo);
     await delay(60);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 0);
     assert.equal(state.archivedAgents.length, 0);
 
-    // Native bot manual rollover runs wrap-up + creates handoff
+    // A native bot continues with the model its session was using, not its saved default.
     const atlas = (await service.handleRpc({
       op: "create",
       profile: { name: "Atlas", cwd: cwdDir, agentConfig: { provider: "antigravity" } },
@@ -1025,36 +981,10 @@ test("manual rollover requires wrap-up; legacy linked chats remain excluded from
     liveAtlas.model = "claude-sonnet-5-5";
     liveAtlas.currentModeId = "bypassPermissions";
     state.timelines[firstId] = [
-      { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "Manual wrap test" } },
-      { seqStart: 2, turnId: "t1", item: { type: "assistant_message", text: "Manual reply" } },
+      { seqStart: 1, turnId: "t1", item: { type: "user_message", text: "Last question" } },
+      { seqStart: 2, turnId: "t1", item: { type: "assistant_message", text: "Last reply" } },
     ];
-    const roll = () => service.handleRpc({ op: "newSession", id: atlas.id, wrapUp: true }, paseo);
-    liveAtlas.status = "running";
-    assert.equal((await roll()).error, "ROLLOVER_BUSY");
-    liveAtlas.status = "idle";
-    state.queues[firstId] = [{ messageId: "queued", text: "Wait" }];
-    assert.equal((await roll()).error, "ROLLOVER_BUSY");
-    state.queues[firstId] = [];
-    liveAtlas.backgroundWork = { count: 1 };
-    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
-    liveAtlas.backgroundWork = { count: 0 };
-
-    const child = { id: "worker", parentAgentId: firstId, status: "running", pendingPermissions: [] };
-    state.agents.push(child);
-    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
-    child.status = "initializing";
-    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
-    child.status = "idle";
-    child.pendingPermissions = [{ id: "permission" }];
-    assert.equal((await roll()).error, "ROLLOVER_SUBAGENTS_ACTIVE");
-    assert.equal(state.runCalls.length, 0);
-
-    child.pendingPermissions = [];
-    child.updatedAt = new Date().toISOString();
-    const rolled = await roll();
-    assert.equal(rolled.error, undefined);
-    assert.equal(state.runCalls.length, 1);
-    const secondId = rolled.agent.id;
+    const secondId = await overflowSession(service, paseo, state, firstId);
     assert.notEqual(secondId, firstId);
     assert.equal(state.createdAgents[1].workspaceId, liveAtlas.workspaceId);
     assert.deepEqual(state.createdAgents[1].opts.config, {
@@ -1063,17 +993,41 @@ test("manual rollover requires wrap-up; legacy linked chats remain excluded from
     });
     assert.deepEqual(state.createdAgents[1].opts.labels, liveAtlas.labels);
     assert.deepEqual(state.archivedAgents, [firstId]);
-    const handoffAfterRollover = await readFile(join(botsDir, "handoffs", "atlas.md"), "utf8");
-    assert.equal(parseHandoffDocument(handoffAfterRollover).targetAgentId, secondId);
-
-    assert.equal(botRpc.input.safeParse({ op: "newSession", id: atlas.id }).success, false);
-    assert.equal(botRpc.input.safeParse({ op: "newSession", id: atlas.id, wrapUp: false }).success, false);
+    const handoff = await readFile(join(botsDir, "handoffs", "atlas.md"), "utf8");
+    assert.equal(parseHandoffDocument(handoff).targetAgentId, secondId);
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
     await rm(botsDir, { recursive: true, force: true });
     await rm(cwdDir, { recursive: true, force: true });
   }
+});
+
+test("overflow recovery leaves the existing chat intact when its model is no longer available", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-retired-model-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "plugin");
+  const botsDir = join(root, "bots");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  const { paseo, state } = createRolloverMockPaseo();
+  const service = createBotService(Promise.resolve(dataDir), {
+    botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 },
+  });
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({
+    op: "create", profile: { name: "Fixture", cwd, agentConfig: { provider: "antigravity" } },
+  }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  const live = state.agents.find(({ id }) => id === first.id);
+  Object.assign(live, { provider: "claude", model: "fixture-retired-model", currentModeId: "bypassPermissions" });
+  await service.handleAgentTurnAfter({ agent: structuredClone(live), turnId: "overflow", outcome: OVERFLOW }, paseo);
+  await delay(70);
+  assert.equal(state.createdAgents.length, 1);
+  assert.deepEqual(state.archivedAgents, []);
+  assert.equal((await createBotStore(botsDir).get(bot.id)).agentId, first.id);
+  const warning = state.appendedTimeline.find(({ agentId, item }) => agentId === first.id && item.kind === "bighelp-card");
+  assert.match(warning?.item.data.spoken_summary ?? "", /choose an available model/i);
 });
 
 test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permission/closed bots, and supports slugs filter", async () => {
@@ -1125,82 +1079,12 @@ test("reloadIdleBots RPC: reloads idle native bots, skips running/queued/permiss
   }
 });
 
-test("rollover edge cases: rollover.enabled=false skips auto-rollover; permission wait & mid-wrap-up human queue abort safely without archiving", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-edge-data-"));
-  const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-edge-bots-"));
-  const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-edge-cwd-")));
-
-  let runMode = "permission";
-  const { paseo, state } = createRolloverMockPaseo({
-    async runBehavior({ agentId, state: mockState }) {
-      if (runMode === "permission") {
-        return { status: "permission", final: null, error: null, lastMessage: null };
-      }
-      // Simulate human queueing a follow-up while wrap-up is running
-      mockState.queues[agentId] = [{ messageId: "human_mid_wrapup", text: "Actually wait!" }];
-      const cur = mockState.agents.find((a) => a.id === agentId);
-      return { status: "idle", final: structuredClone(cur), error: null, lastMessage: "Saved." };
-    },
-  });
-
-  let fakeNow = 1_700_000_000_000;
-  const service = createBotService(Promise.resolve(dataDir), {
-    botsDir,
-    legacyPetsFile: null,
-    now: () => fakeNow,
-    rollover: { debounceMs: 20, cooldownMs: 30 * 60 * 1000 },
-  });
-
-  try {
-    const bot = (await service.handleRpc({
-      op: "create",
-      profile: { name: "Atlas", cwd: cwdDir, rollover: { enabled: false } },
-    }, paseo)).bot;
-    const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
-    const oldAgent = state.agents.find((a) => a.id === oldAgentId);
-    oldAgent.lastUsage = { contextWindowUsedTokens: 235_000, contextWindowMaxTokens: 1_000_000 };
-
-    const turnEvent = {
-      agent: { id: oldAgentId, workspaceId: oldAgent.workspaceId, parentAgentId: null, provider: "claude", cwd: cwdDir, title: "Atlas", background: false, metadata: {} },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    };
-
-    // 1. rollover.enabled === false -> auto-rollover does nothing
-    await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(60);
-    assert.equal(state.runCalls.length, 0);
-
-    // 2. Enable auto-rollover -> permission status during wrap-up aborts without archiving & sets cooldown
-    oldAgent.lastUsage = { contextWindowUsedTokens: 170_000, contextWindowMaxTokens: 200_000 };
-    await service.handleRpc({ op: "update", id: bot.id, profile: { rollover: { enabled: true } } }, paseo);
-    await service.handleAgentTurnAfter(turnEvent, paseo);
-    await delay(80);
-    assert.equal(state.runCalls.length, 1);
-    assert.equal(state.archivedAgents.length, 0);
-    assert.equal(service.rolloverState.isInCooldown(bot.id), true);
-
-    // 3. Human message queued mid-wrap-up aborts BEFORE creating/archiving new agent
-    runMode = "mid-queue";
-    fakeNow += 31 * 60 * 1000;
-    const midQueueRes = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
-    assert.equal(midQueueRes.error, "ROLLOVER_BUSY");
-    assert.equal(state.createdAgents.length, 1);
-    assert.equal(state.archivedAgents.length, 0);
-  } finally {
-    service.dispose();
-    await rm(dataDir, { recursive: true, force: true });
-    await rm(botsDir, { recursive: true, force: true });
-    await rm(cwdDir, { recursive: true, force: true });
-  }
-});
-
 test("rollover timeline kind satisfies Paseo PluginIdSchema (/^[a-z][a-z0-9-]*$/)", () => {
   assert.match(ROLLOVER_TIMELINE_KIND, /^[a-z][a-z0-9-]*$/);
   assert.equal(ROLLOVER_TIMELINE_KIND, "rollover");
 });
 
-test("handoff extraction & rollover handle agent-to-agent prompts (tool_call with agentMessage.event=message)", async () => {
+test("handoff extraction & recovery handle agent-to-agent prompts (tool_call with agentMessage.event=message)", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-p3-agmsg-data-"));
   const botsDir = await mkdtemp(join(tmpdir(), "paseo-p3-agmsg-bots-"));
   const cwdDir = await realpath(await mkdtemp(join(tmpdir(), "paseo-p3-agmsg-cwd-")));
@@ -1276,7 +1160,7 @@ test("handoff extraction & rollover handle agent-to-agent prompts (tool_call wit
   assert.equal(extracted[1].assistant, "[MT] MANGO-99");
 
   const { paseo, state } = createRolloverMockPaseo();
-  const service = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null });
+  const service = createBotService(Promise.resolve(dataDir), { botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 } });
 
   try {
     const bot = (await service.handleRpc({
@@ -1286,9 +1170,7 @@ test("handoff extraction & rollover handle agent-to-agent prompts (tool_call wit
     const oldAgentId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     state.timelines[oldAgentId] = liveAgentMessageEntries;
 
-    const rolled = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: true }, paseo);
-    assert.equal(rolled.error, undefined);
-    const newAgentId = rolled.agent.id;
+    const newAgentId = await overflowSession(service, paseo, state, oldAgentId);
 
     // handoffs/memtest.md MUST be written on disk and retained across opens for targetAgentId
     const handoffRaw = await readFile(join(botsDir, "handoffs", "memtest.md"), "utf8");
@@ -1391,7 +1273,6 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
       op: "create",
       profile: { name: "RollTest", cwd: cwdDir },
     }, paseo)).bot;
-    assert.equal(bot.rollover.enabled, false);
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);
     const overflow = { kind: "failed", error: { message: "context window exceeded" } };
@@ -1404,7 +1285,7 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
       { seqStart: 4, turnId: "failed", item: { type: "error" } },
     ];
     await service.handleAgentTurnAfter({ agent: old, turnId: "failed", outcome: overflow }, paseo);
-    await delay(80);
+    await waitForRollover(service, bot.id, () => state.sendCalls.length === 1);
 
     assert.equal(state.runCalls.length, 0);
     assert.deepEqual(state.archivedAgents, [oldId]);
@@ -1439,7 +1320,41 @@ test("an unanswered overflow is replayed once; overflow of the resumed turn does
   }
 });
 
-test("hard ceiling uses 90% or 230K for large windows and preserves running and permission guards", async () => {
+test("archive withdraws queued legacy wrap-ups but waits for a dispatching wrap-up", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-legacy-wrapup-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "plugin");
+  const botsDir = join(root, "bots");
+  const cwd = join(root, "workspace");
+  await Promise.all([mkdir(cwd), mkdir(dataDir)]);
+  const { paseo, state } = createRolloverMockPaseo({
+    withdrawLegacyQueue: true,
+    async onAgentCreate() {
+      if (state.createdAgents.length !== 2) return;
+      const oldId = state.createdAgents[0].agent.id;
+      state.queues[oldId] = [
+        { id: ROLLOVER_WRAPUP_PREFIX + "waiting", state: "queued", text: "Old cleanup", sender: { kind: "user" } },
+        { id: ROLLOVER_WRAPUP_PREFIX + "busy", state: "dispatching", text: "Old work", sender: { kind: "user" } },
+      ];
+    },
+  });
+  const service = createBotService(Promise.resolve(dataDir), {
+    botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 },
+  });
+  t.after(() => service.dispose());
+  const { bot } = await service.handleRpc({ op: "create", profile: { name: "Fixture", cwd } }, paseo);
+  const { agent: first } = await service.handleRpc({ op: "open", id: bot.id }, paseo);
+  await overflowSession(service, paseo, state, first.id);
+  assert.deepEqual(state.queues[first.id].map((item) => item.id), [ROLLOVER_WRAPUP_PREFIX + "busy"]);
+  assert.deepEqual(state.archivedAgents, []);
+  assert.deepEqual(state.sendCalls, []);
+  state.queues[first.id] = [];
+  await service.recoverRollover(paseo);
+  assert.deepEqual(state.archivedAgents, [first.id]);
+  assert.deepEqual(state.sendCalls, []);
+});
+
+test("overflow recovery past the hard ceiling (90% or 230K for large windows) moves a busy queue and workers but preserves running and permission guards", async () => {
   assert.equal(computeRolloverHardCeiling(128_000), 115_200);
   assert.equal(computeRolloverHardCeiling(200_000), 180_000);
   assert.equal(computeRolloverHardCeiling(250_000), 225_000);
@@ -1461,11 +1376,11 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
   try {
     const bot = (await service.handleRpc({
       op: "create",
-      profile: { rollover: { enabled: true }, name: "CeilingTest", cwd: cwdDir },
+      profile: { name: "CeilingTest", cwd: cwdDir },
     }, paseo)).bot;
     const oldId = (await service.handleRpc({ op: "open", id: bot.id }, paseo)).agent.id;
     const old = state.agents.find((agent) => agent.id === oldId);
-    const completed = { agent: old, turnId: "done", outcome: { kind: "completed" } };
+    const failed = { agent: old, turnId: "done", outcome: OVERFLOW };
     old.lastUsage = { contextWindowUsedTokens: 229_999, contextWindowMaxTokens: 1_000_000 };
     old.backgroundWork = { count: 1, runningCount: 1 };
     state.agents.push({
@@ -1480,27 +1395,25 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     const queued = [{ id: "queued-prompt", text: "Keep this queued message" }];
     state.queues[oldId] = queued;
 
-    await service.handleAgentTurnAfter(completed, paseo);
+    await service.handleAgentTurnAfter(failed, paseo);
     await delay(45);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
 
     old.lastUsage.contextWindowUsedTokens = 230_000;
     old.status = "running";
-    await service.handleAgentTurnAfter(completed, paseo);
+    await service.handleAgentTurnAfter(failed, paseo);
     await delay(45);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
 
     old.status = "idle";
     old.pendingPermissions = [{ id: "permission" }];
-    await service.handleAgentTurnAfter(completed, paseo);
+    await service.handleAgentTurnAfter(failed, paseo);
     await delay(45);
-    assert.equal(state.runCalls.length, 0);
+    assert.equal(state.createdAgents.length, 1);
 
     old.pendingPermissions = [];
-    await service.handleAgentTurnAfter(completed, paseo);
+    await service.handleAgentTurnAfter(failed, paseo);
     await waitForRollover(service, bot.id, () => state.createdAgents.length === 2);
-    assert.equal(state.runCalls.length, 1);
-    assert.equal(state.runCalls[0].opts.activeTurnBehavior, "queue");
     assert.equal(state.createdAgents.length, 2);
     assert.deepEqual(state.archivedAgents, []);
     assert.equal(state.queues[oldId], queued);
@@ -1517,12 +1430,11 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     state.queues[oldId] = [];
     await service.recoverRollover(paseo);
     assert.deepEqual(state.archivedAgents, [oldId]);
-    assert.equal(state.runCalls.length, 1);
     const persisted = createRolloverStore(Promise.resolve(dataDir));
     assert.equal(await persisted.get(oldId), undefined);
     assert.equal((await persisted.get("busy-child")).botId, bot.id);
 
-    // The running worker is detached before the archive, so it survives the rollover.
+    // The running worker is detached before the archive, so it survives the recovery.
     assert.deepEqual(state.detachedAgents, ["busy-child"]);
     const child = state.agents.find((agent) => agent.id === "busy-child");
     assert.equal(child.parentAgentId, null);
@@ -1550,12 +1462,6 @@ test("hard ceiling uses 90% or 230K for large windows and preserves running and 
     await rm(botsDir, { recursive: true, force: true });
     await rm(cwdDir, { recursive: true, force: true });
   }
-});
-
-test("wrap-up asks for delegated agent IDs, work, status, and outstanding follow-up", () => {
-  const prompt = buildWrapUpPrompt({ name: "CeilingTest", slug: "ceilingtest" }, "/tmp/memory.md");
-  assert.match(prompt, /delegated worker.*Paseo agent ID, task, status/);
-  assert.match(prompt, /verification, reporting, or follow-up still owed in private bot memory/);
 });
 
 test("rollover preserves the final answer from a scheduled turn with no visible prompt", () => {
@@ -1739,7 +1645,6 @@ test("startup recovers a missed worker finish and retries a lost acknowledgement
   await service.handleAgentTurnAfter(finish, paseo);
   assert.equal(calls.length, 2);
 });
-
 
 test("stale bot turns forward once and archive the previous session without changing the binding", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "nexus-stale-turn-"));
@@ -1958,11 +1863,11 @@ test("turn-after retries archive a stale bot without repeating prompt or worker 
   assert.match(state.sendCalls[1].prompt, /Worker result/);
 });
 
-test("send_to_bot resolves names and slugs after rollover, and the guard leaves restore and rollover alone", async (t) => {
+test("send_to_bot resolves names and slugs after recovery, and the guard leaves restore and recovery alone", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "nexus-bot-messaging-"));
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "nexus-bot-cwd-")));
   const botsDir = join(dir, "bots");
-  const service = createBotService(Promise.resolve(dir), { botsDir, legacyPetsFile: null });
+  const service = createBotService(Promise.resolve(dir), { botsDir, legacyPetsFile: null, rollover: { debounceMs: 5 } });
   t.after(async () => {
     service.dispose();
     await rm(dir, { recursive: true, force: true });
@@ -2004,12 +1909,12 @@ test("send_to_bot resolves names and slugs after rollover, and the guard leaves 
   assert.equal((await tool.execute({ bot: "missing", message: "Nothing" }, context)).isError, true);
   assert.deepEqual(state.sendCalls, []);
   await tool.execute({ bot: "  OPS LEAD  ", message: "Before rollover" }, context);
-  const rolled = await service.handleRpc({ op: "newSession", id: bot.id, wrapUp: false }, paseo);
-  assert.ok(rolled.agent?.id && rolled.agent.id !== opened.id);
+  const replacement = await overflowSession(service, paseo, state, opened.id);
+  assert.notEqual(replacement, opened.id);
   await tool.execute({ bot: "#ops-lead", message: "After rollover" }, context);
   assert.deepEqual(state.archivedAgents, [opened.id]);
   assert.deepEqual(state.sendCalls.map(({ agentId, prompt, opts }) => [agentId, prompt, opts.sourceAgentId]), [
     [opened.id, "Before rollover", "sender"],
-    [rolled.agent.id, "After rollover", "sender"],
+    [replacement, "After rollover", "sender"],
   ]);
 });

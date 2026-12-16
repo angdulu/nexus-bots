@@ -374,6 +374,16 @@ test("Gemini compacts once per crossing even with concurrent hooks, stale usage 
   assert.notEqual(sent[0].opts.messageId, sent[1].opts.messageId);
 });
 
+test("Gemini compacts a bot whose stored settings still enable the removed rollover", async t => {
+  const { finish, sent, botsDir } = await geminiFixture(t);
+  const file = join(botsDir, "bots.json");
+  const stored = JSON.parse(await readFile(file, "utf8"));
+  for (const bot of stored) bot.rollover = { enabled: true, lastRolledOverAt: null };
+  await writeFile(file, JSON.stringify(stored));
+  await finish();
+  assert.deepEqual(sent.map(({ text }) => text), ["/compact"]);
+});
+
 test("Gemini skips busy, held, pending, disabled, non-Gemini and manual compact turns", async t => {
   const { finish, main, control, sent } = await geminiFixture(t);
   await finish(main, "canceled");

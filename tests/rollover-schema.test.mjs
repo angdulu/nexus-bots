@@ -23,3 +23,15 @@ test("rollover card accepts a handoff turn without a user prompt", () => {
     false,
   );
 });
+
+test("cards written by the removed rollover kinds still parse", () => {
+  for (const reason of ["threshold", "manual", "overflow", "closed"]) {
+    const parsed = rolloverTimelineDataSchema.safeParse({
+      direction: "continued", botId: "bot", botName: "Opus", reason,
+      previousAgentId: "old", nextAgentId: "new", hostId: "host", handoffTurns: 2,
+      usageUsedTokens: 205_000, usageMaxTokens: 1_000_000,
+      rolledOverAt: "2026-12-07T18:00:00.000Z", wrapUpSummary: "Saved.",
+    });
+    assert.equal(parsed.success, true, reason);
+  }
+});

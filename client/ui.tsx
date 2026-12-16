@@ -1,7 +1,7 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { ActivityIndicator, Image, Pressable, Text, View, type PressableStateCallbackType, type TextInputProps } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { ActivityIndicator, Image, Pressable, Text, View, type PressableStateCallbackType } from "react-native";
 import type { Bot } from "../shared/bots";
 import { avatarSvg } from "./avatar-svg";
 
@@ -117,42 +117,6 @@ export function StatusBanner({ theme, text }: { theme: Theme; text?: string }) {
   return (
     <View style={{ padding: 12, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface1 }}>
       <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{text}</Label>
-    </View>
-  );
-}
-
-/** Paseo's form label (components/ui/form-field.tsx): 14 regular, muted. Sits 8 above its control. */
-export function FormLabel({ theme, children }: { theme: Theme; children: ReactNode }) {
-  return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14, fontWeight: "400" }}>{children}</Text>;
-}
-
-export function Field({ theme, label, error, ...props }: TextInputProps & { theme: Theme; label: string; error?: string }) {
-  const [focused, setFocused] = useState(false);
-  return (
-    <View style={{ gap: 8 }}>
-      <FormLabel theme={theme}>{label}</FormLabel>
-      <TextInput
-        {...props}
-        placeholderTextColor={theme.colors.foregroundMuted}
-        onFocus={(event) => { setFocused(true); props.onFocus?.(event); }}
-        onBlur={(event) => { setFocused(false); props.onBlur?.(event); }}
-        style={{
-          minHeight: 32,
-          paddingHorizontal: 12,
-          paddingVertical: 5,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: error ? theme.colors.statusDanger : focused ? theme.colors.accent : theme.colors.border,
-          backgroundColor: theme.colors.surface2,
-          color: theme.colors.foreground,
-          fontSize: 14,
-          lineHeight: 20,
-          // Focus shows on the border; drop the browser's focus rectangle on web.
-          outlineWidth: 0,
-          outlineColor: "transparent",
-        }}
-      />
-      {error && <Label theme={theme} size="caption" color={theme.colors.statusDanger}>{error}</Label>}
     </View>
   );
 }
