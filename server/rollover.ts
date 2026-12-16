@@ -27,6 +27,7 @@ import {
   isSecondaryAgent,
   isOwnedNativeAgent,
   openOrCreateNativeAgent,
+  readGroupId,
   type NativeWorkspaceMode,
   type PaseoClient,
 } from "./native-bots.ts";
@@ -203,6 +204,8 @@ export function createRolloverController(deps: {
   options?: RolloverControllerOptions;
   /** Bot that owns a ready personal chat; group members have none. */
   readyChatOwner?: (agentId: string) => Promise<string | undefined>;
+  /** Ready group member ownership, excluding an active group prompt. */
+  readyGroupOwner?: (agentId: string) => Promise<{ botId: string; groupId: string } | undefined>;
   /** Durable personal chat or group member lookup; such agents are never redirected or archived as stale. */
   isChatAgent?: (agentId: string) => Promise<boolean>;
 }) {
@@ -866,18 +869,25 @@ export function createRolloverController(deps: {
         turnId.includes(COMPACT_MESSAGE_PREFIX)) return;
     const store = await deps.storeReady;
     const primary = await store.findByAgentId(agent.id);
-    const botId = primary?.id ?? await deps.readyChatOwner?.(agent.id);
+    const personalOwner = primary ? undefined : await deps.readyChatOwner?.(agent.id);
+    const groupOwner = primary || personalOwner ? undefined : await deps.readyGroupOwner?.(agent.id);
+    const botId = primary?.id ?? personalOwner ?? groupOwner?.botId;
     if (!botId) return;
+    async function isReadyGroupOwner() {
+      const current = await deps.readyGroupOwner?.(agent.id);
+      return Boolean(groupOwner && current?.botId === botId && current?.groupId === groupOwner.groupId);
+    }
     await serializeBot(botId, async () => {
       if (rollingOver.has(botId) || await recovery.get(agent.id)) return;
       const bot = await store.get(botId);
-      if (primary ? bot.agentId !== agent.id :
-          await deps.readyChatOwner?.(agent.id) !== botId) return;
+      if (primary ? bot.agentId !== agent.id : groupOwner
+        ? !await isReadyGroupOwner() : await deps.readyChatOwner?.(agent.id) !== botId) return;
       const ref = paseo.agents.ref(agent.id);
       const snap = (await ref.refresh())?.agent;
       if (!snap || snap.id !== agent.id || snap.provider !== "antigravity" ||
           !/^gemini-/i.test(snap.model ?? "") || !isOwnedNativeAgent(snap, bot) ||
-          isSecondaryAgent(snap) !== (primary == null) || snap.archivedAt || snap.background ||
+          isSecondaryAgent(snap) !== (primary == null) ||
+          readGroupId(snap) !== (groupOwner?.groupId ?? null) || snap.archivedAt || snap.background ||
           readParentAgentId(snap) || snap.labels?.["nexus-job"] || snap.labels?.["paseo.schedule-id"] ||
           snap.status !== "idle" || snap.activeTurn || isBusy(snap)) return;
       const used = snap.lastUsage?.contextWindowUsedTokens;
@@ -891,20 +901,20 @@ export function createRolloverController(deps: {
         if (error.code !== "ENOENT") throw error;
         return null;
       });
-      if (used < 200_000) {
-        if (state?.latched) await writeJsonAtomic(file, { ...state, latched: false });
-        return;
-      }
-      if (state?.latched || state?.turnId === turnId) return;
+      if (used < 200_000 ? !state?.latched : state?.latched || state?.turnId === turnId) return;
       const page = await ref.timeline.refetch({ direction: "tail", limit: 24, wholeTurns: true });
       const prompt = page?.entries.findLast(({ item }) => item.type === "user_message" ||
         (item.type === "tool_call" && item.agentMessage?.event === "message"));
       if (!prompt || prompt.turnId !== turnId) return;
-      if (prompt.item.type === "user_message" &&
-          (/^\/compact(?:\s|$)/i.test(prompt.item.text.trim()) ||
-           hasMessageIdPrefix(prompt.item, COMPACT_MESSAGE_PREFIX))) return;
+      if (page?.entries.some(({ item, turnId: id }) => id === turnId && item.type === "user_message" &&
+          hasMessageIdPrefix(item, COMPACT_MESSAGE_PREFIX))) return;
+      if (prompt.item.type === "user_message" && /^\/compact(?:\s|$)/i.test(prompt.item.text.trim())) return;
+      if (used < 200_000) {
+        await writeJsonAtomic(file, { ...state, latched: false });
+        return;
+      }
       const queue = await inspectQueue(ref);
-      if (queue.status !== "ok" || queue.held || queue.items.length) return;
+      if (queue.status !== "ok" || queue.held || queue.items.length || (groupOwner && !await isReadyGroupOwner())) return;
       const messageId = COMPACT_MESSAGE_PREFIX + createHash("sha256").update(JSON.stringify([agent.id, turnId])).digest("hex");
       await mkdir(dir, { recursive: true, mode: 0o700 });
       await writeJsonAtomic(file, { latched: true, turnId });

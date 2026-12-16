@@ -307,6 +307,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       const chat = await chatStore.findByAgentId(agentId);
       return chat?.state === "ready" && !chat.archivedAt ? chat.botId : undefined;
     },
+    readyGroupOwner: (agentId) => groupStore.findReadyMemberByAgentId(agentId),
     isChatAgent: async (agentId) =>
       Boolean(await chatStore.findByAgentId(agentId)) || Boolean(await groupStore.findMemberByAgentId(agentId)),
     options: {
@@ -797,6 +798,12 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     }
   }
 
+  async function compactGeminiAfterTurnSafely(event: PluginHookEvents["agent.turn.after"], paseo: Paseo) {
+    await rollover.compactGeminiAfterTurn(event, paseo).catch(error => {
+      console.error("Gemini auto-compact:", error instanceof Error ? error.message : error);
+    });
+  }
+
   async function handleAgentTurnAfter(
     event: PluginHookEvents["agent.turn.after"],
     paseo: Paseo,
@@ -840,6 +847,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         }
       }
       if (await groups.handleAgentTurnAfter(event, paseo, notifications)) {
+        await compactGeminiAfterTurnSafely(event, paseo);
         return;
       }
       if (event?.outcome?.kind === "completed" && agent?.id && !agent.background &&
@@ -891,9 +899,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
       console.error("Bots memory check:", error instanceof Error ? error.message : error);
     }
     await rollover.handleAgentTurnAfter(event, paseo);
-    await rollover.compactGeminiAfterTurn(event, paseo).catch(error => {
-      console.error("Gemini auto-compact:", error instanceof Error ? error.message : error);
-    });
+    await compactGeminiAfterTurnSafely(event, paseo);
   }
 
   return {

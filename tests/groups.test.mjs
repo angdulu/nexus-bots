@@ -1161,6 +1161,31 @@ test("a completed worker turn is recorded only once across plugin restart", asyn
   assert.equal(notificationsSent.length, 1);
 });
 
+test("a Gemini group member compacts after its reply without publishing maintenance output", async (t) => {
+  const { mock, mAtlas, agent, service, read, rows, prompt, says, promptId, notifications, notificationsSent } =
+    await inFlightGroup(t);
+  Object.assign(agent, {
+    provider: "antigravity", model: "gemini-4-fixture", status: "idle",
+    lastUsage: { contextWindowUsedTokens: 200_000 },
+  });
+  const finish = (turnId) => service.handleAgentTurnAfter({
+    agent: { ...agent }, turnId, outcome: { kind: "completed" },
+  }, mock.paseo, notifications);
+  rows("group-reply", prompt(promptId), says("The fixture report is ready."));
+  await finish("group-reply");
+  const maintenance = mock.state.sent.filter((send) => send.text === "/compact");
+  assert.equal(maintenance.length, 1);
+  assert.equal(maintenance[0].agentId, mAtlas.agentId);
+  assert.equal(maintenance[0].opts.activeTurnBehavior, "queue");
+  // Some hosts use an opaque turn ID; the timeline message ID must still keep this out of the group.
+  rows("opaque-maintenance", prompt(maintenance[0].opts.messageId, "/compact"), says("Maintenance complete."));
+  await finish("opaque-maintenance");
+  await finish("group-reply");
+  assert.deepEqual((await read()).replies, [["The fixture report is ready.", false]]);
+  assert.equal(notificationsSent.length, 1);
+  assert.equal(mock.state.sent.filter((send) => send.text === "/compact").length, 1);
+});
+
 // ---------- Model defaults ----------
 
 test("group members start with the profile model and keep it when the profile changes", async (t) => {

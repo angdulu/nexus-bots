@@ -164,6 +164,18 @@ export function createGroupStore(dataPath: Promise<string>) {
       return found ? { ...found } : undefined;
     },
 
+    /** Only a ready, active member with no pending group prompt can run maintenance. */
+    findReadyMemberByAgentId: async (agentId: string): Promise<GroupAgentIndexEntry | undefined> => {
+      const map = await ensureLoaded();
+      const member = agentIndex?.get(agentId);
+      if (!member || member.removedAt !== null) return undefined;
+      const record = map.get(member.groupId);
+      if (!record || record.state !== "ready" || record.group.archivedAt !== null || record.inFlight[member.memberId]) {
+        return undefined;
+      }
+      return { ...member };
+    },
+
     save: writeRecord,
   };
 }

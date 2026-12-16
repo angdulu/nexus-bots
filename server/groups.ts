@@ -48,7 +48,7 @@ import {
   type NativeWorkspaceMode,
   type PaseoClient,
 } from "./native-bots.ts";
-import { restoreArchivedAgent, sendGroupMemberPrompt } from "./rollover.ts";
+import { COMPACT_MESSAGE_PREFIX, restoreArchivedAgent, sendGroupMemberPrompt } from "./rollover.ts";
 import type { StoredBot } from "./store.ts";
 
 export const GROUP_UNSEEN_MAX_MESSAGES = 20;
@@ -1453,13 +1453,17 @@ export function createGroupController(deps: {
     const turn = turns?.find((item) => item.turnId === event.turnId);
     const promptIds = turn?.promptIds ?? [];
     const isGroupTurn = promptIds.some((id) => id.startsWith(GROUP_PROMPT_ID_PREFIX));
+    const isMaintenanceTurn = promptIds.some((id) => id.startsWith(COMPACT_MESSAGE_PREFIX));
+    if (isMaintenanceTurn && !isGroupTurn) return true;
     const unverifiedResume = Boolean(turn && !isGroupTurn && turn.promptTexts.length === 1 &&
       isUnverifiedResumePrompt(turn, await resumePromptOf(paseo)));
-    const outcome: TurnOutcome = event.outcome.kind === "failed"
-      ? { kind: "failed", reason: event.outcome.error?.message || "FAILED" }
-      : event.outcome.kind === "canceled"
-        ? { kind: "canceled", reason: event.outcome.reason || "canceled" }
-        : { kind: "completed", text: groupReplyText(turn ? [turn] : []) };
+    const outcome: TurnOutcome = isMaintenanceTurn
+      ? { kind: "failed", reason: "GROUP_COMPLETION_UNCONFIRMED" }
+      : event.outcome.kind === "failed"
+        ? { kind: "failed", reason: event.outcome.error?.message || "FAILED" }
+        : event.outcome.kind === "canceled"
+          ? { kind: "canceled", reason: event.outcome.reason || "canceled" }
+          : { kind: "completed", text: groupReplyText(turn ? [turn] : []) };
     // A closing agent also cancels its turn, and Paseo resumes that turn after a daemon restart.
     const mayResume = outcome.kind === "canceled" && isGroupTurn &&
       (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent?.status === "closed";
@@ -1581,6 +1585,9 @@ export function createGroupController(deps: {
     if (!isTurnStampedComplete(chain.at(-1)) && deps.now() - quiet.since < RECONCILE_GRACE_MS) return null;
 
     if (chain.length) {
+      if (chain.some((turn) => turn.promptIds.some((id) => id.startsWith(COMPACT_MESSAGE_PREFIX)))) {
+        return { kind: "failed", reason: "GROUP_COMPLETION_UNCONFIRMED" };
+      }
       if (!isTurnStampedComplete(chain.at(-1))) {
         if (inFlight.cancelReason) return { kind: "canceled", reason: inFlight.cancelReason };
         if (chain.at(-1) !== turns.at(-1)) return { kind: "failed", reason: "GROUP_COMPLETION_UNCONFIRMED" };
