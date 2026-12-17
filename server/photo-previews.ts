@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { mkdir, open, readFile, realpath } from "node:fs/promises";
+import { assistantOutputKey, privateOutputDirectory, type AssistantPhotoCoordinate } from "./assistant-output.ts";
 import { basename, extname, join } from "node:path";
 import {
   photoPreviewSchema, type PhotoOriginal, type PhotoPreview, type PhotoUpload, type SendToBotInput,
@@ -31,11 +32,12 @@ async function uploadedBytes(root: string, file: PhotoUpload) {
   return boundedFile(path, file.size);
 }
 
-async function boundedFile(path: string, size?: number) {
+async function boundedFile(path: string, size?: number, privateOutput = false) {
   if (await realpath(path) !== path) return null;
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
+    if (privateOutput && (info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0)) return null;
     if (!info.isFile() || (size !== undefined && info.size !== size) || info.size > MAX_SOURCE_BYTES) return null;
     const bytes = Buffer.alloc(info.size);
     return (await handle.read(bytes, 0, bytes.length, 0)).bytesRead === bytes.length ? bytes : null;
@@ -110,6 +112,33 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
   }
 
   return {
+    // A trusted producer publishes final bytes into this private, flat directory.
+    // A shared /mnt/data basename, assistant text by itself, or a client-supplied path
+    // is never a byte source. The key binds the bytes to one agent, epoch and fragment.
+    async assistantOutput(coordinate: AssistantPhotoCoordinate, original?: string) {
+      const { name } = coordinate;
+      const dir = await privateOutputDirectory(await dataPath);
+      const unavailable = { error: "PHOTO_UNAVAILABLE" };
+      if (!dir) return unavailable;
+      const key = assistantOutputKey(coordinate);
+      const seal = await boundedFile(join(dir, key + ".sha256"), 64, true).catch(() => null);
+      if (!seal) return unavailable;
+      const bytes = await boundedFile(join(dir, key), undefined, true).catch(() => null);
+      if (!bytes?.length) return unavailable;
+      const mimeType = rasterType(bytes);
+      const suffix = extname(name).slice(1);
+      if (!mimeType || mimeType !== "image/" + (suffix === "jpg" ? "jpeg" : suffix)) return unavailable;
+      const id = createHash("sha256").update(bytes).digest("hex");
+      if (seal.toString("ascii") !== id || (original && original !== id)) return unavailable;
+      const sharp = await imageProcessor();
+      const meta = await sharp(bytes, { limitInputPixels: 16_000_000 }).metadata();
+      if (!meta.width || !meta.height || meta.width * meta.height * (meta.pages ?? 1) > 16_000_000) return unavailable;
+      // Fully decode through the bounded thumbnail path before serving the original too.
+      const preview = await thumbnail(id, name, bytes);
+      if (!preview) return unavailable;
+      return original ? { photo: { id, fileName: name, mimeType, data: bytes.toString("base64") } } : { preview };
+    },
+
     // The send gate serializes updates for the same bot. Preview failures never change delivery.
     async remember(input: SendToBotInput) {
       const uploaded = (input.attachments ?? []).filter((file) => file.role === "image");

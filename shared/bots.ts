@@ -324,6 +324,17 @@ export const photoOriginalSchema = z.object({
 });
 export type PhotoOriginal = z.infer<typeof photoOriginalSchema>;
 
+// A coordinate, not a path. Never accept a client-selected file name or URL.
+export const assistantImageRpc = defineRpc({
+  name: "assistant-image",
+  input: z.object({
+    id: botId, chatId: chatIdSchema.optional(), agentId: shortId, epoch: shortId,
+    seq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1),
+    original: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  }).strict(),
+  output: z.object({ preview: photoPreviewSchema.optional(), photo: photoOriginalSchema.optional(), error: z.string().optional() }),
+});
+
 export const photoOriginalRpc = defineRpc({
   name: "photo-original",
   input: z.object({

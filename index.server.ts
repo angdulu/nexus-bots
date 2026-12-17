@@ -26,10 +26,14 @@ import { createBotMemoryTool, createBotMemoryWatch } from "./server/bot-memory.t
 import {
   archiveNativeBotResources,
   createSpaceRefreshAgent,
+  isOwnedNativeAgent,
+  readChatId,
+  readGroupId,
   validateWorkingDirectory,
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
 import { createPhotoPreviewStore } from "./server/photo-previews.ts";
+import { assistantOutputName } from "./server/assistant-output.ts";
 import { photoBelongs, type ScopedTimelineEntry } from "./server/photo-scope.ts";
 import { createFeedPostTool } from "./server/feed-posts.ts";
 import { withLocalDaemon, withLocalPaseo } from "./server/rollover-startup.ts";
@@ -63,6 +67,7 @@ import {
   sendToBotRpc,
   botQueueRpc,
   photoOriginalRpc,
+  assistantImageRpc,
   photoPreviewsRpc,
   type SendToBotInput,
   pushBody,
@@ -183,6 +188,8 @@ export type BotServiceOptions = {
   todoWatchPollMs?: number;
   photoUploadsDir?: string;
   photoAttachmentsDir?: string;
+  /** Only enable after a trusted producer has a private output boundary. */
+  trustedAssistantOutputs?: boolean;
   /** Routes unaddressed group messages; defaults to isolated local Claude Haiku CLI. */
   groupRouter?: GroupRouter;
   /** Best-effort cancel for active group member turns on stop/archive/remove. */
@@ -1096,6 +1103,38 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         return { error: errorCode(error) };
       }
     },
+    async handleAssistantImage(input: typeof assistantImageRpc.input._output, paseo: Paseo) {
+      const unavailable = { error: "PHOTO_UNAVAILABLE" };
+      if (options?.trustedAssistantOutputs !== true) return unavailable;
+      try {
+        const { id, chatId, agentId, epoch, seq, original } = assistantImageRpc.input.parse(input);
+        const currentAgent = async () => {
+          const bot = await (await storeReady).get(id);
+          if (!bot || bot.id !== id) return null;
+          if (!chatId) return bot.agentId;
+          const agent = await chats.chatAgentId(id, chatId);
+          return agent && agent !== bot.agentId ? agent : null;
+        };
+        if (await currentAgent() !== agentId) return unavailable;
+        // A bounded indexed read works even when this entry is older than the 200-row tail.
+        const ref = paseo.agents.ref(agentId);
+        const snap = (await ref.refresh())?.agent;
+        if (!snap || snap.id !== agentId || snap.archivedAt || snap.background || readParentAgentId(snap) !== null ||
+            !isOwnedNativeAgent(snap, { id }) || readGroupId(snap) !== null || readChatId(snap) !== (chatId ?? null)) return unavailable;
+        const page = await ref.timeline.refetch({
+          direction: "before", cursor: { epoch, seq: seq + 1 }, limit: 1,
+        });
+        if (page.agentId !== agentId || page.epoch !== epoch || page.reset || page.staleCursor || page.gap ||
+            page.entries.length !== 1) return unavailable;
+        const [row] = page.entries;
+        if (row.seqStart !== seq || row.seqEnd !== seq || row.item.type !== "assistant_message") return unavailable;
+        const name = assistantOutputName(row.item.text);
+        if (!name) return unavailable;
+        const result = await photoPreviews.assistantOutput({ botId: id, chatId, agentId, epoch, seq, name }, original);
+        return await currentAgent() === agentId ? result : unavailable;
+      } catch { return unavailable; }
+    },
+
     async handlePhotoPreviews({ id, messageId, attachmentId, uploads, files }: typeof photoPreviewsRpc.input._output) {
       try {
         return { photos: await photoPreviews.read(id, messageId, attachmentId, uploads, files) };
@@ -1258,6 +1297,7 @@ export default function contribute(server: PluginServerContext) {
     legacyPetsFile: join(root, "pets.json"),
     photoUploadsDir: join(home, "uploads"),
     photoAttachmentsDir: join(home, "paseo-attachments"),
+    trustedAssistantOutputs: process.env.NEXUS_TRUSTED_ASSISTANT_OUTPUTS === "1",
     cancelAgent: (agentId) => withLocalDaemon(home, "nexus-bots-group-stop", (client) => client.cancelAgent(agentId)),
   });
 
@@ -1279,6 +1319,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sendToBotRpc, (input, { paseo }) => service.sendToBot(input, paseo));
   server.handle(botQueueRpc, (input, { paseo }) => service.handleBotQueue(input, paseo));
   server.handle(photoPreviewsRpc, (input) => service.handlePhotoPreviews(input));
+  server.handle(assistantImageRpc, (input, { paseo }) => service.handleAssistantImage(input, paseo));
   server.handle(photoOriginalRpc, (input, { paseo }) => service.handlePhotoOriginal(input, paseo));
   server.handle(coreFilesRpc, (input) => service.handleCoreFiles(input));
   server.handle(briefingsRpc, (input) => service.handleBriefings(input));
