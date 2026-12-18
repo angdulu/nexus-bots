@@ -139,7 +139,9 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
       if (original && original !== id) return unavailable;
       const name = "Tool image " + (index + 1) + "." + (mimeType === "image/jpeg" ? "jpg" : mimeType.slice(6));
       const metadata = await (await imageProcessor())(bytes, {limitInputPixels:16_000_000}).metadata();
-      if (!metadata.width || !metadata.height || metadata.width * metadata.height * (metadata.pages ?? 1) > 16_000_000) return unavailable;
+      // Match the iOS original viewer: do not expose a tile the viewer must refuse to open.
+      if (!metadata.width || !metadata.height || (metadata.pages ?? 1) !== 1 ||
+          Math.max(metadata.width, metadata.height) > 4096 || metadata.width * metadata.height > 12_000_000) return unavailable;
       const preview = await thumbnail(id, name, bytes);
       if (!preview) return unavailable;
       return original ? {photo:{id,fileName:name,mimeType,data:block.data}} : {preview};

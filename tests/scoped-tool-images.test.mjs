@@ -71,3 +71,11 @@ test("typed result image block preserves exact call, index, digest and bytes",as
     assert.deepEqual(await f.read({...q,materialized:digest(bytes)+".png"}),denied);
   }
 });
+
+test("do not return a preview when original dimensions exceed the iOS viewer limit",async t=>{
+  const f=await fixture(t);
+  const data=(await sharp({create:{width:4097,height:10,channels:3,background:"purple"}}).png().toBuffer()).toString("base64");
+  f.row.item={type:"tool_call",name:"fixture",callId:"fixture",status:"completed",
+    detail:{type:"unknown",output:{content:[{type:"image",mimeType:"image/png",data}]}}};
+  assert.deepEqual(await f.read({toolBlock:0,toolCallId:"fixture"}),denied);
+});
