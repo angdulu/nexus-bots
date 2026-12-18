@@ -31,7 +31,7 @@ async function setup(t) {
     return service;
   }
   const service = start();
-  const state = { text:"", type:"assistant_message", seq:main.seq, owner:id, parent:null };
+  const state = { text:"", type:"assistant_message", seq:main.seq, seqEnd:main.seq, owner:id, parent:null };
   const agent = target => ({ id:target, background:false, parentAgentId:state.parent, metadata:{
     "paseo-pets.pet-id":state.owner, ...(target === extra.agentId ? { "nexus-bots.chat-id":chatId } : {}),
   } });
@@ -39,7 +39,7 @@ async function setup(t) {
     async refresh() { return { agent:agent(target) }; },
     timeline:{ async refetch({ cursor }) {
       assert.equal(cursor.seq, main.seq+1);
-      return { agentId:target, epoch, entries:[{ seqStart:state.seq, seqEnd:state.seq, item:{ type:state.type, text:state.text } }] };
+      return { agentId:target, epoch, entries:[{ seqStart:state.seq, seqEnd:state.seqEnd ?? state.seq, item:{ type:state.type, text:state.text } }] };
     } },
   }; } } };
   const open = async s => (await s.handleAgentOpenBefore({
@@ -155,4 +155,21 @@ test("a replacement after opening the file invalidates the read even for identic
   });
   assert.deepEqual(await read(), denied);
   assert.equal(swapped, true);
+});
+
+test("coalesced assistant row with leading separator serves preview, original and blocks cross-chat", async t => {
+  const { state, issue, read, start, png } = await setup(t);
+  const text = send((await issue()).text, png);
+  state.seqEnd = main.seq + 16;
+  state.text = `\n\n---\n\n${text}`;
+  const { preview } = await read();
+  assert.equal(preview.id, createHash("sha256").update(png).digest("hex"));
+  assert.deepEqual(Buffer.from((await read({ ...main, original: preview.id }, start())).photo.data, "base64"), png);
+  assert.deepEqual(await read(extra), denied);
+  assert.deepEqual(await read({ ...extra, original: preview.id }), denied);
+  state.text = `\n\n---\n\n${text} caption`;
+  assert.deepEqual(await read(), denied);
+  state.text = `\n\n---\n\n${text}`;
+  state.seq = main.seq - 1;
+  assert.deepEqual(await read(), denied);
 });

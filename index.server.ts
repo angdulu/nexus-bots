@@ -1144,7 +1144,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
         if (page.agentId !== agentId || page.epoch !== epoch || page.reset || page.staleCursor || page.gap ||
             page.entries.length !== 1) return unavailable;
         const [row] = page.entries;
-        if (row.seqStart !== seq || row.seqEnd !== seq || row.item.type !== "assistant_message") return unavailable;
+        if (row.seqStart !== seq || row.seqEnd < seq || row.item.type !== "assistant_message") return unavailable;
         const exported = options?.imageExports && imageExport(row.item.text);
         if (exported) {
           const authorized = async () => {

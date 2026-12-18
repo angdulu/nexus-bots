@@ -29,7 +29,7 @@ export async function createImageFixture() {
       if(command.isError) throw Error(command.text);
       const text=execFileSync("/bin/sh",["-c",command.text],{input:bytes,encoding:"utf8"}).trim();
       console.log("Fixture sender exported",seq,names[index]);
-      return text;
+      return index === 1 ? `\n\n---\n\n${text}` : text;
     },
     async invoke(input,history) {
       const result=await service.handleAssistantImage(input,{agents:{ref(target){return {

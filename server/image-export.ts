@@ -11,7 +11,8 @@ const input = z.object({ name: z.string().regex(namePattern) }).strict();
 
 export function imageExport(text: string) {
   if (text.length > 512) return null;
-  const match = /^!\[Image\]\(nexus-export:\/\/([a-f0-9]{32})\/([a-f0-9]{64})\/([^/()]+)\)$/.exec(text.trim());
+  const stripped = text.trim().replace(/^(?:---+(?:\r?\n|\s)+)+|(?:(?:\r?\n|\s)+---+)+$/g, "").trim();
+  const match = /^!\[Image\]\(nexus-export:\/\/([a-f0-9]{32})\/([a-f0-9]{64})\/([^/()]+)\)$/.exec(stripped);
   return match && namePattern.test(match[3]) ? { ticket: match[1], digest: match[2], name: match[3] } : null;
 }
 
