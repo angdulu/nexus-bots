@@ -33,6 +33,7 @@ import {
   type NativeWorkspaceMode,
 } from "./server/native-bots.ts";
 import { createPhotoPreviewStore } from "./server/photo-previews.ts";
+import { createImageExportTool, imageExport, readExport } from "./server/image-export.ts";
 import { assistantOutputName } from "./server/assistant-output.ts";
 import { photoBelongs, type ScopedTimelineEntry } from "./server/photo-scope.ts";
 import { createFeedPostTool } from "./server/feed-posts.ts";
@@ -190,6 +191,7 @@ export type BotServiceOptions = {
   photoAttachmentsDir?: string;
   /** Only enable after a trusted producer has a private output boundary. */
   trustedAssistantOutputs?: boolean;
+  imageExports?: boolean;
   /** Routes unaddressed group messages; defaults to isolated local Claude Haiku CLI. */
   groupRouter?: GroupRouter;
   /** Best-effort cancel for active group member turns on stop/archive/remove. */
@@ -766,6 +768,20 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     });
   }
 
+  async function exportRoute(agentId: string, paseo: Paseo) {
+    const store = await storeReady;
+    const bot = await store.findByAgentId(agentId);
+    const chat = await chatStore.findByAgentId(agentId);
+    if (chat && (bot || chat.state !== "ready" || chat.archivedAt !== null)) return null;
+    const botId = bot?.id ?? chat?.botId;
+    if (!botId || (chat && !(await store.get(botId))) || await groupStore.findMemberByAgentId(agentId)) return null;
+    const snap = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!snap || snap.id !== agentId || snap.background || snap.archivedAt || readParentAgentId(snap) ||
+        readGroupId(snap) || readChatId(snap) !== (chat?.chatId ?? null) || !isOwnedNativeAgent(snap, { id: botId })) return null;
+    return { botId, agentId, chatId: chat?.chatId };
+  }
+  const exportTool = createImageExportTool(dataPath, exportRoute);
+
   async function handleAgentOpenBefore(request: PluginSessionOpenRequest) {
     const botId = request.metadata[BOT_ID_METADATA_KEY];
     if (request.background && request.purpose === "interactive" && typeof botId === "string" &&
@@ -830,6 +846,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     if (!opened) return;
     const tools = [...opened.tools, rollover.sendToBotTool, botMemoryTool];
     if (typeof botId !== "string") return { ...opened, tools };
+    if (options?.imageExports && request.purpose === "interactive" && !request.background && !parentId) tools.push(exportTool);
     return { ...opened, tools: [...tools, {
       ...decisionTool,
       description: `${decisionTool.description} Your botId is ${botId}.`,
@@ -1105,7 +1122,7 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     async handleAssistantImage(input: typeof assistantImageRpc.input._output, paseo: Paseo) {
       const unavailable = { error: "PHOTO_UNAVAILABLE" };
-      if (options?.trustedAssistantOutputs !== true) return unavailable;
+      if (!options?.trustedAssistantOutputs && !options?.imageExports) return unavailable;
       try {
         const { id, chatId, agentId, epoch, seq, original } = assistantImageRpc.input.parse(input);
         const currentAgent = async () => {
@@ -1128,6 +1145,19 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
             page.entries.length !== 1) return unavailable;
         const [row] = page.entries;
         if (row.seqStart !== seq || row.seqEnd !== seq || row.item.type !== "assistant_message") return unavailable;
+        const exported = options?.imageExports && imageExport(row.item.text);
+        if (exported) {
+          const authorized = async () => {
+            const route = await exportRoute(agentId, paseo);
+            return route?.botId === id && route.chatId === chatId;
+          };
+          if ((original && original !== exported.digest) || !await authorized()) return unavailable;
+          const bytes = await readExport(await dataPath, { botId: id, chatId, agentId }, exported);
+          if (!bytes) return unavailable;
+          const result = await photoPreviews.exportedPng(exported.name, exported.digest, bytes, original);
+          return await authorized() ? result : unavailable;
+        }
+        if (!options?.trustedAssistantOutputs) return unavailable;
         const name = assistantOutputName(row.item.text);
         if (!name) return unavailable;
         const result = await photoPreviews.assistantOutput({ botId: id, chatId, agentId, epoch, seq, name }, original);
@@ -1297,6 +1327,7 @@ export default function contribute(server: PluginServerContext) {
     legacyPetsFile: join(root, "pets.json"),
     photoUploadsDir: join(home, "uploads"),
     photoAttachmentsDir: join(home, "paseo-attachments"),
+    imageExports: process.env.NEXUS_IMAGE_EXPORTS === "1",
     trustedAssistantOutputs: process.env.NEXUS_TRUSTED_ASSISTANT_OUTPUTS === "1",
     cancelAgent: (agentId) => withLocalDaemon(home, "nexus-bots-group-stop", (client) => client.cancelAgent(agentId)),
   });

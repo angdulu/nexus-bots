@@ -71,11 +71,25 @@ function rasterType(bytes: Buffer): PhotoOriginal["mimeType"] | null {
   return null;
 }
 
-async function thumbnail(id: string, name: string, bytes: Buffer | null): Promise<PhotoPreview | null> {
+async function thumbnail(id: string, name: string, bytes: Buffer | null, strictPng = false): Promise<PhotoPreview | null> {
   if (!bytes?.length || bytes.length > MAX_SOURCE_BYTES) return null;
   if (!rasterType(bytes)) return null;
   const sharp = await imageProcessor();
   const image = sharp(bytes, { limitInputPixels: 16_000_000 });
+  if (strictPng) {
+    // Reject APNG (some decoders expose only the first frame) and trailing bytes.
+    let ended = false;
+    for (let offset = 8; offset + 12 <= bytes.length;) {
+      const type = bytes.toString("latin1", offset + 4, offset + 8);
+      offset += bytes.readUInt32BE(offset) + 12;
+      if (type === "acTL") return null;
+      if (type === "IEND") {
+        ended = offset === bytes.length;
+        break;
+      }
+    }
+    if (!ended) return null;
+  }
   const resized = image.rotate()
     .resize(MAX_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION, { fit: "inside", withoutEnlargement: true })
     .flatten({ background: "#ffffff" });
@@ -112,6 +126,14 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
   }
 
   return {
+    async exportedPng(name: string, id: string, bytes: Buffer, original?: string) {
+      const unavailable = { error: "PHOTO_UNAVAILABLE" };
+      if (rasterType(bytes) !== "image/png" || (original && original !== id)) return unavailable;
+      const preview = await thumbnail(id, name, bytes, true);
+      if (!preview) return unavailable;
+      return original ? { photo: { id, fileName: name, mimeType: "image/png" as const, data: bytes.toString("base64") } } : { preview };
+    },
+
     // A trusted producer publishes final bytes into this private, flat directory.
     // A shared /mnt/data basename, assistant text by itself, or a client-supplied path
     // is never a byte source. The key binds the bytes to one agent, epoch and fragment.

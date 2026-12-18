@@ -13,3 +13,27 @@ Publication contract:
 - The preview's ID is the SHA-256 of the original bytes. An original request repeats the same authorization and supplies that digest; if bytes changed, it cannot substitute another image. Source limit 8 MiB, 16 million pixels across frames; JPEG preview at most 480 pixels and 96 KiB. The iOS decoder also enforces its own limits.
 
 Apply the plugin first (disabled by default), then integrate the trusted producer and confirm its provenance with fixtures, then apply the iOS client. Enable the daemon-side `NEXUS_TRUSTED_ASSISTANT_OUTPUTS=1` only after verifying that agents cannot write the private publication store. Unix modes alone do not isolate untrusted code running as the same unconstrained user; leave the feature off on such a host unless a real isolation boundary is provided. No write RPC or agent tool accepts an attribution claim. This checkout includes the reader and publication helper; it does not change an external generator or recover files that only existed in a shared sandbox.
+
+## Intentional PNG exports for Nexus iOS
+
+This independent opt-in supports **new, explicitly shared screenshots** in the current bot chat or a ready personal chat. It never searches for old files. It does not require a Paseo patch or the trusted provider switch above.
+
+### Activation
+
+1. Use a trusted single-user daemon host with Python 3, a private plugin data directory, Sharp and the usual plugin dependencies. On Linux the reader needs /proc/self/fd. The sender needs permission to create files in the outbox. Do not enable this on a host running mutually untrusted agents under the same account.
+2. After approval, use the matching plugin and iOS builds. Set only `NEXUS_IMAGE_EXPORTS=1` for the plugin host, restart the daemon and reopen the interactive bot session to load the tool. Keep `NEXUS_TRUSTED_ASSISTANT_OUTPUTS` off. Turning exports off also disables reads on reopen.
+3. Test with a new non-sensitive screenshot. A first successful tool call creates `image-outbox-v1` under the plugin data root with mode 0700. No general upload or file RPC is involved.
+
+### Instructions for the sending bot
+
+1. Produce the requested still PNG (up to 8 MiB and 16 million pixels). Call `nexus_export_png` with just `{"name":"screen.png"}`. The name is a display label, with 1–64 ASCII letters, digits, underscores or hyphens before .png, starting with a letter or digit.
+2. Run the complete returned Python command on the Paseo host with the intentional PNG on stdin. For a fresh local screenshot, append ` < ./screen.png` to the command. For a screenshot generated on a Mac, pipe that generator's binary PNG stdout over SSH to the command on the daemon host. Do not copy files from a shared sandbox or paste the command into chat. Use a fresh tool call per image.
+3. On success reply with the **exact single line** printed on stdout, without a code fence. Its form is `![Image](nexus-export://<32 hex ticket>/<64 hex SHA-256>/screen.png)`. Keep any caption or additional picture in a separate assistant timeline item. A provider that merges the caption into the image item will not render it. The custom reference targets Nexus iOS. Other clients may display only its alt text.
+
+### Boundary and retention
+
+The tool uses the SDK caller's agent ID and checks the current bot/chat records and fresh agent snapshot. It issues a random ticket. The sender creates a mode-0600 file exclusively, without following links. The flat outbox uses the SHA-256 of the bot, chat, agent, ticket and label tuple followed by the original digest. No caller selects a path. Reusing a reference in the same authorized chat is permitted. Copying it into another chat does not select the same file.
+
+The reader verifies the exact assistant row and current routing on each preview and original, bounds and checks the opened file and its identity, verifies SHA-256, then decodes the PNG. The original must match the preview digest. A failed or interrupted write may leave an unreadable file. There is no automatic expiry or quota. Keep exports while reopen is required. Removing files makes their references unavailable.
+
+This is intentional sharing under one trusted account. Unix permissions and scoped names cannot stop unrestricted same-UID shell access to other files, copying bytes or forging new exports. Use OS-level isolation and a separate trusted broker for adversarial agents. The ticket and digest do not prove which model created an image.

@@ -5,21 +5,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
 import { createBotService } from "../../index.server.ts";
-import { publishAssistantOutput } from "../../server/assistant-output.ts";
+import { execFileSync } from "node:child_process";
 
 export async function createImageFixture() {
   const id="11111111-1111-4111-8111-111111111111", agentId="fixture-agent";
   const dir=await realpath(await mkdtemp(join(tmpdir(),"nexus-output-ui-")));
   process.env.PASEO_HOME=dir;
   await writeFile(join(dir,"bots.json"),JSON.stringify([{id,agentId,slug:"fixture",name:"Fixture Bot",workspaceId:"fixture-workspace"}]));
-  const service=createBotService(Promise.resolve(dir),{botsDir:dir,todoFile:join(dir,"todo.json"),trustedAssistantOutputs:true});
+  const service=createBotService(Promise.resolve(dir),{botsDir:dir,todoFile:join(dir,"todo.json"),imageExports:true});
+  const agent={id:agentId,metadata:{"paseo-pets.pet-id":id},background:false,parentAgentId:null};
+  const opened=await service.handleAgentOpenBefore({
+    agentId,cwd:dir,purpose:"interactive",background:false,metadata:agent.metadata,systemPrompt:"",tools:[],
+  });
+  const tool=opened.tools.find(tool=>tool.name==="nexus_export_png");
+  const paseo={agents:{ref:()=>({refresh:async()=>({agent})})}};
   const names=["one.png","two.png","three.png","missing.png"];
   return {
     id,names,
     async publish(seq,index) {
-      if(index===3) return;
+      if(index===3) return "![Image](nexus-export://"+"0".repeat(32)+"/"+"0".repeat(64)+"/missing.png)";
       const bytes=await sharp({create:{width:850,height:600,channels:3,background:["#af324c","#309268","#3462bc"][index]}}).png().toBuffer();
-      await publishAssistantOutput(dir,{botId:id,agentId,epoch:agentId,seq,name:names[index]},bytes);
+      const command=await tool.execute({name:names[index]},{agent,paseo});
+      if(command.isError) throw Error(command.text);
+      const text=execFileSync("/bin/sh",["-c",command.text],{input:bytes,encoding:"utf8"}).trim();
+      console.log("Fixture sender exported",seq,names[index]);
+      return text;
     },
     async invoke(input,history) {
       const result=await service.handleAssistantImage(input,{agents:{ref(target){return {
