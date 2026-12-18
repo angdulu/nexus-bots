@@ -22,6 +22,17 @@ export async function createImageFixture() {
   const names=["one.png","two.png","three.png","missing.png"];
   return {
     id,names,
+    async review() {
+      const raster = color => sharp({create:{width:850,height:600,channels:3,background:color}}).png().toBuffer();
+      const a = await raster("#af324c"), b = await raster("#3462bc");
+      return [
+        {type:"assistant_message",text:"Fixture capture.\n![Image](file:///fixture/paseo-attachments/" + "1".repeat(64) + ".png)\n![Image](file:///not-published/fixture.png)"},
+        {type:"tool_call",callId:"fixture-review",name:"fixture.view",status:"completed",error:null,
+          detail:{type:"unknown",input:null,output:{content:[{type:"text",text:"Tool capture follows."},
+            {type:"image",mimeType:"image/png",data:b.toString("base64")},
+            {type:"image",mimeType:"image/png",data:a.toString("base64")}]}}},
+      ];
+    },
     async publish(seq,index) {
       if(index===3) return "![Image](nexus-export://"+"0".repeat(32)+"/"+"0".repeat(64)+"/missing.png)";
       const bytes=await sharp({create:{width:850,height:600,channels:3,background:["#af324c","#309268","#3462bc"][index]}}).png().toBuffer();

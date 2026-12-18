@@ -126,6 +126,24 @@ export function createPhotoPreviewStore(dataPath: Promise<string>, uploadsPath: 
   }
 
   return {
+    async embedded(block: unknown, index: number, original?: string) {
+      const unavailable = { error: "PHOTO_UNAVAILABLE" };
+      if (!block || typeof block !== "object" || !("type" in block) || block.type !== "image" ||
+          !("data" in block) || typeof block.data !== "string" || !("mimeType" in block) ||
+          block.data.length > Math.ceil(MAX_SOURCE_BYTES / 3) * 4) return unavailable;
+      const bytes = Buffer.from(block.data, "base64");
+      const mimeType = rasterType(bytes);
+      if (!mimeType || block.mimeType !== mimeType || bytes.toString("base64") !== block.data ||
+          bytes.length > MAX_SOURCE_BYTES) return unavailable;
+      const id = createHash("sha256").update(bytes).digest("hex");
+      if (original && original !== id) return unavailable;
+      const name = "Tool image " + (index + 1) + "." + (mimeType === "image/jpeg" ? "jpg" : mimeType.slice(6));
+      const metadata = await (await imageProcessor())(bytes, {limitInputPixels:16_000_000}).metadata();
+      if (!metadata.width || !metadata.height || metadata.width * metadata.height * (metadata.pages ?? 1) > 16_000_000) return unavailable;
+      const preview = await thumbnail(id, name, bytes);
+      if (!preview) return unavailable;
+      return original ? {photo:{id,fileName:name,mimeType,data:block.data}} : {preview};
+    },
     async exportedPng(name: string, id: string, bytes: Buffer, original?: string) {
       const unavailable = { error: "PHOTO_UNAVAILABLE" };
       if (rasterType(bytes) !== "image/png" || (original && original !== id)) return unavailable;

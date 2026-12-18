@@ -54,6 +54,7 @@ import { ideaChanges, ideasRpc } from "./shared/ideas.ts";
 import { browserLiveViewRpc, browserSnapshotRpc } from "./shared/browser.ts";
 import {
   DEFAULT_BOT_CWD,
+  BOT_ID_LABEL_KEY,
   BOT_ID_METADATA_KEY,
   normalizeBotTarget,
   nativeTurnPushBody,
@@ -1122,9 +1123,11 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
     },
     async handleAssistantImage(input: typeof assistantImageRpc.input._output, paseo: Paseo) {
       const unavailable = { error: "PHOTO_UNAVAILABLE" };
-      if (!options?.trustedAssistantOutputs && !options?.imageExports) return unavailable;
       try {
-        const { id, chatId, agentId, epoch, seq, original } = assistantImageRpc.input.parse(input);
+        const { id, chatId, agentId, epoch, seq, original, worker, toolBlock, toolCallId } = assistantImageRpc.input.parse(input);
+        if ((toolBlock !== undefined) !== (toolCallId !== undefined)) return unavailable;
+        if (worker && toolBlock === undefined) return unavailable;
+        if (toolBlock === undefined && !options?.trustedAssistantOutputs && !options?.imageExports) return unavailable;
         const currentAgent = async () => {
           const bot = await (await storeReady).get(id);
           if (!bot || bot.id !== id) return null;
@@ -1132,19 +1135,42 @@ export function createBotService(dataPath: Promise<string>, options?: BotService
           const agent = await chats.chatAgentId(id, chatId);
           return agent && agent !== bot.agentId ? agent : null;
         };
-        if (await currentAgent() !== agentId) return unavailable;
         // A bounded indexed read works even when this entry is older than the 200-row tail.
         const ref = paseo.agents.ref(agentId);
-        const snap = (await ref.refresh())?.agent;
-        if (!snap || snap.id !== agentId || snap.archivedAt || snap.background || readParentAgentId(snap) !== null ||
-            !isOwnedNativeAgent(snap, { id }) || readGroupId(snap) !== null || readChatId(snap) !== (chatId ?? null)) return unavailable;
+        const matches = async () => {
+          const root = await currentAgent();
+          if (!root || (worker ? root === agentId : root !== agentId)) return false;
+          const snap = (await ref.refresh())?.agent;
+          if (!snap || snap.id !== agentId || snap.archivedAt || readGroupId(snap) !== null) return false;
+          if (!worker) return !snap.background && readParentAgentId(snap) === null &&
+            isOwnedNativeAgent(snap, {id}) && readChatId(snap) === (chatId ?? null);
+          const claimed = snap.metadata?.[BOT_ID_METADATA_KEY];
+          if (claimed != null && claimed !== id) return false;
+          const claimedLabel = snap.labels?.[BOT_ID_LABEL_KEY];
+          if (claimedLabel != null && claimedLabel !== id) return false;
+          if (readChatId(snap) !== null && readChatId(snap) !== (chatId ?? null)) return false;
+          const owner = await workerOwnership.get(agentId);
+          const parent = readParentAgentId(snap);
+          return owner?.workerId === agentId && owner.botId === id && owner.originParentAgentId === root &&
+            (parent === root || (parent === null && owner.detachedAt !== null));
+        };
+        if (!await matches()) return unavailable;
         const page = await ref.timeline.refetch({
           direction: "before", cursor: { epoch, seq: seq + 1 }, limit: 1,
         });
         if (page.agentId !== agentId || page.epoch !== epoch || page.reset || page.staleCursor || page.gap ||
             page.entries.length !== 1) return unavailable;
         const [row] = page.entries;
-        if (row.seqStart !== seq || row.seqEnd < seq || row.item.type !== "assistant_message") return unavailable;
+        if (row.seqStart !== seq || row.seqEnd < seq) return unavailable;
+        if (toolBlock !== undefined) {
+          if (row.item.type !== "tool_call" || row.item.callId !== toolCallId || row.item.status !== "completed" ||
+              row.item.detail.type !== "unknown") return unavailable;
+          const out = row.item.detail.output;
+          if (!out || typeof out !== "object" || !("content" in out) || !Array.isArray(out.content) || out.content.length > 32) return unavailable;
+          const result = await photoPreviews.embedded(out.content[toolBlock], toolBlock, original);
+          return await matches() ? result : unavailable;
+        }
+        if (row.item.type !== "assistant_message") return unavailable;
         const exported = options?.imageExports && imageExport(row.item.text);
         if (exported) {
           const authorized = async () => {

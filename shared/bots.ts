@@ -329,6 +329,8 @@ export const assistantImageRpc = defineRpc({
   name: "assistant-image",
   input: z.object({
     id: botId, chatId: chatIdSchema.optional(), agentId: shortId, epoch: shortId,
+    worker: z.literal(true).optional(),
+    toolBlock: z.number().int().min(0).max(31).optional(), toolCallId: shortId.optional(),
     seq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1),
     original: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   }).strict(),
